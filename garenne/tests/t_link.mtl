@@ -78,6 +78,17 @@ fun _t_firmware =
     t_eq "env too short to be signed" (env_firmware_of "NABGaae9e4cc") "?";
     0;;
 
+// An n-byte image of zeros on the ARM vectors, "LAPA" at `at` (nil:
+// nowhere). Built in place: a 20 KB _t_rep would recurse that deep.
+fun _t_img n at =
+    let strnew n -> s in
+    (
+        for i = 0; i < n; i + 1 do strset s i 0;
+        strcpy s 0 (_t_rep "\$18\$F0\$9F\$E5" 5) 0 20;
+        if at != nil then (strcpy s at "LAPA" 0 4; 0) else 0;
+        s
+    );;
+
 fun _t_fw =
     // Adler-32("Wikipedia") = 0x11E60398.
     let fw_adler "Wikipedia" -> [a b] in
@@ -109,6 +120,13 @@ fun _t_fw =
     t_true "fw refuses a tiny image" ((fw_args "/vl/fw/nab.bin 100 11e60398") == nil);
     t_true "fw refuses a short sum" ((fw_args "/vl/fw/nab.bin 106744 398") == nil);
     t_true "fw refuses missing args" ((fw_args "/vl/fw/nab.bin") == nil);
+    t_true "lapin image" (fw_lapin_image (_t_img (FW_CORE_LEN + 4096) FW_CORE_LEN));
+    t_true "a C image is not lapin" (!(fw_lapin_image (_t_img 106744 nil)));
+    t_true "a core alone is not lapin" (!(fw_lapin_image (_t_img FW_CORE_LEN nil)));
+    t_true "LAPA one byte early is not lapin"
+        (!(fw_lapin_image (_t_img (FW_CORE_LEN + 4096) (FW_CORE_LEN - 1))));
+    t_true "LAPA one byte late is not lapin"
+        (!(fw_lapin_image (_t_img (FW_CORE_LEN + 4096) (FW_CORE_LEN + 1))));
     0;;
 
 fun _t_decide =

@@ -14,11 +14,25 @@
 // The image streams straight into one preallocated string (no chunk
 // list, no second copy), and the checksum is computed in slices so the
 // scheduler keeps breathing.
+//
+// A lapin image (the Rust firmware: a rescue core, then the
+// application) is handed over twice. First the rescue core alone: r3
+// writes the flash without feeding its watchdog, so it gets half a
+// second of unfed writing instead of two; it writes the core and
+// restarts by a watchdog reset, which keeps the external SRAM, and the
+// new core finds the whole image still in r3's VM heap there and writes
+// the application itself. lapin refuses the core alone and returns, so
+// the second call hands it the whole image, as for any other. Neither
+// call needs to know which firmware runs under it. A C image goes in
+// one call, as it always did.
 
 const FW_MIN = 0x1000;;
 const FW_MAX = 0x1F000;;         // the config sector starts here
 const FW_SLICE = 2048;;          // bytes summed per scheduler turn
 const FW_ADLER_MOD = 65521;;
+// A lapin image's rescue core: its last 8 bytes are a trailer ("LAPR"
+// or "LAPU"), and the application right after it opens on "LAPA".
+const FW_CORE_LEN = 20480;;
 
 // The flashFirmware native demands these two keys (vinterp.c).
 const FW_KEY1 = 0x13FB6754;;
@@ -66,6 +80,11 @@ fun fw_vectors_ok s =
     ((strlen s) >= 32) && (_fw_vector_ok s 0) && (_fw_vector_ok s 1)
         && (_fw_vector_ok s 2) && (_fw_vector_ok s 3) && (_fw_vector_ok s 4);;
 
+// A rescue core, then an application: the image of lapin.
+fun fw_lapin_image s =
+    if (strlen s) <= FW_CORE_LEN then 0
+    else !(vstrcmp s FW_CORE_LEN "LAPA" 0 4);;
+
 // "PATH LEN SUM" -> [path len sum_low sum_high], nil unless the path is
 // clapier's, the length a firmware's and the sum 8 hex digits.
 fun fw_args args =
@@ -88,6 +107,10 @@ fun _fw_end msg =
     0;;
 
 fun _fw_flash_task task =
+    if fw_lapin_image _fw_buf then
+        // r3 writes this and never returns; lapin refuses it and returns.
+        (flashFirmware (strsub _fw_buf 0 FW_CORE_LEN) FW_KEY1 FW_KEY2; 0)
+    else 0;
     flashFirmware _fw_buf FW_KEY1 FW_KEY2;
     // Only reached if the firmware refused the image.
     _fw_end "the firmware refused the image, nothing written";
@@ -106,7 +129,9 @@ fun _fw_sum_task task =
             (_fw_end (strcatlist "verified " :: (itoa _fw_len) :: " bytes, check only, nothing written" :: nil); TaskStop)
         else
         (
-            log_send (strcatlist "fw: verified " :: (itoa _fw_len) :: " bytes, FLASHING - do not unplug" :: nil);
+            log_send (strcatlist "fw: verified " :: (itoa _fw_len) ::
+                (if fw_lapin_image _fw_buf then " bytes, lapin image, rescue core first, FLASHING - do not unplug"
+                else " bytes, FLASHING - do not unplug") :: nil);
             // Deferred so that line leaves the radio first.
             task_start_ex "fwflash" 500 #_fw_flash_task;
             TaskStop

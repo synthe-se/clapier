@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Garenne flashes a lapin image (a 20 KB rescue core, then an
+  application opening on `LAPA`) in two calls: the rescue core alone
+  first, then the whole image. r3 writes the flash without feeding its
+  watchdog, so it gets half a second of that instead of two; the new
+  core, restarted by the watchdog with the external SRAM kept, finds
+  the whole image still in r3's heap and writes the application
+  itself. lapin refuses the core alone and returns, and takes the
+  whole image from the second call. A C image goes in one call, as
+  before. The log line says `lapin image, rescue core first`.
+
 ## [0.4.0] - 2026-11-22
 
 ### Added
