@@ -11,7 +11,9 @@ pub mod firmware;
 pub mod households;
 pub mod leave;
 pub mod mail;
+pub mod orders;
 pub mod passkeys;
+pub mod terrier;
 pub mod wake;
 
 use std::{
@@ -79,6 +81,9 @@ pub struct Config {
     /// The rabbits' control port (UDP); tests move it.
     pub ctl_port: u16,
     pub mailer: Option<Arc<dyn mail::Mailer>>,
+    /// The lines rabbits open home (docs/terrier.md). Its pairing is
+    /// set from `hosted`: first contact at home, claims only hosted.
+    pub lines: clapier_terrier::Config,
 }
 
 impl Default for Config {
@@ -98,6 +103,7 @@ impl Default for Config {
             quota: None,
             ctl_port: 9998,
             mailer: None,
+            lines: clapier_terrier::Config::default(),
         }
     }
 }
@@ -113,7 +119,8 @@ pub struct AppState {
     /// checked: `IP[:PORT]/vl`); unset, the web app's setup page works
     /// it out from the browser's own way here.
     pub advertise: Option<String>,
-    pub store: Store,
+    /// Behind an `Arc`: the lines' keyring reads the rabbits' keys there.
+    pub store: Arc<Store>,
     pub limits: Limiter,
     pub hosted: bool,
     pub public_origin: Option<String>,
@@ -129,6 +136,8 @@ pub struct AppState {
     pub claims: claim::Claims,
     /// Argon2 takes 19 MiB a hash: two at a time at most.
     pub hashing: tokio::sync::Semaphore,
+    /// The lines rabbits open to this burrow (`docs/terrier.md`).
+    pub terrier: terrier::Terrier,
     started: Instant,
     journal: Journal,
 }
@@ -155,10 +164,10 @@ impl AppState {
     /// The burrow as configured, its accounts opened (checked, brought up
     /// to date, the JSON state of before imported) from the state folder.
     pub async fn start(config: Config) -> anyhow::Result<Arc<Self>> {
-        let store = match &config.state {
+        let store = Arc::new(match &config.state {
             Some(dir) => Store::open(dir).await?,
             None => Store::memory().await,
-        };
+        });
         let passkeys = match &config.public_origin {
             Some(origin) => match passkeys::Passkeys::new(origin) {
                 Ok(p) => Some(p),
@@ -189,7 +198,7 @@ impl AppState {
             fleet: Fleet::new(),
             garenne: config.garenne,
             advertise: config.advertise,
-            store,
+            store: store.clone(),
             limits: Limiter::new(),
             hosted: config.hosted,
             public_origin: config
@@ -205,6 +214,17 @@ impl AppState {
             setup_code,
             claims: claim::Claims::default(),
             hashing: tokio::sync::Semaphore::new(2),
+            terrier: terrier::Terrier::new(
+                clapier_terrier::Config {
+                    pairing: if config.hosted {
+                        clapier_terrier::Pairing::Claim
+                    } else {
+                        clapier_terrier::Pairing::FirstContact
+                    },
+                    ..config.lines
+                },
+                Arc::new(terrier::StoreKeyring(store.clone())),
+            ),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         }))
@@ -401,23 +421,37 @@ async fn fetch_status(ip: IpAddr) -> anyhow::Result<String> {
     tokio::time::timeout(Duration::from_secs(8), exchange).await?
 }
 
-/// Enrich the fleet with each named rabbit's `/status`, forever. One
+/// Enrich the fleet with each named rabbit's status, forever, over its
+/// line or from its HTTP port on the LAN (`orders::status`). One LAN
 /// rabbit at a time and a gentle cadence: the radio is shared and the
-/// dashboard is a guest on it.
+/// dashboard is a guest on it; lines, each to its own rabbit, a few
+/// dozen at a time.
 pub async fn poll_statuses(app: Arc<AppState>, every: Duration) {
+    let lines = Arc::new(tokio::sync::Semaphore::new(64));
     loop {
         tokio::time::sleep(every).await;
-        let targets: Vec<IpAddr> = app
+        let targets: Vec<(String, IpAddr)> = app
             .fleet
             .snapshot()
             .iter()
-            .filter(|r| r.mac.is_some())
-            .map(|r| r.ip)
+            .filter_map(|r| Some((r.mac.clone()?, r.ip)))
             .collect();
-        for ip in targets {
-            if let Ok(body) = fetch_status(ip).await {
+        for (mac, ip) in targets {
+            if app.terrier.hub.is_up(&mac) {
+                let (app, lines) = (app.clone(), lines.clone());
+                tokio::spawn(async move {
+                    let _turn = lines.acquire().await;
+                    if let Some(body) = orders::status(&app, &mac, ip).await {
+                        app.fleet.status_of(
+                            &mac,
+                            clapier_fleet::parse_status(&body),
+                            Instant::now(),
+                        );
+                    }
+                });
+            } else if let Some(body) = orders::status(&app, &mac, ip).await {
                 app.fleet
-                    .status(ip, clapier_fleet::parse_status(&body), Instant::now());
+                    .status_of(&mac, clapier_fleet::parse_status(&body), Instant::now());
             }
         }
     }
@@ -446,22 +480,15 @@ pub async fn ctl_send_to(ip: IpAddr, port: u16, cmd: &str) -> anyhow::Result<Str
 }
 
 /// **The one way an order reaches a rabbit.** Every gesture, the claim's
-/// colours included, goes through here: today a datagram to the control
-/// port at the address the fleet last saw the rabbit at (a home LAN);
-/// tomorrow the connection the rabbit opens itself, which the transport
-/// work puts behind this same signature. The caller has already decided
-/// the person may (or, for a claim, that the rabbit is nobody's).
+/// colours included, goes through here, after the caller decided the
+/// person may (or, for a claim, that the rabbit is nobody's): over the
+/// rabbit's line when it holds one up, else its control port when it
+/// lives on a private network (`orders::send`).
 pub async fn order(app: &AppState, mac: &str, cmd: &str) -> Result<String, ApiError> {
-    let ip = app
-        .fleet
-        .snapshot()
-        .into_iter()
-        .find(|r| r.mac.as_deref() == Some(mac))
-        .map(|r| r.ip)
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "rabbit_away"))?;
-    ctl_send_to(ip, app.ctl_port, cmd)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "no_reply"))
+    orders::send(app, mac, cmd).await.map_err(|why| match why {
+        orders::NoReply::Unreachable => ApiError::new(StatusCode::CONFLICT, "rabbit_away"),
+        orders::NoReply::Silent => ApiError::new(StatusCode::GATEWAY_TIMEOUT, "no_reply"),
+    })
 }
 
 /// Why the gate refused a command. The web app words each one itself
@@ -558,7 +585,7 @@ fn server_url_ok(url: &str) -> bool {
         None => (hostport, None),
     };
     url.len() <= 40
-        && host.parse::<std::net::Ipv4Addr>().is_ok()
+        && (host.parse::<std::net::Ipv4Addr>().is_ok() || wake::host_name_ok(host))
         && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p != 0))
         && path.chars().all(|c| c.is_ascii_graphic())
 }
@@ -597,8 +624,13 @@ mod tests {
             vet_ctl("server 192.168.1.103:80/vl/"),
             Ok("server 192.168.1.103:80/vl/".to_string())
         );
+        assert_eq!(
+            vet_ctl("server clapier.example.org/vl"),
+            Ok("server clapier.example.org/vl".to_string())
+        );
         for refused in [
-            "server r.nabaztag.com/vl",
+            "server clapier.local/vl",
+            "server 300.1.2.3/vl",
             "server 192.168.1.10:0/vl",
             "server 192.168.1.10:http/vl",
             "server 192.168.100.100:8080/a/very/long/path/vl/",
@@ -776,6 +808,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/sw.js", get(service_worker))
         .route("/health", get(|| async { "ok" }))
         .route("/api/status", get(api_status))
+        // a rabbit calls home: its line, upgraded from this request
+        .route(clapier_terrier::PATH, get(terrier::call_in))
         .route("/api/wake", get(api_wake))
         .route("/api/wake/lapin.sim", get(api_wake_sim))
         .route("/api/ctl", post(api_ctl))
@@ -1519,7 +1553,13 @@ async fn serve_content(
     let peer = access::client_ip(&app, peer.ip(), &headers);
     let mac = clapier_vl::rabbit_id(&uri);
     // a rabbit owned is served its household's files too, and only it
-    let household = match mac.as_deref() {
+    // a rabbit owned is served its household's files too, and only it:
+    // proven by the ticket its key gives it (docs/terrier.md), or, on a
+    // home network, by its MAC as before
+    let household = match mac
+        .as_deref()
+        .filter(|mac| access::is_local(peer) || terrier::ticket_ok(&app, mac, &uri))
+    {
         Some(mac) => match app.store.read().await {
             Ok(mut d) => d.household_of(mac).await.ok().flatten(),
             Err(_) => None,
@@ -1649,6 +1689,8 @@ pub struct RabbitView {
     firmware: Option<String>,
     /// How its last firmware fetch ended, in garenne's words.
     fw_last: Option<String>,
+    /// Its line to this burrow, when it holds one open.
+    line: Option<terrier::LineInfo>,
 }
 
 #[derive(serde::Serialize)]
@@ -1745,6 +1787,7 @@ async fn api_status(
                 tcp_retx: status.and_then(|s| s.tcp_retx),
                 firmware: status.and_then(|s| s.firmware.clone()),
                 fw_last: status.and_then(|s| s.fw_last.clone()),
+                line: terrier::line_info(&app, &o.mac),
             }
         })
         .collect();

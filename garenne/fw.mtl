@@ -177,8 +177,8 @@ fun fw_start args commit =
         set _fw_commit = commit;
         set _fw_buf = strnew len;
         set fw_last = strcat "fetching " path;
-        http_stream CLAPIER_IP 80
-            (strcatlist path :: "?m=" :: (mac_str net_mac) :: nil)
+        http_stream CLAPIER_IP CLAPIER_PORT
+            (strcat path rabbit_query)
             #_fw_chunk #_fw_done;
         if commit then "ok fw fetching, will flash if verified" else "ok fw fetching, check only"
     );;

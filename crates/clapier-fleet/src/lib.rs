@@ -214,6 +214,16 @@ impl Fleet {
         }
     }
 
+    /// A status answer from the rabbit wearing `mac`, wherever it lives
+    /// (behind one router, several rabbits share an address).
+    pub fn status_of(&self, mac: &str, status: Status, at: Instant) {
+        let mut rabbits = self.rabbits.lock().expect("fleet lock");
+        if let Some(entry) = rabbits.iter_mut().find(|r| r.mac.as_deref() == Some(mac)) {
+            entry.status = Some(status);
+            entry.last_status = Some(at);
+        }
+    }
+
     /// Every rabbit seen so far, named ones first, in MAC order.
     pub fn snapshot(&self) -> Vec<Rabbit> {
         let mut rabbits = self.rabbits.lock().expect("fleet lock").clone();

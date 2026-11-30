@@ -17,6 +17,7 @@ clapier-chor.workspace = true
 clapier-fleet.workspace = true
 clapier-journal.workspace = true
 clapier-pages.workspace = true
+clapier-terrier.workspace = true
 clapier-vl.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

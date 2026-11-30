@@ -1,0 +1,346 @@
+// The terrier, the rabbit's half: the frame and its pieces, then whole
+// calls driven through the machine with the bytes it writes captured
+// (_ter_hook) and the flash left alone (_ter_slot_hook). The keyed
+// call is golden on both directions against an independent Python
+// reference (hmac, hashlib): key 00..1f, MAC 01:23:45:67:89:ab, our
+// nonce 8 x 11, the server's 8 x 22.
+
+const T_TER_KEY = "\$00\$01\$02\$03\$04\$05\$06\$07\$08\$09\$0A\$0B\$0C\$0D\$0E\$0F\$10\$11\$12\$13\$14\$15\$16\$17\$18\$19\$1A\$1B\$1C\$1D\$1E\$1F";;
+const T_TER_KS = "\$BD\$01\$16\$4E\$D4\$00\$E3\$8A\$6C\$B7\$0C\$E1\$DD\$CB\$11\$8D\$86\$1B\$47\$E0\$EB\$D8\$A1\$29\$2A\$19\$98\$DB\$FB\$27\$00\$DE";;
+const T_TER_WELCOME_KEYED = "\$01\$01\$00\$18\$00\$01\$00\$00\$01\$01\$00\$32\$22\$22\$22\$22\$22\$22\$22\$22\$63\$6C\$61\$70\$69\$65\$72\$20\$74\$65\$73\$74\$E0\$9B\$AE\$42\$2E\$4F\$1F\$D0\$83\$15\$B2\$82\$82\$F0\$AC\$01";;
+const T_TER_ORDER_KEYED = "\$03\$01\$00\$0C\$00\$02\$00\$00\$63\$6F\$6C\$6F\$72\$20\$37\$63\$35\$63\$66\$66\$7D\$0E\$D5\$20\$71\$7A\$CE\$4C\$35\$2D\$8E\$C7\$CF\$B9\$32\$E3";;
+// Answers ride untagged on a keyed line (the handshake vouched for
+// the connection): HELLO was 1, the pulse 2.
+const T_TER_ANSWER_KEYED = "\$04\$00\$00\$02\$00\$03\$00\$02\$6F\$6B";;
+
+const T_TER_101 = "HTTP/1.1 101 Switching Protocols\13\10connection: upgrade\13\10upgrade: terrier/1\13\10\13\10";;
+
+var _t_ter_out = nil;;     // frames written, newest first
+var _t_ter_slot = nil;;
+
+fun _t_ter_capture bytes = set _t_ter_out = bytes :: _t_ter_out; 1;;
+fun _t_ter_slot_capture slot = set _t_ter_slot = slot; 0;;
+
+// A frame from the server, untagged.
+fun _t_ter_frame type seq ref body = strcat (ter_header type 0 (strlen body) seq ref) body;;
+
+fun _t_ter_welcome_open = _t_ter_frame TER_WELCOME 1 0 (strcatlist "\$01\$00\$00\$32" :: "NSNSNSNS" :: "clapier" :: nil);;
+
+// [type flags len seq ref body] of the newest frame written.
+fun _t_ter_last =
+    if _t_ter_out == nil then nil
+    else let hd _t_ter_out -> f in
+    let ter_head f -> [type flags len seq ref] in
+    [type flags len seq ref (strsub f TER_HDR len)];;
+
+// A call as far as the dial: state, counters and nonce as _ter_dial
+// leaves them, no DNS nor TCP behind.
+fun _t_ter_dialed key nr =
+    set _ter_state = TER_DIAL;
+    set _ter_conn = nil;
+    set _ter_tx_seq = 0;
+    set _ter_rx_seq = 0;
+    set _ter_buf = "";
+    set _ter_upgraded = 0;
+    set _ter_prep = nil;
+    set _ter_retry_ms = nil;
+    set _ter_key = key;
+    set _ter_nr = nr;
+    set _t_ter_out = nil;
+    0;;
+
+fun _t_ter_pure =
+    t_eq "header" (ter_header 3 1 12 2 0) "\$03\$01\$00\$0C\$00\$02\$00\$00";
+    t_true "no head under 8 bytes" ((ter_head "\$03\$01\$00") == nil);
+    let ter_head "\$03\$01\$00\$0C\$00\$02\$00\$07" -> [type flags len seq ref] in
+    (
+        t_int "head type" type 3;
+        t_int "head flags" flags 1;
+        t_int "head len" len 12;
+        t_int "head seq" seq 2;
+        t_int "head ref" ref 7
+    );
+    t_eq "session key golden" (ter_session_key (hmac_prep T_TER_KEY) "\$01\$23\$45\$67\$89\$AB" (_t_rep "\$11" 8) (_t_rep "\$22" 8)) T_TER_KS;
+    t_eq "key id" (ter_lower (ter_kid T_TER_KEY)) "630dcd29";
+    t_eq "no key id" (ter_kid nil) "0";
+    t_eq "server mark" (ter_server_mark "Clapier.Example.ORG" 80) "\$63\$C7\$81\$61";
+    let ter_slot_make (ter_server_mark "clapier.example.org" 80) T_TER_KEY -> slot in
+    (
+        t_int "slot length" (strlen slot) TER_SLOT_LEN;
+        t_eq "slot gives the key back" (ter_slot_key slot (ter_server_mark "clapier.example.org" 80)) T_TER_KEY;
+        t_true "another server, no key" ((ter_slot_key slot (ter_server_mark "clapier.example.org" 8080)) == nil);
+        t_true "an erased slot, no key" ((ter_slot_key (_t_rep "\$FF" 40) (ter_server_mark "clapier.example.org" 80)) == nil);
+        t_true "a zeroed slot, no key" ((ter_slot_key (_t_rep "\0" 40) (ter_server_mark "clapier.example.org" 80)) == nil)
+    );
+    let ter_request "clapier.example.org" "\$01\$23\$45\$67\$89\$AB" (_t_rep "\$11" 8) "0" -> r in
+    (
+        _t_contains "request line" r
+            (strcatlist "GET /vl/terrier?m=0123456789ab&v=" :: GARENNE_VERSION ::
+                "&n=1111111111111111&k=0 HTTP/1.1\13\10" :: nil);
+        _t_contains "request host" r "\13\10Host: clapier.example.org\13\10";
+        _t_contains "request upgrade" r "\13\10Connection: Upgrade\13\10Upgrade: terrier/1\13\10\13\10"
+    );
+    t_int "status 101" (ter_status T_TER_101) 101;
+    t_int "status 404" (ter_status "HTTP/1.0 404 Not Found\13\10") 404;
+    t_int "status of noise" (ter_status "garbage that is long") (-1);
+    t_int "retry-after" (ter_retry_after "HTTP/1.1 503 x\13\10Retry-After: 30\13\10") 30;
+    t_int "retry-after, lowercase" (ter_retry_after "HTTP/1.1 429 x\13\10retry-after:7\13\10") 7;
+    t_true "retry-after, absurd" ((ter_retry_after "HTTP/1.1 503 x\13\10Retry-After: 99999\13\10") == nil);
+    t_true "retry-after, a date" ((ter_retry_after "HTTP/1.1 503 x\13\10Retry-After: Wed, 21\13\10") == nil);
+    t_true "no retry-after" ((ter_retry_after "HTTP/1.1 503 x\13\10") == nil);
+    // The pause: doubling, capped, drawn in its upper half.
+    t_int "first pause, low draw" (ter_backoff 0 0) 1000;
+    t_true "first pause, high draw" ((ter_backoff 0 1023) > 1990);
+    t_int "fourth pause, low draw" (ter_backoff 3 0) 8000;
+    t_int "capped, low draw" (ter_backoff 20 0) 150000;
+    t_true "capped, high draw" ((ter_backoff 20 1023) <= TER_BACKOFF_MAX_MS);
+    0;;
+
+// An open call: the rabbit holds no key and the server offers none.
+fun _t_ter_open =
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    // The upgrade and the welcome may arrive in pieces.
+    _ter_data nil (strsub T_TER_101 0 20);
+    t_int "half an upgrade waits" _ter_state TER_DIAL;
+    _ter_data nil (strcat (strsub T_TER_101 20 ((strlen T_TER_101) - 20)) (strsub _t_ter_welcome_open 0 5));
+    t_int "half a welcome waits" _ter_state TER_DIAL;
+    _ter_data nil (strsub _t_ter_welcome_open 5 ((strlen _t_ter_welcome_open) - 5));
+    t_int "open line up" _ter_state TER_UP;
+    t_int "open line not keyed" _ter_auth 0;
+    t_int "keepalive from the welcome" _ter_keepalive_ms 50000;
+    let ter_head (hd (tl _t_ter_out)) -> [type flags _ seq ref] in
+    (
+        t_int "hello sent" type TER_HELLO;
+        t_int "hello untagged" flags 0;
+        t_int "hello is our first" seq 1;
+        t_int "hello answers the welcome" ref 1
+    );
+    let _t_ter_last -> [type _ _ seq _ body] in
+    (
+        t_int "then the pulse" type TER_PING;
+        t_int "the pulse second" seq 2;
+        _t_contains "the pulse carries the pulse" body (strcat "garenne " GARENNE_VERSION)
+    );
+    // An order, answered under its number.
+    _ter_data nil (_t_ter_frame TER_ORDER 2 0 "color 102030");
+    let _t_ter_last -> [type _ _ seq ref body] in
+    (
+        t_int "answer sent" type TER_ANSWER;
+        t_int "answer numbered" seq 3;
+        t_int "answer refers to the order" ref 2;
+        t_eq "answer is the verb's" body "ok";
+        t_int "the order was carried out" leds_breath_color 0x102030
+    );
+    // Two frames in one segment, both handled.
+    _ter_data nil (strcat (_t_ter_frame TER_PING 3 0 "") (_t_ter_frame TER_ORDER 4 0 "bogus"));
+    let _t_ter_last -> [type _ _ _ ref body] in
+    (
+        t_int "second of the pair answered" ref 4;
+        t_eq "an unknown verb says so" body "err unknown command"
+    );
+    let hd (tl _t_ter_out) -> f in
+    let ter_head f -> [type _ _ _ ref] in
+    (
+        t_int "ping gets a pong" type TER_PONG;
+        t_int "pong refers to the ping" ref 3
+    );
+    // A key handed over the first time: kept, said, and tied to the server.
+    set CLAPIER_HOST = "clapier.example.org";
+    set CLAPIER_PORT = 80;
+    _ter_data nil (_t_ter_frame TER_KEY 5 0 T_TER_KEY);
+    t_eq "key kept" _ter_key T_TER_KEY;
+    t_eq "key written to its slot"
+        (ter_slot_key _t_ter_slot (ter_server_mark "clapier.example.org" 80)) T_TER_KEY;
+    let _t_ter_last -> [_ _ _ _ ref body] in
+        t_eq "key acknowledged" (ter_lower body) "ok key 630dcd29";
+    // A frame out of its turn ends the line.
+    _ter_data nil (_t_ter_frame TER_PING 9 0 "");
+    t_int "out of sequence ends it" _ter_state TER_WAIT;
+    0;;
+
+// A keyed call, golden both ways.
+fun _t_ter_keyed =
+    _t_ter_dialed T_TER_KEY (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 T_TER_WELCOME_KEYED);
+    t_int "keyed line up" _ter_state TER_UP;
+    t_int "keyed line keyed" _ter_auth 1;
+    let hd (tl _t_ter_out) -> f in
+    let ter_head f -> [type flags len _ _] in
+    let strsub f TER_HDR len -> body in
+    (
+        t_int "keyed hello" type TER_HELLO;
+        t_int "keyed hello tagged" flags TER_F_TAGGED;
+        // its tag, recomputed the server's way
+        t_eq "keyed hello verifies"
+            (strsub f (TER_HDR + len) TER_TAG)
+            (ter_tag (hmac_prep T_TER_KS) "R" (strsub f 0 TER_HDR) body)
+    );
+    let _t_ter_last -> [type flags _ _ _ _] in
+        t_int "keyed pulse untagged" flags 0;
+    _ter_data nil T_TER_ORDER_KEYED;
+    t_eq "keyed answer golden" (hd _t_ter_out) T_TER_ANSWER_KEYED;
+    // The same order again: a replay, refused.
+    _ter_data nil T_TER_ORDER_KEYED;
+    t_int "a replay ends the line" _ter_state TER_WAIT;
+
+    // A frame with one bit of its tag wrong.
+    _t_ter_dialed T_TER_KEY (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 T_TER_WELCOME_KEYED);
+    let strsub T_TER_ORDER_KEYED 0 (strlen T_TER_ORDER_KEYED) -> forged in
+    (
+        strset forged ((strlen forged) - 1) ((strget forged ((strlen forged) - 1)) ^ 1);
+        set stat_ter_bad = 0;
+        set leds_breath_color = 0;
+        _ter_data nil forged;
+        t_int "a forged tag ends the line" _ter_state TER_WAIT;
+        t_int "a forged tag is counted" stat_ter_bad 1;
+        t_int "a forged order is not carried out" leds_breath_color 0
+    );
+    // An untagged order on a keyed line.
+    _t_ter_dialed T_TER_KEY (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 T_TER_WELCOME_KEYED);
+    _ter_data nil (_t_ter_frame TER_ORDER 2 0 "color 102030");
+    t_int "an untagged order ends a keyed line" _ter_state TER_WAIT;
+    t_int "and is not carried out" leds_breath_color 0;
+
+    // A server that cannot prove our key (another nonce of ours: the
+    // welcome's tag no longer verifies).
+    _t_ter_dialed T_TER_KEY (_t_rep "\$33" 8);
+    _ter_data nil (strcat T_TER_101 T_TER_WELCOME_KEYED);
+    t_int "an unproven server is left" _ter_state TER_WAIT;
+    t_true "and called again much later" ((_ter_next_ms - time_ms) >= (TER_STRANGER_MS - 1000));
+    // A server that does not know our key at all (it let us go, or
+    // we were claimed elsewhere): a line restricted to a claim.
+    _t_ter_dialed T_TER_KEY (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 _t_ter_welcome_open);
+    t_int "a keyed rabbit takes an open line, restricted" _ter_auth TER_AUTH_RESTRICTED;
+    set leds_breath_color = 0;
+    _ter_data nil (_t_ter_frame TER_ORDER 2 0 "color 102030");
+    let _t_ter_last -> [_ _ _ _ _ body] in
+        _t_contains "a restricted line refuses an order" body "err restricted";
+    t_int "and does not carry it out" leds_breath_color 0;
+    _ter_data nil (_t_ter_frame TER_ORDER 3 0 "led 1 ff0000");
+    let _t_ter_last -> [_ _ _ _ _ body] in
+        t_eq "a claim's lights pass" body "ok led";
+    // A new key, before any press: refused. A claim, a press: proof
+    // under the old key, and the new key taken.
+    _ter_data nil (_t_ter_frame TER_KEY 4 0 (_t_rep "\$44" 32));
+    let _t_ter_last -> [_ _ _ _ _ body] in
+        _t_contains "no new key without a press" body "err key";
+    t_eq "the old key kept" _ter_key T_TER_KEY;
+    set _t_ter_out = nil;
+    _ter_data nil (_t_ter_frame TER_ORDER 5 0 "claim abc123");
+    t_true "a claim waits for the press" (_t_ter_out == nil);
+    claim_press;
+    let _t_ter_last -> [type _ _ _ ref body] in
+    (
+        t_int "the press answers the claim" ref 5;
+        t_eq "with its proof under the key" (ter_lower body)
+            "claim pressed a5aeee54218d00f9297a5f25a7f303d1"
+    );
+    set CLAPIER_HOST = "clapier.example.org";
+    _ter_data nil (_t_ter_frame TER_KEY 6 0 (_t_rep "\$44" 32));
+    t_eq "after a press, the new key" _ter_key (_t_rep "\$44" 32);
+    t_true "and no ticket from the old" (fetch_ticket == nil);
+    0;;
+
+// The claim on the LAN's port: answered at once, the press logged;
+// without a key, a plain press; no press, no claim.
+fun _t_ter_claim_lan =
+    set _ter_key = nil;
+    set claim_seq = nil;
+    _t_contains "claim on the port" (ctl_exec "claim n0nce") "ok claim waiting";
+    t_true "a claim waits" (claim_nonce != nil);
+    t_int "a press answers it" claim_press 1;
+    t_true "the claim is over" (claim_nonce == nil);
+    t_int "a press with no claim is nothing" claim_press 0;
+    _t_contains "a claim needs its nonce" (ctl_exec "claim ") "err";
+    t_true "a recent press" (claim_pressed_since 60000);
+    0;;
+
+// The fetch ticket: from the key, in every fetch.
+fun _t_ter_ticket =
+    t_eq "ticket golden" (ter_lower (ter_ticket (hmac_prep T_TER_KEY)))
+        "cba22a738eb2f362f32a5d7ae16a2865";
+    let net_mac -> km in
+    (
+        set fetch_ticket = nil;
+        t_eq "no ticket, the mac alone" rabbit_query "?m=0123456789ab";
+        set fetch_ticket = "cba22a73";
+        t_eq "with its ticket" rabbit_query "?m=0123456789ab&t=cba22a73";
+        set fetch_ticket = nil
+    );
+    0;;
+
+// What a call that does not open says about the next one.
+fun _t_ter_refused =
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    set _ter_fails = 0;
+    _ter_data nil "HTTP/1.0 404 Not Found\13\10Content-Length: 9\13\10\13\10not found";
+    t_int "an older clapier: the line waits" _ter_state TER_WAIT;
+    t_true "an older clapier: ten minutes" ((_ter_next_ms - time_ms) >= (TER_STRANGER_MS - 1000));
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    _ter_data nil "HTTP/1.1 503 Service Unavailable\13\10retry-after: 30\13\10\13\10";
+    t_true "a busy server: its pause" (((_ter_next_ms - time_ms) >= 29000)
+        && ((_ter_next_ms - time_ms) <= 38000));
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 (ter_header TER_ORDER 0 2000 1 0));
+    t_int "a frame too long ends it" _ter_state TER_WAIT;
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 (_t_ter_frame TER_ORDER 1 0 "ping"));
+    t_int "an order before the welcome ends it" _ter_state TER_WAIT;
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    _ter_data nil (_t_rep "x" 1100);
+    t_int "an endless http head ends it" _ter_state TER_WAIT;
+    // A bye with a pause.
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 _t_ter_welcome_open);
+    _ter_data nil (_t_ter_frame TER_BYE 2 0 (strcat (word2 120) "maintenance"));
+    t_true "bye: its pause" ((_ter_next_ms - time_ms) >= 119000);
+    _t_contains "bye: its reason" _ter_why "maintenance";
+    0;;
+
+// Events: sent while up, counted and dropped beyond the burst.
+fun _t_ter_events =
+    _t_ter_dialed nil (_t_rep "\$11" 8);
+    _ter_data nil (strcat T_TER_101 _t_ter_welcome_open);
+    set _ter_tokens = TER_TOKENS;
+    set _ter_tokens_ms = time_ms;
+    set stat_ter_dropped = 0;
+    terrier_event "button click";
+    let _t_ter_last -> [type _ _ _ _ body] in
+    (
+        t_int "event sent" type TER_EVENT;
+        t_eq "event body" body "button click"
+    );
+    for i = 0; i < 15; i + 1 do terrier_event "ear 0";
+    t_int "a burst is cut" stat_ter_dropped 6;
+    _ter_log "garenne 0.16.0 up=1s link=4";
+    let _t_ter_last -> [type _ _ _ _ body] in
+        t_eq "pulses stay on the lan" body "ear 0";
+    0;;
+
+fun t_terrier =
+    let net_mac -> km in
+    let CLAPIER_HOST -> kh in
+    let leds_breath_color -> kc in
+    (
+        set net_mac = "\$01\$23\$45\$67\$89\$AB";
+        set _ter_hook = #_t_ter_capture;
+        set _ter_slot_hook = #_t_ter_slot_capture;
+        _t_ter_pure;
+        _t_ter_open;
+        _t_ter_keyed;
+        _t_ter_refused;
+        _t_ter_events;
+        _t_ter_claim_lan;
+        _t_ter_ticket;
+        set _ter_hook = nil;
+        set _ter_slot_hook = nil;
+        set _ter_state = TER_IDLE;
+        set _ter_key = nil;
+        set net_mac = km;
+        set CLAPIER_HOST = kh;
+        set leds_breath_color = kc
+    );
+    0;;

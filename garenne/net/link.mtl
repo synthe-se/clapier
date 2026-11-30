@@ -150,14 +150,31 @@ fun _link_garp task =
     if netState == NET_CONNECTED then arp_announce else 0;
     TaskRun;;
 
-// The config sector's server field is where clapier really lives; the
-// wire.mtl default only survives a hostname (no DNS) or an unreadable
-// sector. Returns 1 when the sector's address was adopted.
+// The config sector's server field is where clapier really lives: its
+// host and port are adopted, and a dotted quad is the address at once
+// (a name waits for net/dns.mtl). The wire.mtl default only survives
+// an unreadable sector. Returns 1 when the sector's server was adopted.
 fun link_apply_server conf =
     if conf == nil then 0
-    else let conf_server_ip conf -> sip in
-    if sip == nil then 0
-    else (set CLAPIER_IP = sip; 1);;
+    else let conf_server conf -> url in
+    let url_host url -> host in
+    let url_port url -> port in
+    if (host == nil) || (port == nil) then 0
+    else
+    (
+        set CLAPIER_HOST = host;
+        set CLAPIER_PORT = port;
+        let url_ip url -> sip in
+        if sip != nil then (set CLAPIER_IP = sip; 0) else 0;
+        1
+    );;
+
+// The server as it goes in a Host header: its port only when it is not
+// HTTP's own.
+fun clapier_host_header =
+    if CLAPIER_HOST == nil then ip_str CLAPIER_IP
+    else if CLAPIER_PORT == 80 then CLAPIER_HOST
+    else strcatlist CLAPIER_HOST :: ":" :: (itoa CLAPIER_PORT) :: nil;;
 
 // The one-line identity card for ctl conf. The PMK never leaves.
 fun link_conf_summary =
@@ -168,6 +185,8 @@ fun link_conf_summary =
         " crypt=" :: (itoa (conf_crypt _link_conf)) ::
         " magic=" :: (itoa (conf_magic _link_conf)) ::
         " srv=" :: (conf_server _link_conf) ::
+        " host=" :: (if CLAPIER_HOST == nil then "-" else CLAPIER_HOST) ::
+        " port=" :: (itoa CLAPIER_PORT) ::
         " srvip=" :: (let conf_server_ip _link_conf -> sip in
                       if sip == nil then "-" else ip_str sip) ::
         " fw=" :: env_firmware :: nil;;

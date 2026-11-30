@@ -84,14 +84,53 @@ fun _quad h =
     if (q0 == nil) || (q1 == nil) || (q2 == nil) || (q3 == nil) then nil
     else strcatlist (ctoa q0) :: (ctoa q1) :: (ctoa q2) :: (ctoa q3) :: nil;;
 
-// A server URL in the config sector's shape, "ip[:port][/path]". The
-// pieces are pure so the tests feed them strings.
+fun _host_label_char c =
+    ((c >= 97) && (c <= 122)) || ((c >= 65) && (c <= 90))
+        || ((c >= 48) && (c <= 57)) || (c == 45) || (c == 95);;
+
+fun _host_name_ok_at s i run =
+    if i >= (strlen s) then (run > 0) && (run <= 63)
+    else let strget s i -> c in
+    if c == 46 then
+        (if (run == 0) || (run > 63) then 0 else _host_name_ok_at s (i + 1) 0)
+    else if _host_label_char c then _host_name_ok_at s (i + 1) (run + 1)
+    else 0;;
+
+// A host name as DNS carries it: dot-separated labels of letters,
+// digits, hyphens (and underscores, which resolvers pass), 1 to 63
+// bytes each, 253 in all. Nothing else is ever put on the wire.
+fun host_name_ok s =
+    (s != nil) && ((strlen s) > 0) && ((strlen s) <= 253)
+        && (_host_name_ok_at s 0 0);;
+
+// Digits and dots only: a broken dotted quad, never a name (no
+// top-level domain is all digits), so never asked of DNS.
+fun _host_numeric s i =
+    if i >= (strlen s) then 1
+    else let strget s i -> c in
+    if (c == 46) || ((c >= 48) && (c <= 57)) then _host_numeric s (i + 1)
+    else 0;;
+
+// A server URL in the config sector's shape, "host[:port][/path]",
+// the host a dotted quad or a name. The pieces are pure so the tests
+// feed them strings.
 fun _url_hostport url =
     let strfind url 0 "/" 0 nil -> sl in
     if (sl == nil) || (sl < 0) then url else strsub url 0 sl;;
 
-// The host part as a 4-byte IP when it is a dotted quad (our LAN case);
-// nil when it is a hostname - we have no DNS and no need for one yet.
+// The host part as written: a dotted quad or a name, nil when it is
+// neither (empty, stray characters).
+fun url_host url =
+    let _url_hostport url -> hostport in
+    let strfind hostport 0 ":" 0 nil -> co in
+    let if (co == nil) || (co < 0) then hostport else strsub hostport 0 co -> host in
+    if (_quad host) != nil then host
+    else if (host_name_ok host) && !(_host_numeric host 0) then host
+    else nil;;
+
+// The host part as a 4-byte IP when it is a dotted quad (the LAN
+// case, no DNS asked); nil when it is a name, which net/dns.mtl
+// resolves.
 fun url_ip url =
     let _url_hostport url -> hostport in
     let strfind hostport 0 ":" 0 nil -> co in
@@ -122,11 +161,12 @@ const _CONF_NULS = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0
 
 // The server field as it goes into the sector: the URL NUL padded to
 // 41 bytes, or nil when garenne could not find its way back from it
-// (no dotted quad, bad port, too long for the field).
+// (no dotted quad nor host name, bad port, too long for the field).
+// The boot resolves names itself, and so does garenne now.
 fun conf_server_field url =
     let strlen url -> n in
-    if (n < 7) || (n >= CONF_SERVER_LEN) then nil
-    else if ((url_ip url) == nil) || ((url_port url) == nil) then nil
+    if (n < 3) || (n >= CONF_SERVER_LEN) then nil
+    else if ((url_host url) == nil) || ((url_port url) == nil) then nil
     else strcat url (strsub _CONF_NULS 0 (CONF_SERVER_LEN - n));;
 
 // Rewrites the server field alone: sysSave patches the bytes it is

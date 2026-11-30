@@ -1,0 +1,253 @@
+// SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), for the terrier's
+// frame tags (docs/terrier.md). The VM has no hash native: its ints
+// are 31 bits wide, so every 32-bit word lives as two 16-bit halves,
+// high then low, and no intermediate ever needs more than 20 bits.
+// Rotations take the bits that wrap around through a mask first, so
+// no shift ever overflows.
+//
+// What it costs is measured, not guessed (see docs/terrier.md): one
+// 64-byte block per few milliseconds of the rabbit's VM, a tag over a
+// short frame is two blocks once the key's pads are absorbed.
+
+const _SHA_IV = {
+    0x6a09 0xe667 0xbb67 0xae85 0x3c6e 0xf372 0xa54f 0xf53a
+    0x510e 0x527f 0x9b05 0x688c 0x1f83 0xd9ab 0x5be0 0xcd19
+};;
+
+const _SHA_K = {
+    0x428a 0x2f98 0x7137 0x4491 0xb5c0 0xfbcf 0xe9b5 0xdba5
+    0x3956 0xc25b 0x59f1 0x11f1 0x923f 0x82a4 0xab1c 0x5ed5
+    0xd807 0xaa98 0x1283 0x5b01 0x2431 0x85be 0x550c 0x7dc3
+    0x72be 0x5d74 0x80de 0xb1fe 0x9bdc 0x06a7 0xc19b 0xf174
+    0xe49b 0x69c1 0xefbe 0x4786 0x0fc1 0x9dc6 0x240c 0xa1cc
+    0x2de9 0x2c6f 0x4a74 0x84aa 0x5cb0 0xa9dc 0x76f9 0x88da
+    0x983e 0x5152 0xa831 0xc66d 0xb003 0x27c8 0xbf59 0x7fc7
+    0xc6e0 0x0bf3 0xd5a7 0x9147 0x06ca 0x6351 0x1429 0x2967
+    0x27b7 0x0a85 0x2e1b 0x2138 0x4d2c 0x6dfc 0x5338 0x0d13
+    0x650a 0x7354 0x766a 0x0abb 0x81c2 0xc92e 0x9272 0x2c85
+    0xa2bf 0xe8a1 0xa81a 0x664b 0xc24b 0x8b70 0xc76c 0x51a3
+    0xd192 0xe819 0xd699 0x0624 0xf40e 0x3585 0x106a 0xa070
+    0x19a4 0xc116 0x1e37 0x6c08 0x2748 0x774c 0x34b0 0xbcb5
+    0x391c 0x0cb3 0x4ed8 0xaa4a 0x5b9c 0xca4f 0x682e 0x6ff3
+    0x748f 0x82ee 0x78a5 0x636f 0x84c8 0x7814 0x8cc7 0x0208
+    0x90be 0xfffa 0xa450 0x6ceb 0xbef9 0xa3f7 0xc671 0x78f2
+};;
+
+// Scratch kept for the life of the VM: the message schedule (64 words
+// as 128 halves) and the working variables a..h (16 halves). One
+// allocation each, never garbage.
+var _sha_w = nil;;
+var _sha_v = nil;;
+
+// The helpers below answer through these two: a pair allocated per
+// call would be a pair of garbage per round.
+var _sx_h = 0;;
+var _sx_l = 0;;
+
+// Big sigma 0: rotr 2 ^ rotr 13 ^ rotr 22.
+fun _sha_bsig0 h l =
+    set _sx_l = ((l >> 2) | ((h & 0x3) << 14))
+        ^ ((l >> 13) | ((h & 0x1FFF) << 3))
+        ^ ((h >> 6) | ((l & 0x3F) << 10));
+    set _sx_h = ((h >> 2) | ((l & 0x3) << 14))
+        ^ ((h >> 13) | ((l & 0x1FFF) << 3))
+        ^ ((l >> 6) | ((h & 0x3F) << 10));
+    0;;
+
+// Big sigma 1: rotr 6 ^ rotr 11 ^ rotr 25.
+fun _sha_bsig1 h l =
+    set _sx_l = ((l >> 6) | ((h & 0x3F) << 10))
+        ^ ((l >> 11) | ((h & 0x7FF) << 5))
+        ^ ((h >> 9) | ((l & 0x1FF) << 7));
+    set _sx_h = ((h >> 6) | ((l & 0x3F) << 10))
+        ^ ((h >> 11) | ((l & 0x7FF) << 5))
+        ^ ((l >> 9) | ((h & 0x1FF) << 7));
+    0;;
+
+// Small sigma 0: rotr 7 ^ rotr 18 ^ shr 3.
+fun _sha_ssig0 h l =
+    set _sx_l = ((l >> 7) | ((h & 0x7F) << 9))
+        ^ ((h >> 2) | ((l & 0x3) << 14))
+        ^ ((l >> 3) | ((h & 0x7) << 13));
+    set _sx_h = ((h >> 7) | ((l & 0x7F) << 9))
+        ^ ((l >> 2) | ((h & 0x3) << 14))
+        ^ (h >> 3);
+    0;;
+
+// Small sigma 1: rotr 17 ^ rotr 19 ^ shr 10.
+fun _sha_ssig1 h l =
+    set _sx_l = ((h >> 1) | ((l & 0x1) << 15))
+        ^ ((h >> 3) | ((l & 0x7) << 13))
+        ^ ((l >> 10) | ((h & 0x3FF) << 6));
+    set _sx_h = ((l >> 1) | ((h & 0x1) << 15))
+        ^ ((l >> 3) | ((h & 0x7) << 13))
+        ^ (h >> 10);
+    0;;
+
+fun _sha_scratch =
+    if _sha_w == nil then
+    (
+        set _sha_w = tabnew 0 128;
+        set _sha_v = tabnew 0 16;
+        0
+    )
+    else 0;;
+
+// One 64-byte block of s at off into the state st (16 halves).
+fun _sha_block st s off =
+    let _sha_w -> w in
+    let _sha_v -> v in
+    (
+        for i = 0; i < 16 do
+        (
+            set w.(i + i) = strgetword s (off + (i << 2));
+            set w.(i + i + 1) = strgetword s (off + (i << 2) + 2)
+        );
+        for t = 16; t < 64 do
+        (
+            let t + t -> j in
+            (
+                _sha_ssig1 w.(j - 4) w.(j - 3);
+                let _sx_h -> s1h in
+                let _sx_l -> s1l in
+                (
+                    _sha_ssig0 w.(j - 30) w.(j - 29);
+                    let s1l + w.(j - 13) + _sx_l + w.(j - 31) -> lo in
+                    (
+                        set w.(j + 1) = lo & 0xFFFF;
+                        set w.j = (s1h + w.(j - 14) + _sx_h + w.(j - 32) + (lo >> 16)) & 0xFFFF
+                    )
+                )
+            )
+        );
+        for i = 0; i < 16 do set v.i = st.i;
+        for t = 0; t < 64 do
+        (
+            let t + t -> j in
+            (
+                // T1 = h + S1(e) + Ch(e, f, g) + K[t] + W[t]
+                _sha_bsig1 v.8 v.9;
+                let v.15 + _sx_l + ((v.9 & v.11) ^ ((v.9 ^ 0xFFFF) & v.13))
+                    + _SHA_K.(j + 1) + w.(j + 1) -> t1 in
+                let (v.14 + _sx_h + ((v.8 & v.10) ^ ((v.8 ^ 0xFFFF) & v.12))
+                    + _SHA_K.j + w.j + (t1 >> 16)) & 0xFFFF -> t1h in
+                let t1 & 0xFFFF -> t1l in
+                (
+                    // T2 = S0(a) + Maj(a, b, c)
+                    _sha_bsig0 v.0 v.1;
+                    let _sx_l + ((v.1 & v.3) ^ (v.1 & v.5) ^ (v.3 & v.5)) -> t2 in
+                    let (_sx_h + ((v.0 & v.2) ^ (v.0 & v.4) ^ (v.2 & v.4)) + (t2 >> 16)) & 0xFFFF -> t2h in
+                    let t2 & 0xFFFF -> t2l in
+                    (
+                        set v.14 = v.12; set v.15 = v.13;
+                        set v.12 = v.10; set v.13 = v.11;
+                        set v.10 = v.8;  set v.11 = v.9;
+                        // e = d + T1, from d before it moves
+                        let v.7 + t1l -> e in
+                        (
+                            set v.9 = e & 0xFFFF;
+                            set v.8 = (v.6 + t1h + (e >> 16)) & 0xFFFF
+                        );
+                        set v.6 = v.4; set v.7 = v.5;
+                        set v.4 = v.2; set v.5 = v.3;
+                        set v.2 = v.0; set v.3 = v.1;
+                        let t1l + t2l -> a in
+                        (
+                            set v.1 = a & 0xFFFF;
+                            set v.0 = (t1h + t2h + (a >> 16)) & 0xFFFF
+                        )
+                    )
+                )
+            )
+        );
+        for i = 0; i < 16; i + 2 do
+        (
+            let st.(i + 1) + v.(i + 1) -> lo in
+            (
+                set st.(i + 1) = lo & 0xFFFF;
+                set st.i = (st.i + v.i + (lo >> 16)) & 0xFFFF
+            )
+        );
+        0
+    );;
+
+fun _sha_copy src =
+    let tabnew 0 16 -> st in
+    (
+        for i = 0; i < 16 do set st.i = src.i;
+        st
+    );;
+
+// A fresh state, at the initial hash value.
+fun sha256_state = _sha_scratch; _sha_copy _SHA_IV;;
+
+// Absorbs the 64 bytes of a full block into st: what the HMAC pads
+// are (prefix bytes before the message proper).
+fun sha256_absorb st block =
+    _sha_scratch;
+    _sha_block st block 0;
+    st;;
+
+fun _sha_digest st =
+    let strnew 32 -> out in
+    (
+        for i = 0; i < 16 do strputword out (i + i) st.i;
+        out
+    );;
+
+// Finishes st over msg, prefix bytes having been absorbed already
+// (a multiple of 64): padding, length in bits, last blocks. Returns
+// the 32-byte digest; st is consumed.
+fun sha256_finish st prefix msg =
+    _sha_scratch;
+    let strlen msg -> n in
+    let ((n + 9 + 63) >> 6) << 6 -> padded in
+    let strnew padded -> buf in
+    let (prefix + n) << 3 -> bits in
+    (
+        strcpy buf 0 msg 0 n;
+        strset buf n 0x80;
+        for i = n + 1; i < padded do strset buf i 0;
+        // bits < 2^24: the length's upper bytes stay zero
+        strset buf (padded - 3) ((bits >> 16) & 255);
+        strset buf (padded - 2) ((bits >> 8) & 255);
+        strset buf (padded - 1) (bits & 255);
+        for off = 0; off < padded; off + 64 do _sha_block st buf off;
+        _sha_digest st
+    );;
+
+fun sha256 msg = sha256_finish sha256_state 0 msg;;
+
+// The key's two pads, absorbed once: [inner outer] states. A key
+// longer than a block is hashed first (RFC 2104); ours are 32 bytes.
+fun _hmac_pad key x =
+    let strnew 64 -> b in
+    (
+        for i = 0; i < 64 do
+            strset b i ((if i < (strlen key) then strget key i else 0) ^ x);
+        b
+    );;
+
+fun hmac_prep key =
+    let if (strlen key) > 64 then sha256 key else key -> k in
+    [(sha256_absorb sha256_state (_hmac_pad k 0x36))
+     (sha256_absorb sha256_state (_hmac_pad k 0x5c))];;
+
+// HMAC-SHA256 of msg under prepared pads: two blocks for a short msg.
+fun hmac_with prep msg =
+    let prep -> [ist ost] in
+    let sha256_finish (_sha_copy ist) 64 msg -> inner in
+    sha256_finish (_sha_copy ost) 64 inner;;
+
+fun hmac_sha256 key msg = hmac_with (hmac_prep key) msg;;
+
+// Constant-time comparison of two equal-length strings: a tag check
+// must not tell how many leading bytes were right.
+fun ct_equal a b =
+    if (strlen a) != (strlen b) then 0
+    else
+    let 0 -> d in
+    (
+        for i = 0; i < (strlen a) do set d = d | ((strget a i) ^ (strget b i));
+        d == 0
+    );;

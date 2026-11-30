@@ -28,8 +28,10 @@
 //!   schema, from the offline data in `.sqlx/` at the repository's root:
 //!   building needs no database and no network.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -116,9 +118,33 @@ impl From<sqlx::migrate::MigrateError> for OpenError {
     }
 }
 
+/// The rabbits' keys, by MAC, as the last commit left them: what the
+/// lines read on every call a rabbit makes, without a query.
+type Keys = Arc<RwLock<HashMap<String, RabbitKey>>>;
+
 pub struct Store {
     pool: SqlitePool,
     path: Option<PathBuf>,
+    keys: Keys,
+}
+
+/// Every rabbit's key, read whole (a few thousand rows at the very most).
+async fn load_keys(pool: &SqlitePool) -> Result<HashMap<String, RabbitKey>, sqlx::Error> {
+    Ok(
+        sqlx::query!(r#"SELECT mac AS "mac!", key_id, key_secret, key_issued FROM rabbits"#)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let key = RabbitKey {
+                    id: Id(r.key_id),
+                    secret: r.key_secret,
+                    issued: unix(r.key_issued),
+                };
+                (r.mac, key)
+            })
+            .collect(),
+    )
 }
 
 /// The connection settings every connection gets.
@@ -164,7 +190,11 @@ impl Store {
             .await
             .expect("sqlite in memory");
         MIGRATOR.run(&pool).await.expect("schema");
-        Self { pool, path: None }
+        Self {
+            pool,
+            path: None,
+            keys: Keys::default(),
+        }
     }
 
     /// Opens the database in `dir` (made private if needed), checks it,
@@ -187,8 +217,10 @@ impl Store {
         let store = Self {
             pool,
             path: Some(path),
+            keys: Keys::default(),
         };
         store.import_json(dir).await?;
+        *store.keys.write().expect("keys") = load_keys(&store.pool).await?;
         Ok(store)
     }
 
@@ -201,6 +233,8 @@ impl Store {
     pub async fn read(&self) -> Result<Db, Fail> {
         Ok(Db {
             tx: self.pool.begin().await?,
+            keys: None,
+            rabbits_changed: false,
         })
     }
 
@@ -208,7 +242,15 @@ impl Store {
     pub async fn write(&self) -> Result<Db, Fail> {
         Ok(Db {
             tx: self.pool.begin_with("BEGIN IMMEDIATE").await?,
+            keys: Some((self.keys.clone(), self.pool.clone())),
+            rabbits_changed: false,
         })
+    }
+
+    /// A rabbit's key, from memory: no query, no waiting. Current as of
+    /// the last committed claim or release.
+    pub fn rabbit_key(&self, mac: &str) -> Option<RabbitKey> {
+        self.keys.read().expect("keys").get(mac).cloned()
     }
 
     /// A consistent copy of the database at `to`, taken while it runs
@@ -269,6 +311,9 @@ impl Store {
 /// these methods. Dropped without [`Db::commit`], nothing it did is kept.
 pub struct Db {
     tx: Transaction<'static, Sqlite>,
+    /// For a change: the keys in memory, reloaded if it touched a rabbit.
+    keys: Option<(Keys, SqlitePool)>,
+    rabbits_changed: bool,
 }
 
 fn role_text(role: Role) -> &'static str {
@@ -372,6 +417,11 @@ impl Db {
     /// Keeps what this transaction did.
     pub async fn commit(self) -> Result<(), Fail> {
         self.tx.commit().await?;
+        if self.rabbits_changed
+            && let Some((keys, pool)) = self.keys
+        {
+            *keys.write().expect("keys") = load_keys(&pool).await?;
+        }
         Ok(())
     }
 
@@ -881,6 +931,7 @@ impl Db {
     /// A household gone: its rabbits let go, its invitations void (its
     /// members, rabbits and invitations go with it, by foreign key).
     pub async fn delete_household(&mut self, household: &Id) -> Result<Removed, Fail> {
+        self.rabbits_changed = true;
         let rabbits = self
             .rabbits_in(household)
             .await?
@@ -993,6 +1044,7 @@ impl Db {
             return Err("claim_taken".into());
         }
         let key = RabbitKey::issue();
+        self.rabbits_changed = true;
         let (hid, by, at, kid, issued) = (
             household.as_str(),
             by.map(Id::as_str),
@@ -1018,6 +1070,7 @@ impl Db {
     /// A rabbit let go: owned by nobody, its key destroyed.
     pub async fn release(&mut self, mac: &str) -> Result<Option<Ownership>, Fail> {
         let was = self.ownership(mac).await?;
+        self.rabbits_changed = true;
         sqlx::query!("DELETE FROM rabbits WHERE mac = ?1", mac)
             .execute(&mut *self.tx)
             .await?;
@@ -1490,6 +1543,7 @@ impl Db {
 
     /// Everything a JSON state held, into this (empty) database.
     pub async fn import(&mut self, data: &crate::legacy::Data) -> Result<(), Fail> {
+        self.rabbits_changed = true;
         for a in &data.accounts {
             let (id, key, created, handle) = (
                 a.id.as_str(),

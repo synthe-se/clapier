@@ -109,9 +109,37 @@ pub fn server_field(ip: Ipv4Addr, port: u16) -> String {
     }
 }
 
-/// An address the person gave clapier (`--advertise`): `IP[:PORT]`,
-/// with or without the `/vl` that rabbits ask under. Anything a rabbit
-/// could not use is refused at start, not discovered at its first boot.
+/// A host name a rabbit can resolve: DNS labels (letters, digits,
+/// hyphens) of 1 to 63 bytes, 253 in all, not all digits (a broken
+/// dotted quad), and not a `.local` name, which only multicast DNS
+/// answers and the rabbit asks its router (garenne/net/dns.mtl).
+pub fn host_name_ok(host: &str) -> bool {
+    let label_ok = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(label_ok)
+        && !host.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        && !host.to_ascii_lowercase().ends_with(".local")
+        && !host.eq_ignore_ascii_case("localhost")
+}
+
+/// The same server field for a host name.
+fn server_field_named(host: &str, port: u16) -> String {
+    if port == 80 {
+        format!("{host}/vl")
+    } else {
+        format!("{host}:{port}/vl")
+    }
+}
+
+/// An address the person gave clapier (`--advertise`): `IP[:PORT]` or
+/// `NAME[:PORT]`, with or without the `/vl` that rabbits ask under.
+/// Anything a rabbit could not use is refused at start, not discovered
+/// at its first boot.
 pub fn parse_advertise(raw: &str) -> Result<String, String> {
     let bare = raw.trim().trim_end_matches('/');
     let bare = bare.strip_suffix("/vl").unwrap_or(bare);
@@ -120,10 +148,16 @@ pub fn parse_advertise(raw: &str) -> Result<String, String> {
         Some((host, port)) => (host, port.parse::<u16>().ok().filter(|p| *p != 0)),
         None => (bare, Some(80)),
     };
-    match (host.parse::<Ipv4Addr>(), port) {
-        (Ok(ip), Some(port)) if !ip.is_unspecified() => Ok(server_field(ip, port)),
+    let field = match (host.parse::<Ipv4Addr>(), port) {
+        (Ok(ip), Some(port)) if !ip.is_unspecified() => Some(server_field(ip, port)),
+        (Err(_), Some(port)) if host_name_ok(host) => Some(server_field_named(host, port)),
+        _ => None,
+    };
+    match field {
+        // the config sector keeps 40 characters
+        Some(field) if field.len() <= 40 => Ok(field),
         _ => Err(format!(
-            "--advertise {raw}: a rabbit needs a dotted IPv4 address and a port, like 192.168.1.10 or 192.168.1.10:8080 (it has no DNS)"
+            "--advertise {raw}: a rabbit needs a dotted IPv4 address or a name its router resolves (not .local), and a port, like 192.168.1.10:8080 or clapier.example.org, 40 characters at most with /vl"
         )),
     }
 }
@@ -216,8 +250,20 @@ mod tests {
             parse_advertise("192.168.1.10:80/vl").as_deref(),
             Ok("192.168.1.10/vl")
         );
+        assert_eq!(
+            parse_advertise("Clapier.example.org").as_deref(),
+            Ok("Clapier.example.org/vl")
+        );
+        assert_eq!(
+            parse_advertise("burrow.example.org:8080/vl").as_deref(),
+            Ok("burrow.example.org:8080/vl")
+        );
         for refused in [
             "clapier.local",
+            "localhost",
+            "300.1.2.3",
+            "clap_er!.org",
+            "a-name-so-long-that-it-cannot-fit-the-sector.example.org",
             "0.0.0.0",
             "192.168.1.10:0",
             "192.168.1.10:http",

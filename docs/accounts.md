@@ -197,10 +197,11 @@ reaches its rabbits and no other. A rabbit's own folder answers under
 every route tried across, nothing signed in, a forged CSRF token, a
 cross-site request.
 
-**What is not proven.** The rabbit says who it is with the `m` parameter of
-its requests, its MAC; anyone who knows a rabbit's MAC (printed under it)
-can fetch what its household serves it, by name. The rabbit's key closes
-this once garenne can sign its requests with it (below).
+**What is proven, and where.** The rabbit says who it is with the `m`
+parameter of its requests, its MAC. A rabbit holding its key (garenne
+0.16) adds the ticket the key gives it (`&t=`, `docs/terrier.md`): from
+outside a home network a household's files go only to a fetch that
+carries it. On a home network the MAC still suffices, as before.
 
 ## Claiming a rabbit
 
@@ -221,15 +222,13 @@ proves having it at hand:
   network): one short press while the claim waits. garenne already says
   `button: click` on that channel.
 
-Both work with garenne as it is, where orders reach the rabbit: on a home
-network today. A hosted clapier cannot reach a rabbit behind a household's
-router until the rabbit opens the connection itself (the transport work);
-until then its rabbits can be claimed neither way, and a hosted clapier is
-not ready for rabbits. The better version needs a garenne verb,
-`claim NONCE`: the rabbit blinks, waits for a press, and answers with an
-HMAC of the nonce under its key, over its own connection. That proves the
-press came from that rabbit wherever it is, not just from its address on a
-LAN, and is what a hosted clapier should use once the transport carries it.
+Both work wherever orders reach the rabbit: since garenne 0.16, over the
+line the rabbit opens to its clapier (`docs/terrier.md`), so a hosted
+clapier claims a rabbit behind a household's router too. By the button,
+over a line, clapier sends `claim NONCE`: the rabbit blinks, waits for a
+press, and answers (with an HMAC of the nonce under its key when it holds
+one); a press the line reports as an event counts as well. The claim
+settled, the new key is handed to the rabbit over that same line.
 
 **Letting go.** An owner lets a rabbit go: its ownership and key, its name,
 ear setting, choreographies and lines of the journal are removed; its
@@ -240,9 +239,9 @@ rabbit away is that, then the new person claims it.
 
 Orders reach a rabbit through one function, `clapier::order(app, mac,
 cmd)` (`crates/clapier/src/lib.rs`): every gesture and the claim's lights
-go through it, after the caller decided the person may. Today it sends a
-datagram to the address the fleet last saw the rabbit at; the transport
-replaces its body, keeping its signature.
+go through it, after the caller decided the person may. It takes the
+rabbit's line when it holds one, its control port on a private network,
+and nothing else (`crates/clapier/src/orders.rs`).
 
 The rabbit's key:
 - **created** when the rabbit is claimed (`Data::claim`, `RabbitKey::issue`),
@@ -252,6 +251,9 @@ The rabbit's key:
 - **looked up** with `Data::rabbit_key(mac)` or, from the key's public id,
   `Data::rabbit_by_key(id)`, under `app.store.read(|d| …)`.
 
-Nothing consumes it yet. What the transport can rely on: a rabbit owned
-has exactly one key; a new claim means a new key; a rabbit nobody owns has
-none (it should be served, but treated as nobody's).
+The lines consume it (`terrier::StoreKeyring`): handed to the rabbit
+after its claim, proved at every call, its ticket on every fetch. A
+rabbit owned has exactly one key; a new claim means a new key; a rabbit
+nobody owns has none, and its line is open. A rabbit let go is told to
+forget its key first; one that still holds a key its clapier lost takes
+nothing on its line but a claim.

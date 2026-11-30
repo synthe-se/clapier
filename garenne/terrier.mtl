@@ -1,0 +1,706 @@
+// The terrier: the line the rabbit digs to its clapier and keeps open.
+//
+// A home router lets nothing in, so the rabbit opens the line itself:
+// one TCP connection to the server its settings name, on the port its
+// bytecode came from, upgraded from an HTTP request (so it crosses the
+// proxies a hosted clapier sits behind), then small binary frames both
+// ways. Over it come the orders the control port takes on a LAN (the
+// same verbs, ctl_exec), and go the answers, the rabbit's events and
+// its log lines. docs/terrier.md is the protocol's reference; this
+// file is the rabbit's half.
+//
+// The line is kept, not polled: measured, a keepalive every fifty
+// seconds costs the rabbit one frame each way, where a poll costs a
+// whole TCP connection and still delivers an order up to a period
+// late (docs/terrier.md, "Kept, not polled").
+//
+// When it drops, the rabbit calls again after a pause that doubles
+// from two seconds to five minutes, each one drawn at random in its
+// upper half, so a thousand rabbits do not come back in step to a
+// server that restarts; a server that asks for a pause (BYE, or a 429
+// or 503 with Retry-After) gets it. A server that does not speak
+// terrier (an older clapier) is asked again every ten minutes only.
+//
+// Authenticity, not secrecy (the rabbit cannot do TLS): a rabbit that
+// holds a key for its server proves it, and has the server prove it,
+// at every call, under a key fresh to that call. After that, the
+// frames that carry authority (orders, keys) must bear a 16-byte
+// HMAC-SHA256 tag the rabbit checks; the rest rides on the TCP
+// connection the handshake opened. Not every frame: a 64-byte block
+// of SHA-256 costs this VM about 135 ms (measured in the emulator, on
+// lapin), and the VM stops for it, sound included. docs/terrier.md
+// says what that buys and what it does not. The key is given by the
+// server once, kept in the settings sector, and tied to the server's
+// name: a rabbit that moves house starts without one.
+
+proto claim_pressed_since 1;;
+
+const TER_PATH = "/vl/terrier";;
+const TER_PROTO = "terrier/1";;
+const TER_VERSION = 1;;
+
+const TER_HDR = 8;;
+const TER_TAG = 16;;
+const TER_MAX_BODY = 1024;;
+const TER_F_TAGGED = 1;;
+
+const TER_WELCOME = 1;;
+const TER_HELLO = 2;;
+const TER_ORDER = 3;;
+const TER_ANSWER = 4;;
+const TER_EVENT = 5;;
+const TER_PING = 6;;
+const TER_PONG = 7;;
+const TER_BYE = 8;;
+const TER_KEY = 9;;
+
+const TER_AUTH_OPEN = 0;;
+const TER_AUTH_KEYED = 1;;
+// Ours, not the wire's: the rabbit holds a key, the server does not (it
+// was let go, or claimed elsewhere). It takes a claim and nothing else.
+const TER_AUTH_RESTRICTED = 2;;
+const TER_CLAIM_MS = 45000;;          // a claim waits this long for a press
+const TER_REKEY_MS = 120000;;         // after a press, a new key is taken this long
+
+// The line's states.
+const TER_IDLE = 0;;   // no server to call
+const TER_WAIT = 1;;   // between two calls
+const TER_DIAL = 2;;   // resolving, connecting, upgrading, awaiting WELCOME
+const TER_UP = 3;;
+
+const TER_TICK_MS = 250;;
+const TER_FIRST_MS = 3000;;           // after the start, before the first call
+const TER_FIRST_JITTER_MS = 5000;;
+const TER_BACKOFF_MIN_MS = 2000;;
+const TER_BACKOFF_MAX_MS = 300000;;
+const TER_SETTLED_MS = 60000;;        // a line up this long resets the backoff
+const TER_STRANGER_MS = 600000;;      // a server that does not speak terrier, or not to our key
+const TER_DIAL_MS = 20000;;
+const TER_KEEPALIVE_S = 50;;
+const TER_HTTP_MAX = 1024;;
+const TER_SEQ_MAX = 65000;;           // past this the line is opened afresh
+const TER_TOKENS = 10;;               // events in a burst; one more a second
+
+// The key's slot in the settings sector: beyond Violet's 226 bytes,
+// below lapin's identity card (0xF00) and its last word. "TER1", the
+// server's mark (4 bytes), the key (32).
+const TER_SLOT_AT = 3584;;
+const TER_SLOT_LEN = 40;;
+const TER_SLOT_MAGIC = "TER1";;
+
+var _ter_state = 0;;
+var _ter_conn = nil;;
+var _ter_buf = "";;
+var _ter_upgraded = 0;;
+var _ter_dial_ms = 0;;
+var _ter_next_ms = 0;;
+var _ter_fails = 0;;
+var _ter_up_ms = 0;;
+var _ter_retry_ms = nil;;     // the pause the server asked for, used by the next failure
+var _ter_reopen = 0;;
+var _ter_tx_seq = 0;;
+var _ter_rx_seq = 0;;
+var _ter_nr = "";;            // our nonce for this call
+var _ter_seed = "";;          // the last server nonce, folded into the next of ours
+var _ter_prep = nil;;         // the session key's pads; nil on an open line
+var _ter_auth = 0;;
+var _ter_keepalive_ms = 50000;;
+var _ter_last_rx_ms = 0;;
+var _ter_last_tx_ms = 0;;
+var _ter_key = nil;;          // our key for this server, nil when we hold none
+var _ter_key_prep = nil;;     // its pads, absorbed once (two blocks saved per call)
+var _ter_why = "not called yet";;
+var _ter_tokens = 10;;
+var _ter_tokens_ms = 0;;
+var _ter_hook = nil;;         // test seam: fun [bytes] I, in place of tcp_write
+var _ter_slot_hook = nil;;    // test seam: fun [slot] I, in place of the flash write
+var claim_nonce = nil;;
+var claim_seq = nil;;          // the order awaiting the press, on the line
+var _claim_until = 0;;
+var _claim_pressed_ms = nil;;
+var _claim_phase = 0;;
+var stat_ter_dials = 0;;
+var stat_ter_ups = 0;;
+var stat_ter_orders = 0;;
+var stat_ter_events = 0;;
+var stat_ter_dropped = 0;;
+var stat_ter_bad = 0;;
+
+fun hex_str s = _mac_hex s 0;;
+
+fun _ter_zeros n =
+    let strnew n -> z in
+    (
+        for i = 0; i < n do strset z i 0;
+        z
+    );;
+
+fun _ter_lower_at s i =
+    if i >= (strlen s) then s
+    else let strget s i -> c in
+    (
+        if (c >= 65) && (c <= 90) then (strset s i (c + 32); 0) else 0;
+        _ter_lower_at s (i + 1)
+    );;
+
+fun ter_lower s = _ter_lower_at (strsub s 0 (strlen s)) 0;;
+
+// ---- the frame, pure ------------------------------------------------
+
+fun ter_header type flags len seq ref =
+    strcatlist (ctoa type) :: (ctoa flags) :: (word2 len) :: (word2 seq) :: (word2 ref) :: nil;;
+
+// [type flags len seq ref], nil until 8 bytes are there.
+fun ter_head buf =
+    if (strlen buf) < TER_HDR then nil
+    else [(strget buf 0) (strget buf 1) (strgetword buf 2) (strgetword buf 4) (strgetword buf 6)];;
+
+// The tag: HMAC-SHA256 under the session key over the direction ("R"
+// from the rabbit, "S" from the server), the header and the body,
+// first 16 bytes. The header carries the sequence number, so a frame
+// can be neither replayed nor moved, and the direction keeps one from
+// being reflected.
+fun ter_tag prep dir hdr body =
+    strsub (hmac_with prep (strcatlist dir :: hdr :: body :: nil)) 0 TER_TAG;;
+
+// The key of one call: both nonces in it, so nothing of another call
+// verifies in this one. key_prep is hmac_prep of the rabbit's key.
+fun ter_session_key key_prep mac nr ns =
+    hmac_with key_prep (strcatlist "terrier1" :: mac :: nr :: ns :: nil);;
+
+// The frames a keyed line must tag from the server, and the rabbit
+// checks: those that carry authority. The server tags everything; the
+// rabbit spends its hashes on these alone.
+fun ter_must_verify type =
+    (type == TER_WELCOME) || (type == TER_ORDER) || (type == TER_KEY);;
+
+// What the rabbit's fetches carry (&t=) to be served its household's
+// files: 16 bytes of HMAC-SHA256(K, "terrier ticket"), in hex.
+fun ter_ticket key_prep = hex_str (strsub (hmac_with key_prep "terrier ticket") 0 16);;
+
+// What names a key without showing it: 4 bytes of its hash, in hex.
+fun ter_kid key = if key == nil then "0" else hex_str (strsub (sha256 key) 0 4);;
+
+// The server a key belongs to: its host, lowercased, and port.
+fun ter_server_mark host port =
+    strsub (sha256 (strcatlist (ter_lower host) :: ":" :: (itoa port) :: nil)) 0 4;;
+
+fun ter_slot_make mark key = strcatlist TER_SLOT_MAGIC :: mark :: key :: nil;;
+
+// The key a slot holds for the server of this mark, else nil.
+fun ter_slot_key slot mark =
+    if (strlen slot) < TER_SLOT_LEN then nil
+    else if vstrcmp slot 0 TER_SLOT_MAGIC 0 4 then nil
+    else if vstrcmp slot 4 mark 0 4 then nil
+    else strsub slot 8 32;;
+
+fun ter_request host mac nr kid =
+    strcatlist "GET " :: TER_PATH ::
+        "?m=" :: (hex_str mac) :: "&v=" :: GARENNE_VERSION ::
+        "&n=" :: (hex_str nr) :: "&k=" :: kid ::
+        " HTTP/1.1\13\10Host: " :: host ::
+        "\13\10User-Agent: garenne/" :: GARENNE_VERSION ::
+        "\13\10Connection: Upgrade\13\10Upgrade: " :: TER_PROTO ::
+        "\13\10\13\10" :: nil;;
+
+// The status of an HTTP answer's first line, -1 when it is not one.
+fun ter_status hdr =
+    if ((strlen hdr) < 12) || (vstrcmp hdr 0 "HTTP/1." 0 7) then (-1)
+    else atoi (strsub hdr 9 3);;
+
+fun _ter_digits s i =
+    if i >= (strlen s) then i
+    else let strget s i -> c in
+    if (c >= 48) && (c <= 57) then _ter_digits s (i + 1) else i;;
+
+// A Retry-After in seconds (1 to 3600), whatever the header's case;
+// nil when there is none that makes sense.
+fun ter_retry_after hdr =
+    let ter_lower hdr -> h in
+    let strfind h 0 "\13\10retry-after:" 0 nil -> at in
+    if (at == nil) || (at < 0) then nil
+    else let at + 14 -> i in
+    let if (i < (strlen h)) && ((strget h i) == 32) then i + 1 else i -> j in
+    let _ter_digits h j -> k in
+    if (k == j) || ((k - j) > 5) then nil
+    else let atoi (strsub h j (k - j)) -> s in
+    if (s < 1) || (s > 3600) then nil else s;;
+
+// The pause before call number fails + 1: doubling from the minimum to
+// the maximum, drawn in its upper half by r (0..1023).
+fun ter_backoff fails r =
+    let if fails > 8 then 8 else fails -> f in
+    let TER_BACKOFF_MIN_MS << f -> b in
+    let if b > TER_BACKOFF_MAX_MS then TER_BACKOFF_MAX_MS else b -> base in
+    (base >> 1) + (((base >> 1) * r) >> 10);;
+
+// 0 to max, max under a million (no product past 30 bits).
+fun _ter_jitter max = (max * (rand & 1023)) >> 10;;
+
+// ---- the line -----------------------------------------------------
+
+fun _ter_write bytes =
+    if _ter_hook != nil then call _ter_hook [bytes]
+    else if _ter_conn != nil then tcp_write _ter_conn bytes
+    else 0;;
+
+// tagged: 1 to tag the frame (a keyed line's HELLO), 0 otherwise.
+fun _ter_send_ex type ref body tagged =
+    if (_ter_conn == nil) && (_ter_hook == nil) then 0
+    else let if (strlen body) > TER_MAX_BODY then strsub body 0 TER_MAX_BODY else body -> b in
+    let tagged && (_ter_prep != nil) -> t in
+    (
+        set _ter_tx_seq = _ter_tx_seq + 1;
+        let ter_header type (if t then TER_F_TAGGED else 0)
+            (strlen b) _ter_tx_seq ref -> hdr in
+        let if t then ter_tag _ter_prep "R" hdr b else "" -> tag in
+        (
+            set _ter_last_tx_ms = time_ms;
+            _ter_write (strcatlist hdr :: b :: tag :: nil)
+        )
+    );;
+
+fun _ter_send type ref body = _ter_send_ex type ref body 0;;
+
+// Fresh for every call, unique rather than secret: what this boot has
+// lived through (time, radio, traffic) and the server's last nonce,
+// hashed (one block: the input stays under 56 bytes). It also reseeds
+// the generator the TCP initial sequence numbers come from, so a
+// stranger off the path cannot guess where the line's bytes sit.
+fun _ter_nonce =
+    let strsub (sha256 (strcatlist net_mac :: (itoa time_ms) :: (itoa netRssi) ::
+        (itoa stat_rx_frames) :: (itoa rand) :: (itoa stat_ter_dials) :: _ter_seed :: nil)) 0 8 -> n in
+    (
+        srand ((strgetword n 0) ^ ((strgetword n 2) << 8) ^ (strgetword n 4));
+        n
+    );;
+
+fun _ter_pulse_body =
+    strcatlist log_pulse_line ::
+        " fw=" :: env_firmware ::
+        " ip=" :: (ip_str NET_IP) :: nil;;
+
+fun _ter_close conn dead =
+    if conn == nil then 0
+    else if dead then tcp_abort conn
+    else if (tcp_close conn) == 0 then tcp_abort conn
+    else 0;;
+
+fun _ter_end why dead =
+    let _ter_conn -> conn in
+    let _ter_state -> was in
+    let (was == TER_UP) && ((time_ms - _ter_up_ms) >= TER_SETTLED_MS) -> settled in
+    (
+        set _ter_conn = nil;
+        set _ter_state = TER_WAIT;
+        set _ter_prep = nil;
+        set _ter_buf = "";
+        set _ter_upgraded = 0;
+        _ter_close conn dead;
+        if settled then set _ter_fails = 0 else 0;
+        let if _ter_retry_ms != nil then _ter_retry_ms + _ter_jitter (_ter_retry_ms >> 2)
+            else ter_backoff _ter_fails (rand & 1023) -> pause in
+        (
+            set _ter_retry_ms = nil;
+            set _ter_fails = _ter_fails + 1;
+            set _ter_next_ms = time_ms + pause;
+            set _ter_why = why;
+            log_send (strcatlist "terrier: " :: why ::
+                ", calling again in " :: (itoa (pause / 1000)) :: "s" :: nil)
+        )
+    );;
+
+fun _ter_fail why = _ter_end why 0;;
+
+// On an open line nothing may be tagged (we could not check it); on a
+// keyed one, the frames that carry authority must be, and verify.
+fun _ter_verified type flags hdr body tag =
+    if _ter_prep == nil then (flags & TER_F_TAGGED) == 0
+    else if !(ter_must_verify type) then 1
+    else ((flags & TER_F_TAGGED) != 0) && (ct_equal tag (ter_tag _ter_prep "S" hdr body));;
+
+// HELLO is short (two blocks to tag); the pulse follows it untagged.
+fun _ter_open auth =
+    set _ter_auth = auth;
+    set _ter_state = TER_UP;
+    set _ter_up_ms = time_ms;
+    set stat_ter_ups = stat_ter_ups + 1;
+    _ter_send_ex TER_HELLO 1 (strcat "garenne " GARENNE_VERSION) 1;
+    _ter_send TER_PING 0 _ter_pulse_body;
+    log_send (strcatlist "terrier: up to " :: clapier_host_header ::
+        (if auth == TER_AUTH_KEYED then ", keyed"
+         else if auth == TER_AUTH_RESTRICTED then ", restricted: it does not know our key"
+         else ", open") :: nil);
+    // The ticket its fetches carry, from the key: two blocks, once.
+    if (auth == TER_AUTH_KEYED) && (fetch_ticket == nil) then
+        (set fetch_ticket = ter_ticket _ter_key_prep; 0)
+    else 0;
+    0;;
+
+// The first frame: the server's nonce, the keepalive it wants, and
+// whether it knows our key. A rabbit with a key talks to nobody that
+// cannot prove it; one without takes an open line, as the LAN's
+// control port always was.
+fun _ter_welcome flags hdr body tag =
+    if (strlen body) < 12 then _ter_fail "short welcome"
+    else if (strget body 0) != TER_VERSION then
+        (set _ter_retry_ms = TER_STRANGER_MS; _ter_fail "another protocol version")
+    else let strget body 1 -> auth in
+    let strgetword body 2 -> ka in
+    let strsub body 4 8 -> ns in
+    (
+        set _ter_seed = ns;
+        set _ter_keepalive_ms = (if (ka < 10) || (ka > 600) then TER_KEEPALIVE_S else ka) * 1000;
+        if auth == TER_AUTH_KEYED then
+        (
+            if _ter_key == nil then
+                (set _ter_retry_ms = TER_STRANGER_MS; _ter_fail "the server expects a key we do not hold")
+            else
+            (
+                if _ter_key_prep == nil then set _ter_key_prep = hmac_prep _ter_key else nil;
+                set _ter_prep = hmac_prep (ter_session_key _ter_key_prep net_mac _ter_nr ns);
+                if _ter_verified TER_WELCOME flags hdr body tag then _ter_open 1
+                else
+                (
+                    set stat_ter_bad = stat_ter_bad + 1;
+                    set _ter_retry_ms = TER_STRANGER_MS;
+                    _ter_fail "the server does not prove our key"
+                )
+            )
+        )
+        // let go, or claimed elsewhere: a claim is all we take from it
+        else if _ter_key != nil then _ter_open TER_AUTH_RESTRICTED
+        else if (flags & TER_F_TAGGED) != 0 then _ter_fail "a tagged welcome on an open line"
+        else _ter_open 0
+    );;
+
+fun _ter_slot_read =
+    let strnew TER_SLOT_LEN -> b in
+    (
+        load b 0 "conf.bin" TER_SLOT_AT TER_SLOT_LEN;
+        b
+    );;
+
+// One write of the settings sector, for each key a server hands over.
+fun _ter_slot_write slot =
+    if _ter_slot_hook != nil then call _ter_slot_hook [slot]
+    else (save slot 0 "conf.bin" TER_SLOT_AT TER_SLOT_LEN; 0);;
+
+// A key from the server: taken when we hold none (the first call, or
+// after an unpair), or over a keyed line (the server renews it). The
+// server then closes the line, and the next call is keyed.
+fun _ter_take_key seq body =
+    if (strlen body) != 32 then _ter_send TER_ANSWER seq "err key: 32 bytes"
+    else if (_ter_key != nil) && (_ter_auth != TER_AUTH_KEYED)
+        && !((_ter_auth == TER_AUTH_RESTRICTED) && (claim_pressed_since TER_REKEY_MS)) then
+        _ter_send TER_ANSWER seq "err key: only over a keyed line, or after a press on my head"
+    else
+    (
+        _ter_slot_write (ter_slot_make (ter_server_mark CLAPIER_HOST CLAPIER_PORT) body);
+        set _ter_key = body;
+        set _ter_key_prep = nil;
+        set fetch_ticket = nil;
+        _ter_send TER_ANSWER seq (strcat "ok key " (ter_kid body));
+        log_send (strcat "terrier: key kept, " (ter_kid body))
+    );;
+
+// What a claim asks, all a restricted line may (and what a server
+// that lost our key needs to claim us again).
+fun ter_claim_verb v =
+    (((strlen v) > 4) && (!vstrcmp v 0 "led " 0 4))
+        || (((strlen v) > 6) && (!vstrcmp v 0 "claim " 0 6))
+        || (!strcmp v "ping") || (!strcmp v "dance");;
+
+// A claim answers when the head is pressed (claim_end), not now.
+fun _ter_order seq body =
+    set stat_ter_orders = stat_ter_orders + 1;
+    if (_ter_auth == TER_AUTH_RESTRICTED) && !(ter_claim_verb body) then
+        _ter_send TER_ANSWER seq "err restricted: this server does not know my key, claim me again"
+    else if ((strlen body) > 6) && (!vstrcmp body 0 "claim " 0 6) then
+        let ctl_exec body -> r in
+        if !vstrcmp r 0 "ok" 0 2 then (set claim_seq = seq; 0)
+        else _ter_send TER_ANSWER seq r
+    else _ter_send TER_ANSWER seq (ctl_exec body);;
+
+fun _ter_frame type flags seq ref hdr body tag =
+    set _ter_last_rx_ms = time_ms;
+    if seq != (_ter_rx_seq + 1) then _ter_fail "a frame out of sequence"
+    else
+    (
+        set _ter_rx_seq = seq;
+        if _ter_state == TER_DIAL then
+        (
+            if type == TER_WELCOME then _ter_welcome flags hdr body tag
+            else _ter_fail "no welcome"
+        )
+        else if !(_ter_verified type flags hdr body tag) then
+            (set stat_ter_bad = stat_ter_bad + 1; _ter_fail "a frame that does not verify")
+        else if type == TER_ORDER then _ter_order seq body
+        else if type == TER_PING then _ter_send TER_PONG seq ""
+        else if type == TER_KEY then _ter_take_key seq body
+        else if type == TER_BYE then
+        (
+            set _ter_retry_ms =
+                if (strlen body) >= 2 then
+                    let strgetword body 0 -> s in if s == 0 then nil else s * 1000
+                else nil;
+            _ter_fail (strcat "the server said bye: "
+                (if (strlen body) > 2 then strsub body 2 ((strlen body) - 2) else "-"))
+        )
+        // PONG, and the types of later versions: nothing to do
+        else 0
+    );;
+
+// Every whole frame in the buffer, in order; the rest waits for more.
+fun _ter_drain conn =
+    if (conn != _ter_conn) || (_ter_state < TER_DIAL) then 0
+    else let ter_head _ter_buf -> h in
+    if h == nil then 0
+    else let h -> [type flags len seq ref] in
+    if len > TER_MAX_BODY then _ter_fail "a frame too long"
+    else let TER_HDR + len + (if (flags & TER_F_TAGGED) != 0 then TER_TAG else 0) -> need in
+    if (strlen _ter_buf) < need then 0
+    else let _ter_buf -> buf in
+    (
+        set _ter_buf = strsub buf need ((strlen buf) - need);
+        _ter_frame type flags seq ref
+            (strsub buf 0 TER_HDR) (strsub buf TER_HDR len)
+            (strsub buf (TER_HDR + len) (need - TER_HDR - len));
+        _ter_drain conn
+    );;
+
+// Before the upgrade: the HTTP answer's head. 101 opens the line; a
+// server that asks for a pause gets it; anything else is a server
+// that does not speak terrier, asked again in ten minutes.
+fun _ter_data conn data =
+    set _ter_buf = strcat _ter_buf data;
+    if _ter_upgraded then _ter_drain conn
+    else let strfind _ter_buf 0 "\13\10\13\10" 0 nil -> he in
+    if (he == nil) || (he < 0) then
+        (if (strlen _ter_buf) > TER_HTTP_MAX then _ter_fail "an answer too long" else 0)
+    else let ter_status _ter_buf -> st in
+    if st == 101 then
+    (
+        set _ter_upgraded = 1;
+        set _ter_buf = strsub _ter_buf (he + 4) ((strlen _ter_buf) - (he + 4));
+        _ter_drain conn
+    )
+    else
+    (
+        set _ter_retry_ms =
+            let ter_retry_after (strsub _ter_buf 0 (he + 2)) -> ra in
+            if ra != nil then ra * 1000
+            else if (st == 429) || (st == 503) then nil
+            else TER_STRANGER_MS;
+        _ter_fail (strcat "the server answered http " (itoa st))
+    );;
+
+fun _ter_ev conn ev data =
+    if conn != _ter_conn then 0
+    else if ev == TCP_EV_CONNECTED then
+        _ter_write (ter_request clapier_host_header net_mac _ter_nr (ter_kid _ter_key))
+    else if ev == TCP_EV_DATA then _ter_data conn data
+    else if ev == TCP_EV_CLOSED then _ter_fail "closed by the server"
+    else _ter_end (strcat "tcp " (if data == nil then "error" else data)) 1;;
+
+fun _ter_resolved ip =
+    if (_ter_state != TER_DIAL) || (_ter_conn != nil) then 0
+    else if ip == nil then _ter_fail (strcat CLAPIER_HOST " does not resolve")
+    else
+    (
+        set CLAPIER_IP = ip;
+        set _ter_conn = tcp_connect ip CLAPIER_PORT #_ter_ev;
+        0
+    );;
+
+fun _ter_dial =
+    set _ter_state = TER_DIAL;
+    set _ter_dial_ms = time_ms;
+    set stat_ter_dials = stat_ter_dials + 1;
+    set _ter_tx_seq = 0;
+    set _ter_rx_seq = 0;
+    set _ter_buf = "";
+    set _ter_upgraded = 0;
+    set _ter_prep = nil;
+    set _ter_retry_ms = nil;
+    set _ter_nr = _ter_nonce;
+    dns_resolve CLAPIER_HOST #_ter_resolved;;
+
+// Events and log lines over the line: ten in a burst, then one a
+// second; beyond, they are counted and dropped, never queued.
+fun _ter_token =
+    let time_ms -> now in
+    let (now - _ter_tokens_ms) / 1000 -> earned in
+    (
+        if earned > 0 then
+        (
+            set _ter_tokens = if (_ter_tokens + earned) > TER_TOKENS then TER_TOKENS
+                else _ter_tokens + earned;
+            set _ter_tokens_ms = now;
+            0
+        )
+        else 0;
+        if _ter_tokens > 0 then (set _ter_tokens = _ter_tokens - 1; 1) else 0
+    );;
+
+// A short line of text for clapier: "button click", "ear 0", ...
+fun terrier_event text =
+    if _ter_state != TER_UP then 0
+    else if !_ter_token then (set stat_ter_dropped = stat_ter_dropped + 1; 0)
+    else (set stat_ter_events = stat_ter_events + 1; _ter_send TER_EVENT 0 text);;
+
+// The log channel's copy. Pulses stay on the LAN: the keepalive
+// carries them up the line every fifty seconds instead of two.
+fun _ter_log msg =
+    if ((strlen msg) >= 8) && (!(vstrcmp msg 0 "garenne " 0 8)) then 0
+    else terrier_event (strcat "log " msg);;
+
+fun _ter_task task =
+    let time_ms -> now in
+    (
+        if _ter_state == TER_IDLE then
+        (
+            if CLAPIER_HOST != nil then
+            (
+                set _ter_state = TER_WAIT;
+                set _ter_next_ms = now + TER_FIRST_MS + _ter_jitter TER_FIRST_JITTER_MS;
+                0
+            )
+            else 0
+        )
+        else if _ter_state == TER_WAIT then
+        (
+            // A call costs the VM a second of hashing when keyed: not
+            // while the rabbit speaks.
+            if (now - _ter_next_ms) < 0 then 0
+            else if (_ter_key != nil) && (_aud_state != AUD_IDLE) then
+                (set _ter_next_ms = now + 5000; 0)
+            else _ter_dial
+        )
+        else if _ter_state == TER_DIAL then
+            (if (now - _ter_dial_ms) > TER_DIAL_MS then _ter_end "no answer" 1 else 0)
+        else if _ter_reopen || (_ter_tx_seq > TER_SEQ_MAX) || (_ter_rx_seq > TER_SEQ_MAX) then
+        (
+            set _ter_reopen = 0;
+            set _ter_retry_ms = 1000;
+            _ter_fail "opening the line afresh"
+        )
+        else if (now - _ter_last_rx_ms) > ((_ter_keepalive_ms * 2) + 15000) then
+            _ter_end "the server went silent" 1
+        else if (now - _ter_last_tx_ms) >= _ter_keepalive_ms then
+            _ter_send TER_PING 0 _ter_pulse_body
+        else 0;
+        TaskRun
+    );;
+
+fun _ter_state_name s =
+    if s == TER_IDLE then "idle"
+    else if s == TER_WAIT then "waiting"
+    else if s == TER_DIAL then "calling"
+    else "up";;
+
+// One line for ctl and /status.
+fun terrier_summary =
+    let time_ms -> now in
+    strcatlist "terrier " :: (_ter_state_name _ter_state) ::
+        (if _ter_state == TER_UP then
+            strcatlist " " :: (itoa ((now - _ter_up_ms) / 1000)) :: "s " ::
+                (if _ter_auth then "keyed" else "open") :: nil
+         else if _ter_state == TER_WAIT then
+            strcatlist " " :: (itoa ((_ter_next_ms - now) / 1000)) :: "s (" :: _ter_why :: ")" :: nil
+         else "") ::
+        " server=" :: (if CLAPIER_HOST == nil then "-" else clapier_host_header) ::
+        " key=" :: (ter_kid _ter_key) ::
+        " calls=" :: (itoa stat_ter_dials) ::
+        " orders=" :: (itoa stat_ter_orders) ::
+        " events=" :: (itoa stat_ter_events) ::
+        " dropped=" :: (itoa stat_ter_dropped) ::
+        " bad=" :: (itoa stat_ter_bad) :: nil;;
+
+// Forget the key: the next call starts without one, and a server that
+// hands one over is trusted on that first call. A LAN verb (and a
+// keyed line's): who can reach either may as well.
+fun terrier_unpair =
+    // The sector is erased and written whole: not for nothing.
+    if _ter_key != nil then _ter_slot_write (strcat (_ter_zeros 32) (_ter_zeros 8)) else 0;
+    set _ter_key = nil;
+    set _ter_key_prep = nil;
+    set fetch_ticket = nil;
+    if _ter_state == TER_UP then set _ter_reopen = 1 else 0;
+    0;;
+
+fun terrier_init =
+    if CLAPIER_HOST != nil then
+        (set _ter_key = ter_slot_key _ter_slot_read (ter_server_mark CLAPIER_HOST CLAPIER_PORT); 0)
+    else 0;
+    set _ter_tokens_ms = time_ms;
+    set log_mirror = #_ter_log;
+    task_start_ex "terrier" TER_TICK_MS #_ter_task;
+    0;;
+
+// ---- claim: proof of presence, over the line -------------------------
+//
+// `claim NONCE`: the body lights blink, the rabbit waits for a press on
+// its head (TER_CLAIM_MS), then answers "claim pressed", followed, when
+// it holds a key, by 16 bytes of HMAC-SHA256(K, "claim" | MAC | NONCE)
+// in hex: the press came from the rabbit holding that key, wherever it
+// sits. Over the line the answer waits for the press; on the LAN's port
+// the verb answers at once and the outcome goes to the log channel.
+
+
+fun claim_pressed_since ms =
+    (_claim_pressed_ms != nil) && ((time_ms - _claim_pressed_ms) < ms);;
+
+fun _claim_lights c =
+    led LED_BODY_LEFT c; led LED_BODY_MIDDLE c; led LED_BODY_RIGHT c;
+    0;;
+
+fun _claim_end reply =
+    set claim_nonce = nil;
+    _claim_lights RGB_BLACK;
+    log_send (strcat "claim: " reply);
+    if claim_seq != nil then
+        let claim_seq -> seq in
+        (set claim_seq = nil; _ter_send TER_ANSWER seq reply; 0)
+    else 0;;
+
+fun _claim_task task =
+    if claim_nonce == nil then TaskStop
+    else if (time_ms - _claim_until) >= 0 then (_claim_end "err claim: no press"; TaskStop)
+    else
+    (
+        set _claim_phase = 1 - _claim_phase;
+        _claim_lights (if _claim_phase then 0xffffff else 0x7c5cff);
+        TaskRun
+    );;
+
+fun claim_start nonce =
+    if ((strlen nonce) == 0) || ((strlen nonce) > 64) then "err claim NONCE, 64 characters at most"
+    else
+    (
+        if claim_nonce == nil then (task_start_ex "claim" 300 #_claim_task; 0) else 0;
+        if claim_seq != nil then
+            // a newer claim replaces the one that waited
+            let claim_seq -> seq in (set claim_seq = nil; _ter_send TER_ANSWER seq "err claim: replaced"; 0)
+        else 0;
+        set claim_nonce = nonce;
+        set _claim_until = time_ms + TER_CLAIM_MS;
+        "ok claim waiting for a press"
+    );;
+
+// A click of the head: the press a claim waits for, if one does.
+fun claim_press =
+    if claim_nonce == nil then 0
+    else
+    (
+        set _claim_pressed_ms = time_ms;
+        _claim_end (if _ter_key == nil then "claim pressed"
+            else
+            (
+                if _ter_key_prep == nil then set _ter_key_prep = hmac_prep _ter_key else nil;
+                strcat "claim pressed "
+                    (hex_str (strsub (hmac_with _ter_key_prep
+                        (strcatlist "claim" :: net_mac :: claim_nonce :: nil)) 0 16))
+            ));
+        1
+    );;

@@ -6,6 +6,7 @@
 
 type Http = [
     http_path
+    http_host        // the Host header, nil for the default (_http_host)
     http_chunks      // buffered mode: body pieces, newest first
     http_cb          // buffered mode: fun [status body] _
     http_chunk_cb    // stream mode: fun [bytes] _, nil selects buffered
@@ -29,9 +30,19 @@ fun http_parse full =
     if (he == nil) || (he < 0) then [(-1) ""]
     else [(atoi (strsub full 9 3)) (strsub full (he + 4) ((strlen full) - (he + 4)))];;
 
+// The server is named as the settings name it (a hosted clapier sits
+// behind a name, maybe a proxy that routes on it); any other peer by
+// its address.
+fun _http_host conn =
+    if ((!strcmp conn.tcp_rip CLAPIER_IP)) && (conn.tcp_rport == CLAPIER_PORT) then
+        clapier_host_header
+    else if conn.tcp_rport == 80 then ip_str conn.tcp_rip
+    else strcatlist (ip_str conn.tcp_rip) :: ":" :: (itoa conn.tcp_rport) :: nil;;
+
 fun _http_send_request conn req =
     tcp_send conn (strcatlist
-        "GET " :: req.http_path :: " HTTP/1.0\13\10Host: " :: (ip_str conn.tcp_rip) ::
+        "GET " :: req.http_path :: " HTTP/1.0\13\10Host: " ::
+        (if req.http_host != nil then req.http_host else _http_host conn) ::
         "\13\10User-Agent: garenne/" :: GARENNE_VERSION ::
         "\13\10Connection: close\13\10\13\10" :: nil);;
 
@@ -84,7 +95,7 @@ fun _http_ev conn ev data =
     );;
 
 fun _http_req path chunk_cb done_cb cb =
-    [http_path:path http_chunks:nil http_cb:cb
+    [http_path:path http_host:nil http_chunks:nil http_cb:cb
      http_chunk_cb:chunk_cb http_done_cb:done_cb
      http_hdr:"" http_started:0 http_status:(-1)];;
 
@@ -100,6 +111,17 @@ fun http_stream rip rport path chunk_cb done_cb =
     let _http_req path chunk_cb done_cb nil -> req in
     let tcp_connect rip rport #_http_ev -> conn in
     (
+        set conn.tcp_user = req;
+        conn
+    );;
+
+// The same, naming the peer as host (a server not yet adopted, behind
+// a name: the probe of a move).
+fun http_stream_as host rip rport path chunk_cb done_cb =
+    let _http_req path chunk_cb done_cb nil -> req in
+    let tcp_connect rip rport #_http_ev -> conn in
+    (
+        set req.http_host = host;
         set conn.tcp_user = req;
         conn
     );;

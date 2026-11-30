@@ -55,11 +55,16 @@ struct Args {
     lapin: PathBuf,
 
     /// The address rabbits reach this clapier at, given to a new rabbit
-    /// by the "Wake a rabbit" page: a dotted IPv4 and a port
-    /// (192.168.1.10:8080), as rabbits have no DNS. Unset, the page
-    /// works it out from the address the browser used.
+    /// by the "Wake a rabbit" page: a dotted IPv4 or a name, and a port
+    /// (192.168.1.10:8080, clapier.example.org). Unset, the page works
+    /// it out from the address the browser used.
     #[arg(long, value_parser = clapier::wake::parse_advertise)]
     advertise: Option<String>,
+
+    /// Rabbits' lines held at most (docs/terrier.md); beyond, calls are
+    /// asked to wait
+    #[arg(long, default_value_t = 10_000)]
+    max_lines: usize,
 
     /// Where accounts, households and the audit trail are kept (private
     /// to this user); default: the overlay's `state/` folder
@@ -344,8 +349,14 @@ async fn main() -> Result<()> {
         quota,
         ctl_port: 9998,
         mailer,
+        lines: clapier_terrier::Config {
+            max_lines: args.max_lines,
+            ..clapier_terrier::Config::default()
+        },
     })
     .await?;
+    tokio::spawn(clapier::terrier::follow(app.clone()));
+    let hub = app.terrier.hub.clone();
     info!(
         "accounts in {}: {}{}{}",
         state.display(),
@@ -420,7 +431,11 @@ async fn main() -> Result<()> {
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        // the rabbits are asked to call back spread over a minute
+        hub.bye_all("clapier is restarting").await;
+    })
     .await?;
     info!("clapier shut down");
     Ok(())

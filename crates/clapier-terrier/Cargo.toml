@@ -1,0 +1,20 @@
+[package]
+name = "clapier-terrier"
+description = "The terrier: the line a rabbit opens to its clapier, the server's half (docs/terrier.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+getrandom.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync", "test-util"] }

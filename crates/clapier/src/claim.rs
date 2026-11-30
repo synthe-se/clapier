@@ -92,9 +92,12 @@ pub struct Nearby {
     button: bool,
 }
 
-fn heard(r: &clapier_fleet::Rabbit) -> bool {
+/// Its presses reach clapier: its log channel is heard (a home
+/// network), or it holds a line, over which it says them.
+fn heard(app: &AppState, r: &clapier_fleet::Rabbit) -> bool {
     r.last_pulse
         .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        || r.mac.as_deref().is_some_and(|m| app.terrier.hub.is_up(m))
 }
 
 /// `owned`: every rabbit somebody owns (`Db::owned_macs`).
@@ -106,7 +109,7 @@ pub fn nearby(app: &AppState, person: IpAddr, owned: &[String]) -> Vec<Nearby> {
         .filter_map(|r| {
             let mac = r.mac.clone()?;
             (!owned.contains(&mac)).then(|| Nearby {
-                button: heard(&r),
+                button: heard(app, &r),
                 boot_s: r.last_boot.map(|t| t.elapsed().as_secs()),
                 pulse_s: r.last_pulse.map(|t| t.elapsed().as_secs()),
                 mac,
@@ -246,7 +249,7 @@ async fn api_start(
             }
         }
         "button" => {
-            if !heard(&rabbit) {
+            if !heard(&app, &rabbit) {
                 return Err(ApiError::new(StatusCode::CONFLICT, "button_unheard"));
             }
             app.claims.put(
@@ -258,6 +261,21 @@ async fn api_start(
                     started: Instant::now(),
                 },
             );
+            // Over its line, the rabbit is asked to blink and wait for a
+            // press (garenne's `claim` verb): its answer is the press,
+            // said by the very line the rabbit opened.
+            if app.terrier.hub.is_up(&req.mac) {
+                let (app, mac) = (app.clone(), req.mac.clone());
+                let nonce = clapier_accounts::secret::hex(&clapier_accounts::secret::random::<8>());
+                tokio::spawn(async move {
+                    if let Ok(reply) = order(&app, &mac, &format!("claim {nonce}")).await
+                        && reply.starts_with("claim pressed")
+                        && let Some(ip) = app.terrier.hub.line(&mac).map(|l| l.peer.ip())
+                    {
+                        pressed(&app, &mac, ip).await;
+                    }
+                });
+            }
             Started {
                 proof: "button",
                 round: None,
@@ -372,6 +390,13 @@ pub async fn button_pressed(app: &AppState, ip: IpAddr) {
     else {
         return;
     };
+    pressed(app, &mac, ip).await;
+}
+
+/// A press of rabbit `mac`, heard on its log channel or said over its
+/// line: the proof a button claim waits for, if one does.
+pub async fn pressed(app: &AppState, mac: &str, ip: IpAddr) {
+    let mac = mac.to_string();
     let Some(c) = app
         .claims
         .get(&mac)
@@ -419,6 +444,8 @@ async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<
             .ip(ip),
     )
     .await;
+    // its key, over the line that proved it (docs/terrier.md)
+    crate::terrier::hand_key(app, mac);
     // a salute: the rabbit says it understood
     let _ = order(app, mac, "dance").await;
     Ok(())

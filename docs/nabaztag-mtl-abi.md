@@ -117,3 +117,13 @@ Consequences, embodied by garenne:
   refuses the lot with a message that points everywhere but there.
 - `ifdef X` is satisfied by a `var X;;` anywhere in the source, and
   ifdefs nest fine, including inside `ifdef BOOT`.
+
+## Hashing, measured
+
+The VM has no hash native. `crypt` and `uncrypt` are Violet's byte
+cipher (a key and an alpha of one byte each), no MAC. `netPmk` is
+PBKDF2-HMAC-SHA1 over 4096 rounds, in C or Rust: seconds, fit for a
+Wi-Fi key, not for a message. SHA-256 written in bytecode
+(`garenne/crypto.mtl`, 32-bit words as two 16-bit halves) costs about
+133 ms a 64-byte block on lapin, timed in the emulator by the rabbit's
+own clock (`garenne-ctl bench`); the VM does nothing else meanwhile.
