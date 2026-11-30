@@ -12,6 +12,8 @@
 	import Journal from '#lib/components/Journal.svelte';
 	import RabbitTile from '#lib/components/RabbitTile.svelte';
 	import Toasts from '#lib/components/Toasts.svelte';
+	import Wake from '#lib/components/Wake.svelte';
+	import { route } from '#lib/route.svelte.ts';
 
 	$effect(() => live.start());
 
@@ -25,6 +27,9 @@
 <nav class="skip" aria-label={m.skip_to_content()}><a href="#main">{m.skip_to_content()}</a></nav>
 <Header />
 <main id="main" tabindex="-1">
+	{#if route.page === 'wake'}
+		<Wake />
+	{:else}
 	<section class="door" aria-labelledby="door-title">
 		<div class="page door-inner">
 			<h1 id="door-title" class="sr-only">{m.brand_name()}</h1>
@@ -63,6 +68,8 @@
 					<div class="empty">
 						<p class="empty-title">{m.rabbits_empty()}</p>
 						<p>{m.rabbits_empty_hint()}</p>
+						<p>{m.rabbits_empty_new()}</p>
+						<a class="btn primary" href="/wake" onclick={(e) => route.follow(e, 'wake')}><Icon name="rabbit" />{m.wake_title()}</a>
 					</div>
 				{/if}
 			</section>
@@ -75,6 +82,7 @@
 			<p class="muted loading">{m.loading()}</p>
 		{/if}
 	</div>
+	{/if}
 </main>
 <Toasts />
 <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{ui.polite}</div>
@@ -100,6 +108,8 @@
 		.cols { grid-template-columns: minmax(0, 1fr) minmax(20rem, 28rem); gap: var(--s-6); }
 		.journal { position: sticky; top: calc(56px + var(--s-4)); max-height: calc(100dvh - 56px - var(--s-5)); overflow: auto; }
 	}
+	.empty { display: grid; gap: var(--s-2); justify-items: center; }
+	.empty .btn { min-height: var(--control-h); margin-top: var(--s-2); }
 	.empty-title { font: var(--t-group); color: var(--ink); margin-bottom: var(--s-2); }
 	.loading { margin: 0; }
 </style>

@@ -29,7 +29,8 @@ const WORDS: Record<string, () => string> = {
 	sound_name: m.error_file_name,
 	sound_size: m.error_sound_size,
 	sound_keep_failed: m.error_sound_keep_failed,
-	ears_failed: m.error_ears_failed
+	ears_failed: m.error_ears_failed,
+	no_lapin: m.error_no_lapin
 };
 
 export function errorText(error: unknown): string {

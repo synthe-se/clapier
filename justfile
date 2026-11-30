@@ -22,6 +22,11 @@ check:
 web-dev:
     cd web && bun run dev
 
+# The "Wake a rabbit" page in a real Chrome, against this clapier and a stand-in rabbit
+# (just wake-e2e lapin-0.1.sim; add `refuse` to have the rabbit refuse the file)
+wake-e2e sim *mode: build
+    cd web && bun scripts/wake.e2e.ts ../target/release/clapier "{{sim}}" {{mode}}
+
 # Licenses, advisories and dependency sources
 deny:
     cargo deny check

@@ -55,6 +55,20 @@ export interface Status {
 	journal: Hit[];
 }
 
+/** What the "Wake a rabbit" page carries away before the phone leaves home (`/api/wake`). */
+export interface Wake {
+	/** The newest lapin of the burrow; null when it holds none. */
+	lapin: { name: string; version: string | null; bytes: number } | null;
+	/** The server field a new rabbit is given (`IP[:PORT]/vl`); null when clapier cannot tell. */
+	server: string | null;
+	/** Where `server` comes from: clapier's `--advertise`, the address the browser used, or the route to it. */
+	server_from: 'flag' | 'host' | 'route' | null;
+	/** The burrow keeps images (it runs with an overlay). */
+	overlay: boolean;
+	/** A new rabbit gets garenne at its first call. */
+	adoption: boolean;
+}
+
 export interface Reply {
 	reply: string | null;
 	bytes?: number;
@@ -98,10 +112,23 @@ export const api = {
 	earsUp: (mac: string, up: [number, number]) => post<void>('ears', { mac, up }),
 	/** Hands a rabbit one of the burrow's images: to check it only, or to flash it. */
 	firmware: (ip: string, name: string, flash: boolean) => post<Reply>('firmware', { ip, name, flash }),
-	/** Keeps a .sim (or a raw image) in the burrow; answers the name it is kept under. */
+	/** What the "Wake a rabbit" page needs: lapin, and the address to give the rabbit. */
+	wake: () => call<Wake>('wake'),
+	/** The newest lapin, as the rabbit's update page takes it (a .sim). */
+	lapinSim: async (): Promise<Uint8Array> => {
+		let res: Response;
+		try {
+			res = await fetch(`${BASE}/wake/lapin.sim`, { cache: 'no-cache' });
+		} catch {
+			throw new ApiError('unreachable');
+		}
+		if (!res.ok) throw new ApiError(res.status === 404 ? 'no_lapin' : 'unreachable');
+		return new Uint8Array(await res.arrayBuffer());
+	},
 	/** Keeps an MP3 in the burrow; answers the /vl path it is served at. */
 	keepSound: (file: File) =>
 		call<Reply>(`sound/${encodeURIComponent(file.name)}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: file }),
+	/** Keeps a .sim (or a raw image) in the burrow; answers the name it is kept under. */
 	keepFirmware: (file: File) =>
 		call<Reply>(`firmware/${encodeURIComponent(file.name)}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: file })
 };

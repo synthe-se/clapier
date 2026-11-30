@@ -49,6 +49,13 @@ class Ui {
 		if (!warn) this.resume(id);
 	}
 
+	/** Said through a live region only: a step's news, already on screen. */
+	say(text: string, assertive = false) {
+		const region = assertive ? 'assertive' : 'polite';
+		this[region] = '';
+		queueMicrotask(() => (this[region] = text));
+	}
+
 	/** A gesture failed: said in plain words (errors.ts), shown until read. */
 	fail(error: unknown) {
 		this.toast(errorText(error), true);

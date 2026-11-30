@@ -1,8 +1,9 @@
 <script lang="ts">
 	import { m } from '#lib/paraglide/messages.js';
+	import { route } from '#lib/route.svelte.ts';
 </script>
 
-<a class="brand" href="/" aria-label={m.brand_name()}>
+<a class="brand" href="/" aria-label={m.brand_name()} onclick={(e) => route.follow(e, 'burrow')}>
 	<img src="{import.meta.env.BASE_URL}brand.svg" alt="" width="28" height="28" />
 	<span class="name" aria-hidden="true">{m.brand_name()}</span>
 </a>
