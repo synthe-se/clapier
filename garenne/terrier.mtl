@@ -584,7 +584,8 @@ fun terrier_summary =
 // hands one over is trusted on that first call. A LAN verb (and a
 // keyed line's): who can reach either may as well.
 fun terrier_unpair =
-    _ter_slot_write (strcat (_ter_zeros 32) (_ter_zeros 8));
+    // The sector is erased and written whole: not for nothing.
+    if _ter_key != nil then _ter_slot_write (strcat (_ter_zeros 32) (_ter_zeros 8)) else 0;
     set _ter_key = nil;
     set _ter_key_prep = nil;
     if _ter_state == TER_UP then set _ter_reopen = 1 else 0;
