@@ -32,6 +32,24 @@ fun conf_str s off maxlen =
     let if (z == nil) || (z < 0) || ((z - off) > maxlen) then maxlen else z - off -> n in
     strsub s off n;;
 
+// The firmware's identity card. lapin (the Rust firmware) answers a
+// line of text when the end of the settings sector is read: its build
+// and what its Wi-Fi link runs on ("LAPN lapin0.1 up=1 link=wpa3 ...").
+// The C firmware has plain flash there. Both firmwares send the same
+// "b=" to the server until lapin carries a boot bytecode of its own,
+// and nothing else tells them apart from where the rabbit sits.
+const CARD_AT = 3840;;
+const CARD_LEN = 96;;
+
+fun fw_card =
+    let strnew CARD_LEN -> buf in
+    (
+        load buf 0 "conf.bin" CARD_AT CARD_LEN;
+        if !vstrcmp buf 0 "LAPN" 0 4 then
+            conf_str buf 0 CARD_LEN
+        else "no identity card: the C firmware"
+    );;
+
 fun conf_server s = conf_str s CONF_OFF_SERVER 41;;
 fun conf_ssid s = conf_str s CONF_OFF_SSID 32;;
 fun conf_auth s = strget s CONF_OFF_AUTH;;

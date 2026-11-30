@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `garenne-ctl lapin` (garenne 0.15.0): which firmware runs, in its own
+  words. lapin, the Rust firmware, answers its identity card, a line
+  read at the end of the settings sector: its build and what its Wi-Fi
+  link runs on (`LAPN lapin0.1 up=1 link=wpa3 ...`). The C firmware has
+  flash there and garenne says so. Both firmwares used to send the same
+  `b=`, and nothing told them apart from where the rabbit sits.
+
 ### Changed
 
 - Garenne flashes a lapin image (a 20 KB rescue core, then an

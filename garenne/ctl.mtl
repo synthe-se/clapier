@@ -105,6 +105,9 @@ fun _ctl_run frame macsrc cmd =
     else if !strcmp cmd "conf" then
         // The config sector's identity card (never the PMK).
         _ctl_reply frame macsrc link_conf_summary
+    else if !strcmp cmd "lapin" then
+        // Which firmware runs, in its own words (net/conf.mtl).
+        _ctl_reply frame macsrc fw_card
     else if !strcmp cmd "reassoc" then
     (
         // The G6 path on demand: scan + auth from the config sector.
