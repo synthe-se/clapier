@@ -394,3 +394,128 @@ async fn adoption_stays_off_without_garenne_or_mac() {
     assert!(response.starts_with(b"HTTP/1.0 404"));
     assert!(!overlay.join("rabbits").exists(), "no burrow should appear");
 }
+
+fn body_of(response: &[u8]) -> &[u8] {
+    let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("end of headers");
+    &response[end + 4..]
+}
+
+/// The "Wake a rabbit" page has its own address, may reach a rabbit in
+/// setup mode and nothing else, and carries lapin and the address the
+/// rabbit will find this clapier at.
+#[tokio::test]
+async fn the_wake_page_carries_lapin_and_the_address() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let overlay = dir.path().join("overlay");
+    std::fs::create_dir(&overlay).expect("mkdir overlay");
+    let addr = spawn_server_with_overlay(None, Some(overlay.clone())).await;
+    let get = move |request: &'static str| {
+        tokio::task::spawn_blocking(move || raw_request(addr, request.as_bytes()))
+    };
+
+    let page = get("GET /wake HTTP/1.0\r\n\r\n").await.expect("join");
+    let text = String::from_utf8_lossy(&page).to_ascii_lowercase();
+    assert!(text.starts_with("http/1.0 200"), "{text}");
+    assert!(text.contains("<!doctype html>"), "{text}");
+    let csp = text
+        .lines()
+        .find_map(|l| l.strip_prefix("content-security-policy: "))
+        .expect("a policy");
+    assert!(
+        csp.contains("connect-src 'self' http://192.168.0.1;"),
+        "{csp}"
+    );
+    assert!(
+        csp.contains("form-action 'self' http://192.168.0.1;"),
+        "{csp}"
+    );
+    // that address and nothing broader
+    assert_eq!(csp.matches("http").count(), 2, "{csp}");
+
+    // no lapin yet: said, and the address the browser used is the one
+    let wake = get("GET /api/wake HTTP/1.0\r\nhost: 192.168.1.10:8080\r\n\r\n")
+        .await
+        .expect("join");
+    let json = String::from_utf8_lossy(body_of(&wake)).into_owned();
+    assert!(json.contains(r#""lapin":null"#), "{json}");
+    assert!(
+        json.contains(r#""server":"192.168.1.10:8080/vl""#),
+        "{json}"
+    );
+    assert!(json.contains(r#""server_from":"host""#), "{json}");
+    assert!(json.contains(r#""overlay":true"#), "{json}");
+    assert!(json.contains(r#""adoption":false"#), "{json}");
+    let none = get("GET /api/wake/lapin.sim HTTP/1.0\r\n\r\n")
+        .await
+        .expect("join");
+    assert!(none.starts_with(b"HTTP/1.0 404"));
+    assert!(String::from_utf8_lossy(&none).contains(r#"{"code":"no_lapin"}"#));
+
+    // a lapin among the images: named, and handed over as a .sim
+    let mut bin = vec![0u8; clapier::firmware::LAPIN_CORE_LEN + 0x2000];
+    for i in 0..5 {
+        bin[4 * i..4 * i + 4].copy_from_slice(&[0x18, 0xF0, 0x9F, 0xE5]);
+    }
+    let core = clapier::firmware::LAPIN_CORE_LEN;
+    bin[core..core + 4].copy_from_slice(b"LAPA");
+    bin[core + 64..core + 72].copy_from_slice(b"lapin0.1");
+    let fw = overlay.join("common/vl/fw");
+    std::fs::create_dir_all(&fw).expect("mkdir fw");
+    std::fs::write(fw.join("lapin-0.1.bin"), &bin).expect("write lapin");
+
+    let wake = get("GET /api/wake HTTP/1.0\r\nhost: 192.168.1.10\r\n\r\n")
+        .await
+        .expect("join");
+    let json = String::from_utf8_lossy(body_of(&wake)).into_owned();
+    assert!(
+        json.contains(&format!(
+            r#""lapin":{{"name":"lapin-0.1.bin","version":"0.1","bytes":{}}}"#,
+            bin.len()
+        )),
+        "{json}"
+    );
+    assert!(json.contains(r#""server":"192.168.1.10/vl""#), "{json}");
+    let sim = get("GET /api/wake/lapin.sim HTTP/1.0\r\n\r\n")
+        .await
+        .expect("join");
+    let head = String::from_utf8_lossy(&sim[..200]).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.0 200"), "{head}");
+    assert!(head.contains("filename=\"lapin-0.1.sim\""), "{head}");
+    let body = body_of(&sim);
+    assert!(body.starts_with(b"-violet-") && body.ends_with(b"-violet-"));
+    assert_eq!(clapier::firmware::image(body), Ok(bin));
+}
+
+/// The address given with --advertise wins over anything guessed.
+#[tokio::test]
+async fn an_advertised_address_is_the_one_given() {
+    let app = AppState::with_advertise(None, None, None, None, Some("10.0.0.2:8080/vl".into()));
+    let router = clapier::router(app);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("serve");
+    });
+    let wake = tokio::task::spawn_blocking(move || {
+        raw_request(
+            addr,
+            b"GET /api/wake HTTP/1.0\r\nhost: clapier.local\r\n\r\n",
+        )
+    })
+    .await
+    .expect("join");
+    let json = String::from_utf8_lossy(body_of(&wake)).into_owned();
+    assert!(json.contains(r#""server":"10.0.0.2:8080/vl""#), "{json}");
+    assert!(json.contains(r#""server_from":"flag""#), "{json}");
+    assert!(json.contains(r#""overlay":false"#), "{json}");
+}

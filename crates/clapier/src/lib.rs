@@ -5,6 +5,7 @@
 //! for humans. This crate only wires them together.
 
 pub mod firmware;
+pub mod wake;
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -38,6 +39,10 @@ pub struct AppState {
     /// The garenne bytecode to install for rabbits whose burrow has no
     /// bc.jsp yet (the adoption); unset turns adoption off.
     pub garenne: Option<PathBuf>,
+    /// The server field a new rabbit is given (`--advertise`, already
+    /// checked: `IP[:PORT]/vl`); unset, the web app's setup page works
+    /// it out from the browser's own way here.
+    pub advertise: Option<String>,
     started: Instant,
     journal: Journal,
 }
@@ -49,11 +54,23 @@ impl AppState {
         rabbit: Option<IpAddr>,
         garenne: Option<PathBuf>,
     ) -> Arc<Self> {
+        Self::with_advertise(base, overlay, rabbit, garenne, None)
+    }
+
+    /// The same, with the address new rabbits are given (`--advertise`).
+    pub fn with_advertise(
+        base: Option<PathBuf>,
+        overlay: Option<PathBuf>,
+        rabbit: Option<IpAddr>,
+        garenne: Option<PathBuf>,
+        advertise: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tree: ContentTree { base, overlay },
             rabbit,
             fleet: Fleet::new(),
             garenne,
+            advertise,
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         })
@@ -518,8 +535,13 @@ pub fn router(app: Arc<AppState>) -> Router {
         // JSON under /api: rabbits only ever ask under /vl. The addresses
         // of before (/_clapier and all below) lead home.
         .route("/", get(web_shell))
+        // the setup page has an address of its own, to be linked to
+        .route("/wake", get(web_shell))
+        .route("/sw.js", get(service_worker))
         .route("/health", get(|| async { "ok" }))
         .route("/api/status", get(api_status))
+        .route("/api/wake", get(api_wake))
+        .route("/api/wake/lapin.sim", get(api_wake_sim))
         .route("/api/ctl", post(api_ctl))
         .route("/api/dance", post(api_dance))
         .route("/api/name", post(api_name))
@@ -547,10 +569,13 @@ pub fn router(app: Arc<AppState>) -> Router {
 
 /// The web app's policy: our own scripts only (the theme is read before
 /// first paint by a file, not an inline script), inline styles allowed
-/// for the floating menus' positions, nothing framed, nothing sent away.
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; \
-base-uri 'none'; form-action 'self'; object-src 'none'";
+/// for the floating menus' positions, nothing framed. Nothing is sent
+/// away but to a rabbit in setup mode, which always answers at
+/// 192.168.0.1 on its own network: the setup page sends it lapin and
+/// the home Wi-Fi from there, and nowhere else.
+pub const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data:; font-src 'self'; connect-src 'self' http://192.168.0.1; \
+frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://192.168.0.1; object-src 'none'";
 
 fn web_response(asset: pages::Asset) -> Response {
     let cache = if asset.immutable {
@@ -571,6 +596,88 @@ fn web_response(asset: pages::Asset) -> Response {
 
 async fn web_shell() -> Response {
     web_response(pages::index())
+}
+
+/// The setup page's service worker, at the root so that it may keep
+/// `/wake` for a phone that reloads it away from home (browsers only
+/// run one on HTTPS or on this machine).
+async fn service_worker() -> Response {
+    match pages::asset("sw.js") {
+        Some(asset) => web_response(pages::Asset {
+            immutable: false,
+            ..asset
+        }),
+        None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// What the setup page carries away before the phone leaves home.
+#[derive(serde::Serialize)]
+pub struct WakeView {
+    /// The newest lapin of the burrow; `None` when it holds none.
+    lapin: Option<wake::Lapin>,
+    /// The server field to give a new rabbit; `None` when it cannot be
+    /// known from here (the page then asks for it).
+    server: Option<String>,
+    /// How `server` was found: `flag`, `host` or `route`.
+    server_from: Option<wake::Source>,
+    /// The burrow has an overlay to keep images in.
+    overlay: bool,
+    /// A new rabbit gets garenne at its first call (`--garenne`).
+    adoption: bool,
+}
+
+async fn api_wake(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+) -> Json<WakeView> {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let address = wake::server_address(app.advertise.as_deref(), host, peer.ip());
+    let overlay = app.tree.overlay.clone();
+    let lapin = match overlay {
+        Some(overlay) => tokio::task::spawn_blocking(move || wake::newest_lapin(&overlay))
+            .await
+            .ok()
+            .flatten()
+            .map(|(lapin, _)| lapin),
+        None => None,
+    };
+    Json(WakeView {
+        lapin,
+        server_from: address.as_ref().map(|(_, from)| *from),
+        server: address.map(|(field, _)| field),
+        overlay: app.tree.overlay.is_some(),
+        adoption: app.garenne.is_some() && app.tree.overlay.is_some(),
+    })
+}
+
+/// The newest lapin as the rabbit's update page takes it: a `.sim`.
+async fn api_wake_sim(State(app): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+    };
+    let found = tokio::task::spawn_blocking(move || wake::newest_lapin(&overlay))
+        .await
+        .ok()
+        .flatten();
+    let Some((lapin, bin)) = found else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "no_lapin"));
+    };
+    let file = match &lapin.version {
+        Some(version) => format!("lapin-{version}.sim"),
+        None => lapin.name.replace(".bin", ".sim"),
+    };
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{file}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(firmware::encode_sim(&bin)))
+        .expect("static response"))
 }
 
 async fn web_asset(Path(path): Path<String>) -> Response {

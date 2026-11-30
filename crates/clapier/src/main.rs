@@ -47,6 +47,19 @@ struct Args {
     /// default path just turns adoption off
     #[arg(long, default_value = "garenne.bin")]
     garenne: PathBuf,
+
+    /// A lapin firmware (.sim or .bin) to keep among the overlay's
+    /// images at start, for the web app's "Wake a rabbit" page and the
+    /// rabbits' updates; an absent file at the default path is normal
+    #[arg(long, default_value = "lapin.sim")]
+    lapin: PathBuf,
+
+    /// The address rabbits reach this clapier at, given to a new rabbit
+    /// by the "Wake a rabbit" page: a dotted IPv4 and a port
+    /// (192.168.1.10:8080), as rabbits have no DNS. Unset, the page
+    /// works it out from the address the browser used.
+    #[arg(long, value_parser = clapier::wake::parse_advertise)]
+    advertise: Option<String>,
 }
 
 #[tokio::main]
@@ -107,7 +120,27 @@ async fn main() -> Result<()> {
         }
     };
 
-    let app = AppState::new(root.clone(), overlay.clone(), args.rabbit, garenne);
+    // lapin beside the binary (the release archive layout) joins the
+    // overlay's images, where the setup page and the updates find it.
+    match (&overlay, args.lapin.is_file()) {
+        (Some(overlay), true) => match clapier::wake::import_lapin(overlay, &args.lapin) {
+            Ok(name) => info!("lapin: {} kept as {name}", args.lapin.display()),
+            Err(e) => warn!("lapin: {} left aside: {e}", args.lapin.display()),
+        },
+        (None, true) => warn!(
+            "lapin: {} left aside: no --overlay to keep it in",
+            args.lapin.display()
+        ),
+        (_, false) => {}
+    }
+
+    let app = AppState::with_advertise(
+        root.clone(),
+        overlay.clone(),
+        args.rabbit,
+        garenne,
+        args.advertise,
+    );
     if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }
