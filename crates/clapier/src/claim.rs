@@ -182,8 +182,14 @@ fn claimable(app: &AppState, me: &Signed, mac: &str) -> Result<clapier_fleet::Ra
     if !mac_ok(mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    if app.store.read(|d| d.ownership(mac).is_some()) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "claim_taken"));
+    if let Some(household) = app.store.read(|d| d.household_of(mac).cloned()) {
+        // its own household pairs it again when it lost its key (its
+        // setup page forgot it, or it was claimed elsewhere meanwhile):
+        // its line is up and not keyed (docs/line.md)
+        let lost = app.line.hub.line(mac).is_some_and(|l| !l.keyed);
+        if !(lost && me.role_in(app, &household).is_ok()) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "claim_taken"));
+        }
     }
     app.fleet
         .snapshot()
@@ -405,8 +411,14 @@ pub async fn pressed(app: &AppState, mac: &str, ip: IpAddr) {
     }
 }
 
-/// The proof given: the rabbit joins the household, with a new key.
+/// The proof given: the rabbit joins the household, with a new key; or,
+/// already the household's, it is handed its key again.
 async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<(), ApiError> {
+    if app.store.read(|d| d.household_of(mac).is_some()) {
+        crate::line::hand_key(app, mac);
+        let _ = order(app, mac, "dance").await;
+        return Ok(());
+    }
     let household = app.store.write(|d| {
         let household = match &c.household {
             Some(h) if d.role(&c.account, h).is_some() => h.clone(),

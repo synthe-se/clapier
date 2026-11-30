@@ -108,6 +108,8 @@ async fn overlay_routes_the_tribe() {
     std::fs::write(base.join("vl/crontab.forth"), b"FORTH").expect("write");
     std::fs::write(overlay.join("common/vl/bc.jsp"), b"COMMON").expect("write");
     std::fs::write(overlay.join("rabbits/0019db9c2815/vl/bc.jsp"), b"CANARY").expect("write");
+    // a canary is pinned (what deploy-garenne.sh --rabbit writes)
+    std::fs::write(overlay.join("rabbits/0019db9c2815/garenne.pin"), b"pinned").expect("write");
 
     let addr = spawn_server_with_overlay(Some(base), Some(overlay)).await;
     let cases: &[(&'static [u8], &'static [u8])] = &[
@@ -298,6 +300,18 @@ async fn missing_file_gives_404() {
     assert!(head.contains(" 404 "), "response: {head}");
 }
 
+fn brain_of(addr: SocketAddr, mac: &str) -> Vec<u8> {
+    let request = format!("GET /vl//bc.jsp?v=0.0.0.13&m={mac}&h=4 HTTP/1.0\r\n\r\n");
+    let response = raw_request(addr, request.as_bytes());
+    assert!(
+        response.starts_with(b"HTTP/1.0 200"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    response[end..].to_vec()
+}
+
 #[tokio::test]
 async fn adoption_installs_garenne_on_first_boot_fetch() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -308,37 +322,70 @@ async fn adoption_installs_garenne_on_first_boot_fetch() {
     std::fs::write(&bin, &bytecode).expect("write garenne.bin");
 
     let addr = spawn_server_full(None, Some(overlay.clone()), Some(bin)).await;
-    let response = tokio::task::spawn_blocking(move || {
-        raw_request(
-            addr,
-            b"GET /vl/bc.jsp?sn=0013&v=13&m=00:11:22:aa:bb:cc HTTP/1.0\r\n\r\n",
-        )
-    })
-    .await
-    .expect("join");
+    let got = tokio::task::spawn_blocking(move || brain_of(addr, "00:11:22:aa:bb:cc"))
+        .await
+        .expect("join");
+    assert_eq!(got, bytecode, "the new rabbit gets clapier's garenne");
+    // its burrow is made; its brain is not copied there, so that the next
+    // garenne reaches it without anyone deploying
+    assert!(overlay.join("rabbits/001122aabbcc").is_dir());
+    assert!(!overlay.join("rabbits/001122aabbcc/vl/bc.jsp").exists());
+}
 
-    let header_end = response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("header end")
-        + 4;
-    assert!(
-        response.starts_with(b"HTTP/1.0 200"),
-        "adoption should serve the bytecode"
+/// A new garenne reaches every rabbit that is not pinned at its next
+/// start, an adopted copy from an older clapier included; a pinned
+/// rabbit keeps its build; putting the old garenne back rolls back; and
+/// nothing a household keeps is ever served as a rabbit's brain.
+#[tokio::test]
+async fn a_new_garenne_reaches_rabbits_that_are_not_pinned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let overlay = dir.path().join("overlay");
+    let bin = dir.path().join("garenne.bin");
+    std::fs::write(&bin, b"amber v1").unwrap();
+    // an adoption copy older clapiers left, with nothing beside it
+    std::fs::create_dir_all(overlay.join("rabbits/0019db000001/vl")).unwrap();
+    std::fs::write(
+        overlay.join("rabbits/0019db000001/vl/bc.jsp"),
+        b"amber v0 adopted",
+    )
+    .unwrap();
+    // a canary, pinned
+    std::fs::create_dir_all(overlay.join("rabbits/0019db000002/vl")).unwrap();
+    std::fs::write(
+        overlay.join("rabbits/0019db000002/vl/bc.jsp"),
+        b"amber canary",
+    )
+    .unwrap();
+    std::fs::write(overlay.join("rabbits/0019db000002/garenne.pin"), b"pinned").unwrap();
+    // a household's folder holding a bc.jsp (no route writes one; if a
+    // file got there anyway, it is never served as code)
+    std::fs::create_dir_all(overlay.join("households/h1/vl")).unwrap();
+    std::fs::write(overlay.join("households/h1/vl/bc.jsp"), b"amber household").unwrap();
+
+    let addr = spawn_server_full(None, Some(overlay.clone()), Some(bin.clone())).await;
+    let get = |mac: &'static str| tokio::task::spawn_blocking(move || brain_of(addr, mac));
+    assert_eq!(
+        get("0019db000001").await.unwrap(),
+        b"amber v1",
+        "the old copy is passed over"
     );
     assert_eq!(
-        &response[header_end..],
-        &bytecode[..],
-        "served bytes differ"
+        get("0019db000002").await.unwrap(),
+        b"amber canary",
+        "the pin holds"
     );
+    assert_eq!(get("0019db000003").await.unwrap(), b"amber v1");
 
-    // The burrow is materialized: the next fetch is a plain overlay hit,
-    // and the file can be inspected or overridden by a deploy.
-    let installed = overlay.join("rabbits/001122aabbcc/vl/bc.jsp");
-    assert_eq!(
-        std::fs::read(&installed).expect("installed bc.jsp"),
-        bytecode
-    );
+    // a new clapier, a new garenne: the next start takes it
+    std::fs::write(&bin, b"amber v2").unwrap();
+    assert_eq!(get("0019db000001").await.unwrap(), b"amber v2");
+    assert_eq!(get("0019db000002").await.unwrap(), b"amber canary");
+    // rolled back: the previous garenne.bin put back
+    std::fs::write(&bin, b"amber v1").unwrap();
+    assert_eq!(get("0019db000003").await.unwrap(), b"amber v1");
+    // unpinned: the canary follows clapier again
+    std::fs::remove_file(overlay.join("rabbits/0019db000002/garenne.pin")).unwrap();
+    assert_eq!(get("0019db000002").await.unwrap(), b"amber v1");
 }
 
 #[tokio::test]

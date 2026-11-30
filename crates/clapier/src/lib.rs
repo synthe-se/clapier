@@ -6,11 +6,14 @@
 
 pub mod access;
 pub mod accounts;
+pub mod brain;
 pub mod claim;
 pub mod firmware;
 pub mod households;
+pub mod keys;
 pub mod leave;
 pub mod line;
+pub mod line_tls;
 pub mod mail;
 pub mod orders;
 pub mod passkeys;
@@ -203,6 +206,7 @@ impl AppState {
             let raw = clapier_accounts::secret::hex(&clapier_accounts::secret::random::<5>());
             format!("{}-{}", &raw[..5], &raw[5..])
         });
+        let line_keys = keys::Keys::open(config.state.as_deref())?;
         Ok(Arc::new(Self {
             tree: ContentTree {
                 base: config.base,
@@ -238,7 +242,9 @@ impl AppState {
                     },
                     ..config.lines
                 },
-                Arc::new(line::StoreKeyring(store.clone())),
+                store.clone(),
+                line_keys,
+                config.state.as_deref(),
             ),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
@@ -284,19 +290,18 @@ impl AppState {
     /// Atomic within the overlay filesystem, so the rabbit never fetches
     /// half a brain. Returns false when adoption is off or impossible.
     fn adopt(&self, mac: &str) -> bool {
-        let (Some(bin), Some(overlay)) = (&self.garenne, &self.tree.overlay) else {
+        // its burrow, where its name and settings will live; its brain is
+        // served from clapier's own garenne.bin (brain.rs), not copied
+        let (Some(_), Some(overlay)) = (&self.garenne, &self.tree.overlay) else {
             return false;
         };
-        let dir = overlay.join("rabbits").join(mac).join("vl");
-        let install = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&dir)?;
-            let tmp = dir.join(".bc.jsp.tmp");
-            std::fs::copy(bin, &tmp)?;
-            std::fs::rename(&tmp, dir.join("bc.jsp"))
-        };
-        match install() {
+        let dir = overlay.join("rabbits").join(mac);
+        if dir.is_dir() {
+            return false;
+        }
+        match std::fs::create_dir_all(&dir) {
             Ok(()) => {
-                info!("🐰 adopted {mac}: garenne installed in its burrow");
+                info!("🐰 adopted {mac}: its burrow is ready");
                 true
             }
             Err(e) => {
@@ -890,6 +895,9 @@ pub struct WakeView {
     overlay: bool,
     /// A new rabbit gets garenne at its first call (`--garenne`).
     adoption: bool,
+    /// What a new rabbit is given to trust this clapier (docs/line.md):
+    /// the setup page hands it over with the Wi-Fi and the server.
+    trust: line::Trust,
 }
 
 /// The folders a person's lapin may be in: the tribe's images, and
@@ -930,6 +938,7 @@ async fn api_wake(
         server: address.map(|(field, _)| field),
         overlay: app.tree.overlay.is_some(),
         adoption: app.garenne.is_some() && app.tree.overlay.is_some(),
+        trust: line::trust(&app),
     })
 }
 
@@ -1540,17 +1549,19 @@ async fn serve_content(
         .and_then(|mac| app.store.read(|d| d.household_of(mac).cloned()));
     let respond =
         |tree| clapier_vl::respond_for(tree, &method, &uri, household.as_ref().map(Id::as_str));
-    let mut resp = respond(&app.tree).await;
+    // its bytecode: its pin, the tribe's, clapier's own (brain.rs)
+    let mut resp = match brain::serve(&app, &method, &uri, mac.as_deref()).await {
+        Some(resp) => resp,
+        // never a household's folder for code
+        None if brain::is_brain(&uri) => {
+            clapier_vl::respond_for(&app.tree, &method, &uri, None).await
+        }
+        None => respond(&app.tree).await,
+    };
     if let Some(mac) = mac.clone() {
-        let boot = uri.path().ends_with("bc.jsp");
-        // A rabbit asking for its bytecode and finding an empty burrow
-        // gets garenne installed on the spot, then served normally.
-        if boot
-            && method == Method::GET
-            && resp.status() == axum::http::StatusCode::NOT_FOUND
-            && app.adopt(&mac)
-        {
-            resp = respond(&app.tree).await;
+        let boot = brain::is_brain(&uri);
+        if boot && method == Method::GET {
+            app.adopt(&mac);
         }
         app.fleet.seen_http(&mac, peer, boot, Instant::now());
     }

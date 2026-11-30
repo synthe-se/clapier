@@ -208,11 +208,12 @@ network.
 The line proves who is calling; it hides nothing: the rabbit cannot do
 TLS. [What that means](docs/line.md#keys-what-is-proved-and-what-is-not).
 
-A rabbit takes its brain from its burrow at every start, but clapier
-installs it only once, the first time: to give a rabbit the new
-garenne, `just deploy <mac>`, or delete its
-`overlay/rabbits/<mac>/vl/bc.jsp` for clapier to install its own again,
-then restart the rabbit.
+A rabbit takes its brain from clapier at every start: a new clapier
+brings every rabbit its new garenne by itself. `just deploy <mac>` pins
+one rabbit to a build (a canary), `deploy-garenne.sh rollback --rabbit
+<mac>` lets it follow clapier again; to roll everyone back, put the
+previous `garenne.bin` back and restart clapier.
+[More](docs/line.md#its-brain-kept-current).
 
 ## The rabbit remote
 

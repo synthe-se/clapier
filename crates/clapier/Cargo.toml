@@ -10,6 +10,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ring.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 axum.workspace = true
 clap.workspace = true
 clapier-accounts.workspace = true

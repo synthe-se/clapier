@@ -105,10 +105,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolver answers). A dotted quad asks nothing, as before. The
   `server` verb and `--advertise` take names (not `.local` ones).
 - `status`, `line`, `unpair`, `claim` and `bench` verbs (garenne 0.16.0).
+- A new garenne reaches the rabbits by itself: an unpinned rabbit is
+  served clapier's own `garenne.bin` at every start. `just deploy <mac>`
+  pins a rabbit to a build (it writes `rabbits/<mac>/garenne.pin` beside
+  its `bc.jsp`); a household's folder never serves code.
+- Every `bc.jsp` carries its signature (`x-garenne-signature`, ECDSA
+  P-256), by a bytecode key clapier makes at its first start and keeps
+  in `state/keys/`; `/api/wake` hands it, with the pin of the line key,
+  to the setup page (`trust`).
+- `--line-tls ADDR`: the line over TLS 1.3 (AES-128-GCM, P-256), the
+  server presenting a long-lived key as a raw public key that rabbits
+  pin. Off by default until the firmware speaks it (docs/line.md).
+- A rabbit let go while away is told to forget its key at its next
+  call; a household pairs its own rabbit again, by its button, when the
+  rabbit lost its key.
 - `cargo run --release -p clapier --example line_load -- 1000`: what
   a thousand lines cost this server.
 
 ### Changed
+
+- A rabbit's own `bc.jsp` is served only when pinned
+  (`rabbits/<mac>/garenne.pin`); the copies older clapiers left at
+  adoption are passed over, and adoption no longer copies one.
+- garenne 0.17.0: the line's protocol is `clapier/1` at `/vl/line`
+  (its keys derived under `clapier1`), the verb `line`.
 
 - The JSON API needs a session, and names rabbits by their MAC
   (`/api/ctl`, `/api/dance`, `/api/firmware` take `mac`, not `ip`);

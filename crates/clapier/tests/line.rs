@@ -317,3 +317,180 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
     assert!(refused > 0, "the flood was let in");
     let _ = app;
 }
+
+#[tokio::test]
+async fn a_rabbit_let_go_while_away_forgets_its_key_at_its_next_call() {
+    let overlay = tempfile::tempdir().unwrap();
+    let (app, addr) = serve(overlay.path().to_path_buf()).await;
+    claim(&app);
+    let k = stored_key(&app);
+    // let go with no line up: its key is kept aside, the rabbit is
+    // nobody's at once
+    clapier::line::before_release(&app, MAC).await;
+    app.store.write(|d| Ok(d.release(MAC).is_some())).unwrap();
+    assert!(app.store.read(|d| d.rabbit_key(MAC).is_none()));
+    // it calls with the old key: a keyed line, and at once `unpair`
+    let mut r = Rabbit::call(addr, Some(&k), [9; 8]).await.unwrap();
+    let order = r.recv().await.unwrap();
+    assert_eq!(order.header.kind, Kind::Order as u8);
+    assert!(order.tag.is_some());
+    assert_eq!(order.body, b"unpair");
+    r.send(Kind::Answer, order.header.seq, b"ok unpaired", false)
+        .await;
+    until("forgotten", || app.line.forgetting.get(MAC).is_none()).await;
+    // and its next call is an open one: nobody's
+    drop(r);
+    let r = Rabbit::call(addr, None, [10; 8]).await.unwrap();
+    until("open", || app.line.hub.line(MAC).is_some_and(|l| !l.keyed)).await;
+    drop(r);
+}
+
+#[tokio::test]
+async fn the_bytecode_carries_its_signature() {
+    use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("garenne.bin");
+    std::fs::write(&bin, b"amber garenne").unwrap();
+    let app = AppState::new(None, Some(dir.path().to_path_buf()), None, Some(bin));
+    let router = clapier::router(app.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    sock.write_all(format!("GET /vl/bc.jsp?m={MAC} HTTP/1.0\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    sock.read_to_end(&mut out).await.unwrap();
+    let text = String::from_utf8_lossy(&out).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    let sig = head
+        .lines()
+        .find_map(|l| l.strip_prefix("x-garenne-signature: "))
+        .expect("a signature header");
+    let trust = clapier::line::trust(&app);
+    let key = clapier_line::auth::unhex(&trust.bytecode_key).unwrap();
+    let sig = clapier_line::auth::unhex(sig).unwrap();
+    assert!(
+        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &key)
+            .verify(body.as_bytes(), &sig)
+            .is_ok()
+    );
+    assert_eq!(trust.line_pin.len(), 64);
+}
+
+/// A client that pins the server's raw public key, as a rabbit will.
+#[derive(Debug)]
+struct Pin(String, Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for Pin {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let seen = clapier_line::auth::hex(
+            ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref()).as_ref(),
+        );
+        if seen == self.0 {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the pinned key".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.3 only".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature_with_raw_key(
+            message,
+            &rustls::pki_types::SubjectPublicKeyInfoDer::from(cert.as_ref()),
+            dss,
+            &self.1.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.1.signature_verification_algorithms.supported_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+async fn tls_call(addr: SocketAddr, pin: String) -> Result<String, String> {
+    let provider = Arc::new(clapier::line_tls::crypto());
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(Pin(pin, provider)))
+        .with_no_client_auth();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(
+            rustls::pki_types::ServerName::try_from("clapier").unwrap(),
+            tcp,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    tls.write_all(
+        format!(
+            "GET /vl/line?m={MAC}&v=0.17.0&n=1111111111111111&k=0 HTTP/1.1\r\nHost: x\r\n\
+             Connection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = vec![0u8; 512];
+    let n = tls.read(&mut buf).await.map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+#[tokio::test]
+async fn the_line_over_tls_is_reached_by_its_pin_and_by_nothing_else() {
+    let overlay = tempfile::tempdir().unwrap();
+    let app = AppState::new(None, Some(overlay.path().to_path_buf()), None, None);
+    tokio::spawn(clapier::line::follow(app.clone()));
+    let config = clapier::line_tls::server_config(&app.line.keys.line).unwrap();
+    let listener = clapier::line_tls::TlsListener::bind("127.0.0.1:0".parse().unwrap(), config)
+        .await
+        .unwrap();
+    let addr = axum::serve::Listener::local_addr(&listener).unwrap();
+    tokio::spawn(clapier::line_tls::serve(
+        listener,
+        clapier::router(app.clone()),
+    ));
+
+    let head = tls_call(addr, app.line.keys.line.pin()).await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let wrong = tls_call(addr, "00".repeat(32)).await;
+    assert!(
+        wrong.is_err(),
+        "a rabbit pinning another key does not talk to this one"
+    );
+}

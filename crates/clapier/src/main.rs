@@ -66,6 +66,12 @@ struct Args {
     #[arg(long, default_value_t = 10_000)]
     max_lines: usize,
 
+    /// Also offer the rabbits' line over TLS on this address (TLS 1.3,
+    /// a raw public key the rabbits pin; docs/line.md). Off by default
+    /// until the firmware speaks it
+    #[arg(long)]
+    line_tls: Option<SocketAddr>,
+
     /// Where accounts, households and the audit trail are kept (private
     /// to this user); default: the overlay's `state/` folder
     #[arg(long, env = "CLAPIER_STATE")]
@@ -354,7 +360,24 @@ async fn main() -> Result<()> {
             std::time::Duration::from_secs(args.poll_secs),
         ));
     }
-    let router = clapier::router(app);
+    let router = clapier::router(app.clone());
+    if let Some(addr) = args.line_tls {
+        let config = clapier::line_tls::server_config(&app.line.keys.line)?;
+        let listener = clapier::line_tls::TlsListener::bind(addr, config)
+            .await
+            .with_context(|| format!("cannot bind {addr} for the line over TLS"))?;
+        let _ = app.line.tls_port.set(addr.port());
+        info!(
+            "the line over TLS on {addr}, pin {}",
+            app.line.keys.line.pin()
+        );
+        let tls_router = router.clone();
+        tokio::spawn(async move {
+            if let Err(e) = clapier::line_tls::serve(listener, tls_router).await {
+                warn!("the line over TLS stopped: {e}");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("cannot bind {}", args.bind))?;
