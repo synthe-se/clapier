@@ -171,10 +171,10 @@ jobs:
         with:
           name: garenne
           path: artifacts
-      - name: firmware from the latest uplg/nabgcc release
+      - name: lapin, the firmware, from the latest uplg/nabgcc release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release download --repo uplg/nabgcc --pattern '*.sim' --dir artifacts
+        run: gh release download --repo uplg/nabgcc --pattern 'lapin-*.sim' --pattern 'lapin-*.bin' --dir artifacts
       - name: checksums
         run: |
           cd artifacts

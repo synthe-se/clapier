@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   flash there and garenne says so. Both firmwares used to send the same
   `b=`, and nothing told them apart from where the rabbit sits.
 
+- The release carries lapin, the Rust firmware (`lapin-*.sim` for the
+  rabbit's update page and the web app, `lapin-*.bin` for its rescue
+  page), where it carried the C firmware. The README's install starts
+  from any rabbit, Violet's firmware included, through the rabbit's own
+  update page in a browser.
+
 ### Changed
 
 - Garenne flashes a lapin image (a 20 KB rescue core, then an

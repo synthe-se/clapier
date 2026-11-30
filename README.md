@@ -8,9 +8,9 @@
 The rabbits' home: one binary serves a Nabaztag:tag its brain, its
 sounds and its dances, and gives you a web app to watch and drive the
 whole burrow: gestures, colours, ears, sounds, and its firmware,
-updated over the network it already lives on. Pairs with the
-[uplg/nabgcc](https://github.com/uplg/nabgcc) firmware, which teaches
-the 2006 rabbit WPA2/WPA3.
+updated over the network it already lives on. Pairs with
+[lapin](https://github.com/uplg/nabgcc), the firmware that gives the
+2006 rabbit WPA2 and WPA3 and an update it survives.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
@@ -19,29 +19,42 @@ the 2006 rabbit WPA2/WPA3.
 
 ## Install
 
-Grab the [latest release](https://github.com/synthe-se/clapier/releases): Linux
-(x86_64, aarch64, ARMv6 for the Raspberry Pi 1), macOS and Windows
-archives carry the server, `garenne.bin` (the rabbit's brain), a
-firmware image, the firmware flasher, the rabbit remote and the
-choreography encoder. Nothing else to install.
+You need a Nabaztag:tag, a machine that stays on at home (a Raspberry
+Pi is plenty), and ten minutes.
 
-1. **Flash once.** Head button + power: the rabbit opens a `NabaztagXX`
-   access point. Join it, run `./flash-nabaztag Nab-*.sim`. This
-   rewrites the whole firmware and nothing sits behind it: keep the
-   power steady. A flash that went wrong is recovered over JTAG
-   ([nabgcc's guide](https://github.com/uplg/nabgcc/blob/master/docs/jtag-debrick.md)).
-   It is the last time the access point is needed.
-2. **Serve.** `./clapier --bind 0.0.0.0:80 --overlay overlay` on any
-   always-on box (port 80 on Linux: root, or
+Grab the [latest release](https://github.com/synthe-se/clapier/releases)
+for that machine: Linux (x86_64, aarch64, ARMv6 for the Raspberry Pi 1),
+macOS and Windows. Each archive carries the server, `garenne.bin` (the
+rabbit's brain), the rabbit remote, the firmware flasher and the
+choreography encoder. The release also carries **lapin**, the rabbit's
+firmware (`lapin-*.sim`). Nothing else to install.
+
+1. **Give the rabbit its firmware, once.** Whatever it runs today,
+   Violet's original firmware included:
+   - unplug the rabbit, hold the button on its head, plug it back in,
+     and let go when its lights turn blue;
+   - join the Wi-Fi network it now makes, `NabaztagXX` (no password; on
+     a phone, turn mobile data off first);
+   - open http://192.168.0.1 in a browser, follow the firmware update
+     link, choose the `lapin-*.sim` file and send it.
+
+   The rabbit writes it and restarts by itself: give it a minute, and do
+   not unplug it meanwhile. [lapin's guide](https://github.com/uplg/nabgcc#update-your-rabbit)
+   has the pictures in words, and what to do if it goes wrong.
+   Command-line people can run `./flash-nabaztag lapin-*.sim` instead of
+   the browser.
+2. **Start the server.** `./clapier --bind 0.0.0.0:80 --overlay overlay`
+   on your always-on machine (port 80 on Linux: root, or
    `sudo setcap 'cap_net_bind_service=+ep' ./clapier`).
-3. **Point the rabbit.** Config mode again, browse to
-   `http://192.168.0.1`: pick your network, WPA2, your key, and your
-   server's address (`192.168.1.10/vl`). On its first boot fetch
-   clapier adopts it: `garenne.bin` lands in `overlay/rabbits/<mac>/`.
+3. **Tell the rabbit where it lives.** Setup mode again, then
+   http://192.168.0.1: pick your network, **WPA2 / WPA3**, your Wi-Fi
+   password, and your server's address (`192.168.1.10/vl` for a server
+   at 192.168.1.10). The first time the rabbit calls, clapier adopts it:
+   `garenne.bin` lands in `overlay/rabbits/<mac>/`.
 4. **Open `http://<server>/`.** Name your rabbit, make it dance.
 
-The rabbit refetches its bytecode at every boot: a bad `bc.jsp` costs a
-power cycle, never a brick.
+The rabbit fetches its brain again at every start: a bad `bc.jsp` costs
+unplugging it once, never a dead rabbit.
 
 ## The web app
 
@@ -71,8 +84,8 @@ bitrate.
 
 ## Firmware over the air
 
-Past the first flash, a rabbit running garenne updates its firmware
-from where it sits, no config mode and no access point:
+Once it runs garenne, a rabbit updates its firmware from where it sits:
+no button, no setup mode.
 
 1. In the rabbit's tile, **Firmware**, add a `.sim` file. Clapier
    decodes it, keeps only what really is a firmware, and serves it from
@@ -80,25 +93,36 @@ from where it sits, no config mode and no access point:
 2. **Check**: the rabbit fetches the image and verifies it, and writes
    nothing. The verdict shows in the tile.
 3. **Flash**, behind a confirmation: the same road, then the write. The
-   rabbit goes dark for about forty seconds and comes back on the new
+   rabbit goes dark for less than a minute and comes back on the new
    build.
 
 Nothing is written unless the transfer ended well, exactly the announced
 number of bytes arrived, they open on the ARM vectors every firmware
 carries, they fit below the config sector, and their checksum is the one
-clapier computed from the file it serves. There is still no bootloader
-behind a flash: do not unplug the rabbit during those seconds, and keep
-the JTAG guide within reach for a firmware that turns out not to boot.
+clapier computed from the file it serves.
 
-The tile names the build a rabbit runs on when its firmware says so
-(nabgcc's `wpa23-gtk` r3 and later; older images show nothing and
-update all the same).
+**A rabbit on lapin survives a failed update.** lapin keeps a small
+rescue program that no update rewrites: if the new firmware does not
+come up, the rabbit raises a network called `Nabaztag-secours-…` and
+takes the file again from a phone
+([lapin's guide](https://github.com/uplg/nabgcc#if-something-goes-wrong)).
+A rabbit still on an older firmware has nothing behind it: garenne has
+it write lapin's rescue program first, in half a second, and that
+program writes the rest. Do not unplug it during that half second.
 
-By hand, the same thing in two commands:
+The tile names the firmware a rabbit runs (`lapin0.1`). To hear it from
+the rabbit itself, with what its Wi-Fi link really runs on:
 
 ```console
-$ ./flash-nabaztag Nab-new.sim --export-bin overlay/common/vl/fw/nab-new.bin
-$ ./garenne-ctl --ip 192.168.1.155 fwcheck /vl/fw/nab-new.bin 105088 40490399
+$ ./garenne-ctl --ip 192.168.1.155 lapin
+LAPN lapin0.1 up=1 link=wpa3 pw=1 key=10 akm=0004 over=0100 sel=1 ofail=0 strikes=0 held=1
+```
+
+By hand, an update is two commands:
+
+```console
+$ ./flash-nabaztag lapin-0.1.sim --export-bin overlay/common/vl/fw/lapin-0.1.bin
+$ ./garenne-ctl --ip 192.168.1.155 fwcheck /vl/fw/lapin-0.1.bin 120588 5f00c6f9
 ```
 
 `flash-nabaztag` prints the exact verbs, `fwcheck` then `fw`.
@@ -124,6 +148,7 @@ the web app sends the same verbs through clapier's gate.
 | Verb | |
 |---|---|
 | `ping`, `conf`, `heap` | who it is, its config sector's identity card, its memory |
+| `lapin` | which firmware runs, and what its Wi-Fi link runs on (lapin's identity card) |
 | `reboot`, `reassoc` | restart; scan and associate again |
 | `color RRGGBB`, `led N RRGGBB` | its breathing colour; one LED |
 | `ears R L` | both ears, 0 to 16 around the turn |
