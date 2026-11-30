@@ -1,10 +1,10 @@
 <script lang="ts">
-	// One rabbit: who it is, its state in words, what the wire said about it, then its gestures.
-	// Gestures only for a rabbit the burrow can name (a MAC): the server aims the radio at
-	// nothing else. Every outcome is said once, in a toast and its live region.
+	// One of the person's rabbits: who it is, its state in words, what the wire said about it,
+	// then its gestures; to an owner of its household, letting it go. Every outcome is said once,
+	// in a toast and its live region.
 	import { Accordion, Slider } from 'bits-ui';
 	import { m } from '#lib/paraglide/messages.js';
-	import { api, type Firmware, type Rabbit } from '#lib/api.ts';
+	import { api, type Firmware, type Rabbit, type Sound } from '#lib/api.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { ago, bytes, duration } from '#lib/i18n.svelte.ts';
 	import { AWAKE_S, earPose, earTurn, ears as parseEars, mac as formatMac } from '#lib/format.ts';
@@ -16,11 +16,16 @@
 
 	interface Props {
 		rabbit: Rabbit;
+		/** The person owns its household: may let it go. */
+		owner: boolean;
 		chors: string[];
+		/** The images this rabbit may be handed: the tribe's and its household's. */
 		firmwares: Firmware[];
-		sounds: string[];
+		/** The sounds it may stream: the tribe's and its household's. */
+		sounds: Sound[];
 	}
-	let { rabbit, chors, firmwares, sounds }: Props = $props();
+	let { rabbit, owner, chors, firmwares, sounds: shelf }: Props = $props();
+	const sounds = $derived(shelf.map((x) => x.path));
 
 	const name = $derived(rabbit.name ?? m.rabbit_unnamed());
 	const awake = $derived(rabbit.pulse_s !== null && rabbit.pulse_s <= AWAKE_S);
@@ -36,7 +41,8 @@
 		if (awake) return { text: m.rabbit_awake(), warn: false };
 		if (rabbit.pulse_s !== null) return { text: m.rabbit_silent({ ago: ago(rabbit.pulse_s) }), warn: true };
 		if (rabbit.boot_s !== null) return { text: m.rabbit_booted({ ago: ago(rabbit.boot_s) }), warn: false };
-		return { text: m.rabbit_heard(), warn: false };
+		if (rabbit.ip) return { text: m.rabbit_heard(), warn: false };
+		return { text: m.rabbit_unheard(), warn: true };
 	});
 	const POSE = { up: m.ear_up, tilted: m.ear_tilted, flat: m.ear_flat, down: m.ear_down } as const;
 	const earWords = (p: number) => POSE[earPose(p)]();
@@ -67,7 +73,7 @@
 	}
 
 	const said = (reply: string | null) => (reply === null ? m.reply_silent({ name }) : m.reply_said({ name, reply }));
-	const ctl = (key: string, cmd: string) => gesture(key, async () => said((await api.ctl(rabbit.ip, cmd)).reply));
+	const ctl = (key: string, cmd: string) => gesture(key, async () => said((await api.ctl(rabbit.mac, cmd)).reply));
 
 	const quick: { key: string; cmd: string; icon: IconName; label: () => string }[] = [
 		{ key: 'ping', cmd: 'ping', icon: 'radio', label: m.action_ping },
@@ -81,7 +87,7 @@
 	let cdl = $state('');
 	const compose = () =>
 		gesture('compose', async () => {
-			const r = await api.dance(rabbit.mac!, rabbit.ip, cdl);
+			const r = await api.dance(rabbit.mac, cdl);
 			return r.reply === null ? m.dance_installed_silent({ bytes: bytes(r.bytes ?? 0), name }) : m.dance_installed({ bytes: bytes(r.bytes ?? 0), name });
 		});
 
@@ -118,7 +124,7 @@
 	const calibrate = () =>
 		gesture('ears-up', async () => {
 			if (!reported) return m.ears_unknown({ name });
-			await api.earsUp(rabbit.mac!, reported);
+			await api.earsUp(rabbit.mac, reported);
 			earsTouched = false;
 			await live.refresh();
 			return m.ears_calibrated({ name });
@@ -135,7 +141,7 @@
 		e.preventDefault();
 		busy = 'name';
 		try {
-			await api.name(rabbit.mac!, draft);
+			await api.name(rabbit.mac, draft);
 			renaming = false;
 			await live.refresh();
 			ui.toast(draft.trim() ? m.name_saved({ name: draft.trim() }) : m.name_forgotten());
@@ -165,11 +171,22 @@
 	const keepSound = (file: File | undefined) =>
 		file &&
 		gesture('sound-keep', async () => {
-			const kept = await api.keepSound(file);
+			const kept = await api.keepSound(file, rabbit.household);
 			if (soundPicker) soundPicker.value = '';
 			await live.refresh();
 			if (kept.reply) sound = kept.reply;
 			return m.file_kept({ name: file.name.replace(/\.mp3$/, ''), size: bytes(kept.bytes ?? 0) });
+		});
+	// a sound of the household (not the tribe's, shared by the one running the clapier) may go
+	const ours = $derived(shelf.find((x) => x.path === sound && x.household === rabbit.household));
+	const removeSound = () =>
+		ours &&
+		gesture('sound-remove', async () => {
+			const file = ours.path.split('/').pop()!;
+			await api.removeSound(file, rabbit.household);
+			sound = '';
+			await live.refresh();
+			return m.sound_removed({ name: file.replace(/\.mp3$/, '') });
 		});
 
 	// ── firmware: an image of the burrow, checked by the rabbit, then flashed ──
@@ -179,20 +196,27 @@
 	const picked = $derived(firmwares.find((f) => f.name === image));
 	const fetchFirmware = (flash: boolean) =>
 		gesture(flash ? 'fw-flash' : 'fw-check', async () => {
-			await api.firmware(rabbit.ip, image, flash);
+			await api.firmware(rabbit.mac, image, flash);
 			return flash ? m.fw_flashing({ name }) : m.fw_checking({ name });
 		});
 	let picker = $state<HTMLInputElement>();
 	const keep = (file: File | undefined) =>
 		file &&
 		gesture('fw-keep', async () => {
-			const kept = await api.keepFirmware(file);
+			const kept = await api.keepFirmware(file, rabbit.household);
 			if (picker) picker.value = '';
 			await live.refresh();
 			if (kept.reply) image = kept.reply;
 			return m.file_kept({ name: (kept.reply ?? file.name).replace(/\.bin$/, ''), size: bytes(kept.bytes ?? 0) });
 		});
 
+	// ── letting it go: nobody's until someone near it claims it ──
+	const release = () =>
+		gesture('release', async () => {
+			await api.release(rabbit.mac);
+			await live.refresh();
+			return m.release_done({ name });
+		});
 </script>
 
 <article class="tile" aria-labelledby="{id}-name">
@@ -209,18 +233,16 @@
 			{:else}
 				<div class="title-row">
 					<h3 class="name" class:unnamed={!rabbit.name} id="{id}-name">{name}</h3>
-					{#if rabbit.mac}
-						<button class="icon-btn" aria-label={m.name_edit({ name })} onclick={startRename}><Icon name="pencil" size={16} /></button>
-					{/if}
+					<button class="icon-btn" aria-label={m.name_edit({ name })} onclick={startRename}><Icon name="pencil" size={16} /></button>
 				</div>
 			{/if}
-			<p class="who mono">{rabbit.mac ? formatMac(rabbit.mac) : m.rabbit_no_mac()}</p>
+			<p class="who mono">{formatMac(rabbit.mac)}</p>
 			<p class="state" class:warn={condition.warn}>
 				<span class="dot" class:on={awake} aria-hidden="true"></span>{condition.text}
 			</p>
 		</div>
 		<div class="end">
-			<span class="chip mono">{rabbit.ip}</span>
+			{#if rabbit.ip}<span class="chip mono">{rabbit.ip}</span>{/if}
 			{#if rabbit.version}<span class="chip accent">{m.rabbit_version({ version: rabbit.version })}</span>{/if}
 			{#if rabbit.firmware}<span class="chip mono">{m.rabbit_firmware({ build: rabbit.firmware })}</span>{/if}
 		</div>
@@ -235,8 +257,7 @@
 		{/each}
 	</dl>
 
-	{#if rabbit.mac}
-		<div class="gestures">
+	<div class="gestures">
 			{#each quick as q (q.key)}
 				<button class="btn" disabled={busy !== null} onclick={() => ctl(q.key, q.cmd)}>
 					<Icon name={q.icon} busy={busy === q.key} />{q.label()}
@@ -384,6 +405,9 @@
 					<div class="actions fw-actions">
 						<input bind:this={soundPicker} id="{id}-mp3" class="sr-only" type="file" accept=".mp3,audio/mpeg" onchange={(e) => keepSound(e.currentTarget.files?.[0])} />
 						<label class="btn" class:disabled={busy !== null} for="{id}-mp3"><Icon name="upload" busy={busy === 'sound-keep'} />{m.sound_upload()}</label>
+						{#if ours}
+							<button class="btn ghost" disabled={busy !== null} onclick={removeSound}><Icon name="trash-2" busy={busy === 'sound-remove'} />{m.sound_remove()}</button>
+						{/if}
 						<span class="grow"></span>
 						<button class="btn" disabled={busy !== null} onclick={() => ctl('vol', `vol ${attenuation}`)}>
 							<Icon name="volume-2" busy={busy === 'vol'} />{m.action_volume()}
@@ -430,8 +454,14 @@
 				</Accordion.Content>
 			</Accordion.Item>
 		</Accordion.Root>
-	{:else}
-		<p class="hint">{m.rabbit_no_mac_hint()}</p>
+	{#if owner}
+		<div class="leave">
+			<ConfirmDialog title={m.release_title({ name })} body={m.release_body()} confirm={m.release_confirm()} onconfirm={release}>
+				{#snippet trigger(props)}
+					<button {...props} class="link-btn quiet" disabled={busy !== null}>{m.release_go({ name })}</button>
+				{/snippet}
+			</ConfirmDialog>
+		</div>
 	{/if}
 </article>
 
@@ -474,6 +504,7 @@
 	:global(.more-trigger[data-state='open'] .chev) { transform: rotate(180deg); }
 	:global(.more-body) { display: grid; gap: var(--s-3); padding: var(--s-2) var(--s-1) var(--s-4); }
 
+	.leave { display: flex; justify-content: flex-end; }
 	.verdict { margin: 0; font: var(--t-secondary); font-weight: 600; overflow-wrap: anywhere; }
 	label.btn { cursor: pointer; }
 	label.btn.disabled { opacity: 0.55; pointer-events: none; }

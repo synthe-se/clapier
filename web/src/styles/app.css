@@ -74,7 +74,7 @@ a { color: var(--accent); }
 .btn.ghost { background: transparent; border-color: transparent; }
 .btn.ghost:hover { background: var(--ground-raised); }
 /* a button whose action removes or resets something: in brick, confirmed in a dialog */
-.btn.danger { color: var(--status-down-text); }
+.btn.danger { color: var(--status-down); }
 .btn[disabled], .btn[aria-disabled='true'] { opacity: 0.55; cursor: not-allowed; }
 /* a toggle, pressed: outlined in the accent; in a segmented control, filled */
 .btn[aria-pressed='true'] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
@@ -147,7 +147,7 @@ kbd {
 .menu-item, .select-item { display: flex; align-items: center; gap: 10px; width: 100%; }
 .menu-item, .select-item, .option { min-height: var(--control-h-s); padding: 6px 10px; border-radius: var(--radius); cursor: pointer; outline: none; }
 .menu-item[data-highlighted], .select-item[data-highlighted], .option[aria-selected='true'] { background: var(--accent-wash); }
-.menu-item.danger { color: var(--status-down-text); }
+.menu-item.danger { color: var(--status-down); }
 .menu-item[data-disabled] { opacity: 0.55; cursor: default; }
 .panel { width: min(360px, calc(100vw - 32px)); padding: 14px; display: flex; flex-direction: column; gap: 14px; }
 .panel h2 { font-size: 1.2rem; }
@@ -257,3 +257,45 @@ kbd {
 .mono { font-family: var(--font-mono); font-size: 0.875em; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* ── the doors: a narrow card in the middle of the page (signing in, recovery codes, a link's page) ── */
+.narrow { display: grid; justify-items: center; padding-block: var(--s-6); }
+.narrow > .card {
+	width: 100%; max-width: 30rem; display: grid; gap: var(--s-4); padding: var(--s-5) var(--s-4);
+	border: 1px solid var(--line); border-radius: var(--radius-xl); background: var(--surface); box-shadow: var(--shadow);
+}
+.narrow > .card h1 { font: var(--t-page); }
+.narrow > .card > p { margin: 0; }
+/* the one gesture a step or a door is for: full height, full width on a phone */
+.btn.big { min-height: var(--control-h); padding-inline: var(--s-4); font-size: 1rem; justify-content: center; }
+.actions .btn.big { flex: 1 1 auto; }
+@media (min-width: 600px) { .actions .btn.big { flex: 0 0 auto; } }
+/* a password and its show button; a field and its button */
+.with-button { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: center; }
+.with-button input { width: 100%; }
+.with-button .btn { min-height: var(--control-h); }
+/* a box to tick */
+.check { display: flex; align-items: center; gap: var(--s-2); min-height: var(--control-h); font-weight: 500; cursor: pointer; }
+.check input { width: 20px; height: 20px; accent-color: var(--accent); margin: 0; flex: none; }
+.narrow .form { display: grid; gap: var(--s-4); }
+.narrow .form .field input { width: 100%; }
+.narrow .head { display: grid; gap: var(--s-2); }
+.narrow .head .sub { font: var(--t-body); color: var(--ink-muted); }
+.narrow .more { display: grid; gap: var(--s-3); }
+.narrow .codes {
+	margin: 0; padding: var(--s-3) var(--s-4) var(--s-3) var(--s-6); display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+	gap: var(--s-2) var(--s-5); background: var(--ground); border-radius: var(--radius-m); font-size: 1rem;
+}
+
+/* ── a person's own pages (account, household): sections down one column ── */
+.settings { max-width: calc(var(--measure) + 2 * var(--page-margin)); }
+.settings .block-section { display: grid; gap: var(--s-3); padding-block: var(--s-5); border-top: 1px solid var(--line); }
+.settings .block-section:first-of-type { border-top: 0; padding-top: 0; }
+.settings .form { display: grid; gap: var(--s-3); }
+.settings .form .field input { width: 100%; }
+.settings .list .item { min-height: var(--row-min); }
+.item { display: flex; align-items: center; gap: var(--s-3); color: var(--ink-muted); padding-block: var(--s-2); }
+.item .grow { flex: 1; min-width: 0; display: grid; gap: 2px; color: var(--ink); }
+.item-title { margin: 0; font: var(--t-body); display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2); overflow-wrap: anywhere; }
+.title-row { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.danger-zone .group-title { color: var(--status-down); }

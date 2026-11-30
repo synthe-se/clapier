@@ -30,12 +30,56 @@ const WORDS: Record<string, () => string> = {
 	sound_size: m.error_sound_size,
 	sound_keep_failed: m.error_sound_keep_failed,
 	ears_failed: m.error_ears_failed,
-	no_lapin: m.error_no_lapin
+	no_lapin: m.error_no_lapin,
+	signed_out: m.error_signed_out,
+	csrf: m.error_csrf,
+	cross_site: m.error_cross_site,
+	unknown_household: m.error_unknown_household,
+	owners_only: m.error_owners_only,
+	admins_only: m.error_admins_only,
+	last_owner: m.error_last_owner,
+	household_has_members: m.error_household_has_members,
+	invitation_unknown: m.error_invitation_unknown,
+	invitation_needed: m.error_invitation_needed,
+	login_length: m.error_login_length,
+	login_chars: m.error_name_chars,
+	login_taken: m.error_login_taken,
+	password_short: m.error_password_short,
+	password_long: m.error_password_long,
+	password_wrong: m.error_password_wrong,
+	signin_wrong: m.error_signin_wrong,
+	code_wrong: m.error_code_wrong,
+	passwords_off: m.error_passwords_off,
+	passkeys_off: m.error_passkeys_off,
+	passkey_refused: m.error_passkey_refused,
+	passkey_unknown: m.error_passkey_unknown,
+	passkey_taken: m.error_passkey_taken,
+	ceremony_unknown: m.error_ceremony_unknown,
+	last_way_in: m.error_last_way_in,
+	email_shape: m.error_email_shape,
+	email_needed: m.error_email_needed,
+	no_mail: m.error_no_mail,
+	link_unknown: m.error_link_unknown,
+	setup_code: m.error_setup_code,
+	setup_far: m.error_setup_far,
+	already_set_up: m.error_already_set_up,
+	claim_taken: m.error_claim_taken,
+	claim_busy: m.error_claim_busy,
+	claim_gone: m.error_claim_gone,
+	claim_wrong: m.error_claim_wrong,
+	button_unheard: m.error_button_unheard,
+	rabbit_away: m.error_rabbit_away,
+	file_missing: m.error_file_missing,
+	household_name_length: m.error_household_name_length,
+	confirm_login: m.error_confirm_login
 };
 
 export function errorText(error: unknown): string {
 	if (error instanceof ApiError) {
 		if (error.code === 'chor_rejected') return m.error_chor_rejected({ reason: error.detail ?? '' });
+		// a limit: how long to wait, in minutes
+		if (error.code === 'too_many') return m.error_too_many({ minutes: Math.max(1, Math.ceil(Number(error.detail ?? 60) / 60)) });
+		if (error.code === 'quota') return m.error_quota({ megabytes: Math.round(Number(error.detail ?? 0) / 1048576) });
 		const words = WORDS[error.code];
 		if (words) return words();
 	}
