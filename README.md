@@ -56,9 +56,11 @@ a bad `bc.jsp` costs unplugging it once, never a dead rabbit.
 
 Good to know:
 
-- **The rabbit needs the server's address in numbers**: it has no DNS.
-  The page uses the address you opened it at; opened by a name
-  (`clapier.local`), it uses the machine's own address on your network.
+- **The page gives the rabbit the server's address in numbers**: the
+  address you opened it at; opened by a `.local` name
+  (`clapier.local`), which the rabbit cannot resolve, the machine's own
+  address on your network. A name the router resolves works too
+  (`--advertise clapier.example.org`).
   If clapier sits behind a proxy or in a container, say it:
   `--advertise 192.168.1.10:8080`.
 - **A clapier on plain HTTP at home** (the usual case) lets the page
@@ -170,7 +172,36 @@ $ ./garenne-ctl --ip 192.168.1.155 server 192.168.1.10/vl
 
 The rabbit first fetches its own bytecode from the candidate. Only if
 that works does it rewrite the address and reboot onto its new home; a
-wrong address changes nothing.
+wrong address changes nothing. A name works as well as numbers
+(`server clapier.example.org/vl`), as long as the rabbit's router
+resolves it.
+
+## Calling home
+
+A home router lets nothing in, so the rabbit calls its clapier and
+keeps the line open: one connection on the port it fetches its brain
+from, upgraded to `terrier/1`, every verb going down it and every
+answer, button press and log line coming up
+([the protocol](docs/terrier.md)). The web app does not care which
+road an order takes: the line when the rabbit holds one, the control
+port when it lives on the same network, never anything else.
+
+At home there is nothing to set: a rabbit on garenne 0.16 calls, gets
+a key at its first call (kept in `overlay/rabbits/<mac>/terrier.key`
+and in its settings), and proves it at every call after. A rabbit on
+an older garenne is reached exactly as before. A clapier on the
+internet runs `--pairing claim` (keys are given only to rabbits whose
+owner claimed them, not to whoever calls first in their name) and,
+behind a reverse proxy that passes `Upgrade`, `--behind-proxy`.
+
+The line proves who is calling; it hides nothing: the rabbit cannot do
+TLS. [What that means](docs/terrier.md#keys-what-is-proved-and-what-is-not).
+
+A rabbit takes its brain from its burrow at every start, but clapier
+installs it only once, the first time: to give a rabbit the new
+garenne, `just deploy <mac>`, or delete its
+`overlay/rabbits/<mac>/vl/bc.jsp` for clapier to install its own again,
+then restart the rabbit.
 
 ## The rabbit remote
 
@@ -186,8 +217,10 @@ the web app sends the same verbs through clapier's gate.
 | `ears R L` | both ears, 0 to 16 around the turn |
 | `play /vl/…`, `stop`, `vol N` | stream an MP3; hush; attenuation, 40 loudest to 254 |
 | `dance`, `chor /vl/…` | the salute; a choreography of the burrow |
-| `server IP[:PORT][/PATH]` | move to another clapier, once it proved it serves the bytecode |
+| `server HOST[:PORT][/PATH]` | move to another clapier (numbers or a name), once it proved it serves the bytecode |
 | `fwcheck`, `fw` `/vl/… LEN ADLER32` | verify a firmware image; verify and flash it |
+| `status` | its status page, line by line |
+| `terrier`, `unpair` | its line home; forget its key, the next call starts without one |
 | `listen` | not a verb: follow the rabbits' log broadcasts |
 
 The rabbit also answers on its own: `http://<rabbit>/status` is its
@@ -202,6 +235,7 @@ overlay/common/vl/sound/      MP3s added from the web app
 overlay/rabbits/<mac>/vl/     one rabbit's own: its bc.jsp, its choreographies
 overlay/rabbits/<mac>/name    what you called it
 overlay/rabbits/<mac>/ears-up where its ears stand when they are up
+overlay/rabbits/<mac>/terrier.key the key its line proves (docs/terrier.md)
 ```
 
 A rabbit's own file wins over the tribe's, which wins over the base
@@ -235,6 +269,7 @@ crates/clapier         the server: CLI, router, JSON API, fleet listener, the ra
 crates/clapier-vl      the file service in the rabbit's 2006 HTTP dialect
 crates/clapier-pages   the embedded web app, directory listings
 crates/clapier-fleet   the fleet register, learned from the wire
+crates/clapier-terrier the line a rabbit opens home, the server's half
 crates/clapier-*       journal, choreography encoder, firmware flasher
 web/                   the web app: Svelte 5, Bits UI, Paraglide (fr, en)
 i18n/                  its messages
