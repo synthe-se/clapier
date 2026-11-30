@@ -10,10 +10,10 @@ pub mod claim;
 pub mod firmware;
 pub mod households;
 pub mod leave;
+pub mod line;
 pub mod mail;
 pub mod orders;
 pub mod passkeys;
-pub mod terrier;
 pub mod wake;
 
 use std::{
@@ -81,9 +81,9 @@ pub struct Config {
     /// The rabbits' control port (UDP); tests move it.
     pub ctl_port: u16,
     pub mailer: Option<Arc<dyn mail::Mailer>>,
-    /// The lines rabbits open home (docs/terrier.md). Its pairing is
+    /// The lines rabbits open home (docs/line.md). Its pairing is
     /// set from `hosted`: first contact at home, claims only hosted.
-    pub lines: clapier_terrier::Config,
+    pub lines: clapier_line::Config,
 }
 
 impl Default for Config {
@@ -103,7 +103,7 @@ impl Default for Config {
             quota: None,
             ctl_port: 9998,
             mailer: None,
-            lines: clapier_terrier::Config::default(),
+            lines: clapier_line::Config::default(),
         }
     }
 }
@@ -137,8 +137,8 @@ pub struct AppState {
     pub claims: claim::Claims,
     /// Argon2 takes 19 MiB a hash: two at a time at most.
     pub hashing: tokio::sync::Semaphore,
-    /// The lines rabbits open to this burrow (`docs/terrier.md`).
-    pub terrier: terrier::Terrier,
+    /// The lines rabbits open to this burrow (`docs/line.md`).
+    pub line: line::Lines,
     started: Instant,
     journal: Journal,
 }
@@ -229,16 +229,16 @@ impl AppState {
             setup_code,
             claims: claim::Claims::default(),
             hashing: tokio::sync::Semaphore::new(2),
-            terrier: terrier::Terrier::new(
-                clapier_terrier::Config {
+            line: line::Lines::new(
+                clapier_line::Config {
                     pairing: if config.hosted {
-                        clapier_terrier::Pairing::Claim
+                        clapier_line::Pairing::Claim
                     } else {
-                        clapier_terrier::Pairing::FirstContact
+                        clapier_line::Pairing::FirstContact
                     },
                     ..config.lines
                 },
-                Arc::new(terrier::StoreKeyring(store.clone())),
+                Arc::new(line::StoreKeyring(store.clone())),
             ),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
@@ -426,7 +426,7 @@ pub async fn poll_statuses(app: Arc<AppState>, every: Duration) {
             .filter_map(|r| Some((r.mac.clone()?, r.ip)))
             .collect();
         for (mac, ip) in targets {
-            if app.terrier.hub.is_up(&mac) {
+            if app.line.hub.is_up(&mac) {
                 let (app, lines) = (app.clone(), lines.clone());
                 tokio::spawn(async move {
                     let _turn = lines.acquire().await;
@@ -798,7 +798,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/api/status", get(api_status))
         // a rabbit calls home: its line, upgraded from this request
-        .route(clapier_terrier::PATH, get(terrier::call_in))
+        .route(clapier_line::PATH, get(line::call_in))
         .route("/api/wake", get(api_wake))
         .route("/api/wake/lapin.sim", get(api_wake_sim))
         .route("/api/ctl", post(api_ctl))
@@ -1532,11 +1532,11 @@ async fn serve_content(
     let peer = access::client_ip(&app, peer.ip(), &headers);
     let mac = clapier_vl::rabbit_id(&uri);
     // a rabbit owned is served its household's files too, and only it:
-    // proven by the ticket its key gives it (docs/terrier.md), or, on a
+    // proven by the ticket its key gives it (docs/line.md), or, on a
     // home network, by its MAC as before
     let household = mac
         .as_deref()
-        .filter(|mac| access::is_local(peer) || terrier::ticket_ok(&app, mac, &uri))
+        .filter(|mac| access::is_local(peer) || line::ticket_ok(&app, mac, &uri))
         .and_then(|mac| app.store.read(|d| d.household_of(mac).cloned()));
     let respond =
         |tree| clapier_vl::respond_for(tree, &method, &uri, household.as_ref().map(Id::as_str));
@@ -1662,7 +1662,7 @@ pub struct RabbitView {
     /// How its last firmware fetch ended, in garenne's words.
     fw_last: Option<String>,
     /// Its line to this burrow, when it holds one open.
-    line: Option<terrier::LineInfo>,
+    line: Option<line::LineInfo>,
 }
 
 #[derive(serde::Serialize)]
@@ -1754,7 +1754,7 @@ async fn api_status(State(app): State<Arc<AppState>>, me: Signed) -> Json<Status
                 tcp_retx: status.and_then(|s| s.tcp_retx),
                 firmware: status.and_then(|s| s.firmware.clone()),
                 fw_last: status.and_then(|s| s.fw_last.clone()),
-                line: terrier::line_info(&app, &o.mac),
+                line: line::line_info(&app, &o.mac),
             }
         })
         .collect();

@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clapier::AppState;
-use clapier_terrier::auth::{Dir, Key, Session};
-use clapier_terrier::frame::{self, FLAG_TAGGED, Frame, Header, Kind};
+use clapier_line::auth::{Dir, Key, Session};
+use clapier_line::frame::{self, FLAG_TAGGED, Frame, Header, Kind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -18,7 +18,7 @@ const MAC_BYTES: [u8; 6] = [0x00, 0x19, 0xdb, 0x9c, 0x28, 0x15];
 
 async fn serve(overlay: std::path::PathBuf) -> (Arc<AppState>, SocketAddr) {
     let app = AppState::new(None, Some(overlay), None, None);
-    tokio::spawn(clapier::terrier::follow(app.clone()));
+    tokio::spawn(clapier::line::follow(app.clone()));
     let router = clapier::router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -41,14 +41,14 @@ struct Rabbit {
 }
 
 impl Rabbit {
-    /// The call, byte for byte as garenne/terrier.mtl writes it; the
+    /// The call, byte for byte as garenne/line.mtl writes it; the
     /// HTTP answer's head; the rabbit then holds the line.
     async fn call(addr: SocketAddr, key: Option<&Key>, nr: [u8; 8]) -> Result<Rabbit, String> {
         let mut sock = TcpStream::connect(addr).await.unwrap();
         let request = format!(
-            "GET /vl/terrier?m={MAC}&v=0.16.0&n={}&k={} HTTP/1.1\r\nHost: clapier.example.org\r\n\
-             User-Agent: garenne/0.16.0\r\nConnection: Upgrade\r\nUpgrade: terrier/1\r\n\r\n",
-            clapier_terrier::auth::hex(&nr),
+            "GET /vl/line?m={MAC}&v=0.16.0&n={}&k={} HTTP/1.1\r\nHost: clapier.example.org\r\n\
+             User-Agent: garenne/0.16.0\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n",
+            clapier_line::auth::hex(&nr),
             key.map(Key::id).unwrap_or_else(|| "0".into())
         );
         sock.write_all(request.as_bytes()).await.unwrap();
@@ -169,12 +169,12 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     let mut r = Rabbit::call(addr, None, [0x11; 8]).await.unwrap();
     r.send(Kind::Ping, 0, b"", false).await;
     assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
-    until("the line up", || app.terrier.hub.is_up(MAC)).await;
+    until("the line up", || app.line.hub.is_up(MAC)).await;
 
     // Claimed: its key, over the line that is up.
     claim(&app);
     let k = stored_key(&app);
-    clapier::terrier::hand_key(&app, MAC);
+    clapier::line::hand_key(&app, MAC);
     let key = r.recv().await.unwrap();
     assert_eq!(key.header.kind, Kind::Key as u8);
     assert_eq!(key.body, k.0);
@@ -190,7 +190,7 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     // The next call is keyed; orders go down it tagged.
     let mut r = Rabbit::call(addr, Some(&k), [0x22; 8]).await.unwrap();
     until("the keyed line", || {
-        app.terrier.hub.line(MAC).is_some_and(|l| l.keyed)
+        app.line.hub.line(MAC).is_some_and(|l| l.keyed)
     })
     .await;
     let rabbit = tokio::spawn(async move {
@@ -213,17 +213,17 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     // Someone calls in its name without the key: refused the line.
     let mut stranger = Rabbit::call(addr, None, [0x33; 8]).await.unwrap();
     assert_eq!(stranger.recv().await.unwrap().header.kind, Kind::Bye as u8);
-    assert!(app.terrier.hub.line(MAC).unwrap().keyed);
+    assert!(app.line.hub.line(MAC).unwrap().keyed);
 
     // Its fetches carry the ticket its key gives it; nothing else passes.
     let uri = |t: &str| format!("/vl/sound/x.mp3?m={MAC}&t={t}").parse().unwrap();
-    assert!(clapier::terrier::ticket_ok(&app, MAC, &uri(&k.ticket())));
-    assert!(!clapier::terrier::ticket_ok(
+    assert!(clapier::line::ticket_ok(&app, MAC, &uri(&k.ticket())));
+    assert!(!clapier::line::ticket_ok(
         &app,
         MAC,
         &uri(&Key::generate().ticket())
     ));
-    assert!(!clapier::terrier::ticket_ok(
+    assert!(!clapier::line::ticket_ok(
         &app,
         MAC,
         &"/vl/x?m=0019db9c2815".parse().unwrap()
@@ -236,7 +236,7 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
         r.send(Kind::Answer, order.header.seq, b"ok unpaired", false)
             .await;
     });
-    clapier::terrier::before_release(&app, MAC).await;
+    clapier::line::before_release(&app, MAC).await;
     rabbit.await.unwrap();
 }
 
@@ -249,8 +249,8 @@ async fn a_rabbit_with_a_key_this_clapier_lost_takes_only_a_claim() {
     let mut r = Rabbit::call(addr, Some(&Key::generate()), [1; 8])
         .await
         .unwrap();
-    until("the open line", || app.terrier.hub.is_up(MAC)).await;
-    let line = app.terrier.hub.line(MAC).unwrap();
+    until("the open line", || app.line.hub.is_up(MAC)).await;
+    let line = app.line.hub.line(MAC).unwrap();
     assert!(!line.keyed);
     // anything but a claim's lights is refused before the line
     assert!(clapier::order(&app, MAC, "color 7c5cff").await.is_err());
@@ -283,14 +283,14 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
     };
     // Not an upgrade, a stranger's protocol, a MAC aimed at the filesystem.
     let plain =
-        raw("GET /vl/terrier?m=0019db9c2815&v=1&n=1111111111111111&k=0 HTTP/1.0\r\n\r\n").await;
+        raw("GET /vl/line?m=0019db9c2815&v=1&n=1111111111111111&k=0 HTTP/1.0\r\n\r\n").await;
     assert!(
         plain.starts_with("HTTP/1.0 400") || plain.starts_with("HTTP/1.1 400"),
         "{plain}"
     );
-    let ws = raw("GET /vl/terrier?m=0019db9c2815&v=1&n=1111111111111111&k=0 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await;
+    let ws = raw("GET /vl/line?m=0019db9c2815&v=1&n=1111111111111111&k=0 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").await;
     assert!(ws.contains(" 400 "), "{ws}");
-    let path = raw("GET /vl/terrier?m=..%2f..%2fetc&v=1&n=1111111111111111&k=0 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: terrier/1\r\n\r\n").await;
+    let path = raw("GET /vl/line?m=..%2f..%2fetc&v=1&n=1111111111111111&k=0 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n").await;
     assert!(path.contains(" 400 "), "{path}");
     assert!(
         !overlay.path().join("rabbits").exists(),
@@ -301,7 +301,7 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
     // never a keyed one, and nothing held in its name.
     let foreign = Key::generate();
     let stranger = Rabbit::call(addr, Some(&foreign), [1; 8]).await.unwrap();
-    assert!(app.terrier.hub.line(MAC).is_none_or(|l| !l.keyed));
+    assert!(app.line.hub.line(MAC).is_none_or(|l| !l.keyed));
     drop(stranger);
 
     // A flood from one address: refused with a pause, and nothing held.

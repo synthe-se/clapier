@@ -1,9 +1,9 @@
-//! The terrier in the burrow: the route a rabbit calls to open its line
-//! (`GET /vl/terrier`, upgraded to `terrier/1`), what the server does
+//! The line in the burrow: the route a rabbit calls to open its line
+//! (`GET /vl/line`, upgraded to `clapier/1`), what the server does
 //! with what the lines bring up, and where the lines meet the accounts:
 //! the rabbits' keys are theirs, issued by a claim and handed over on
 //! the line that proved it. The protocol and the lines themselves live
-//! in `clapier-terrier`; `docs/terrier.md` is the reference.
+//! in `clapier-line`; `docs/line.md` is the reference.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ use axum::{
     response::Response,
 };
 use clapier_accounts::store::Store;
-use clapier_terrier::{Event, Hub, Key, Keyring, call, line};
+use clapier_line::{Event, Hub, Key, Keyring, call, session};
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -25,16 +25,16 @@ use crate::AppState;
 
 /// The burrow's side of the lines: the hub, the events it raises until
 /// [`follow`] takes them, and the last thing each rabbit said.
-pub struct Terrier {
+pub struct Lines {
     pub hub: Arc<Hub>,
     events: Mutex<Option<mpsc::Receiver<Event>>>,
     said: Mutex<HashMap<String, (Instant, String)>>,
 }
 
-impl Terrier {
-    pub fn new(config: clapier_terrier::Config, keyring: Arc<dyn Keyring>) -> Self {
+impl Lines {
+    pub fn new(config: clapier_line::Config, keyring: Arc<dyn Keyring>) -> Self {
         let (hub, events) = Hub::new(config, keyring);
-        Terrier {
+        Lines {
             hub,
             events: Mutex::new(Some(events)),
             said: Mutex::new(HashMap::new()),
@@ -94,7 +94,7 @@ fn refused(status: u16, reason: &str, retry_after: Option<u16>) -> Response {
         .expect("static response")
 }
 
-/// `GET /vl/terrier`: a rabbit calls. Admitted, it gets `101` and its
+/// `GET /vl/line`: a rabbit calls. Admitted, it gets `101` and its
 /// line runs on its own task; refused, it gets a status and, when it
 /// should wait, how long. The caller is counted by its address as the
 /// accounts see it (behind the hosted proxy, its `X-Forwarded-For`).
@@ -118,7 +118,7 @@ pub async fn call_in(
         Err(why) => return refused(400, why.reason(), None),
     };
     let mac = call.mac.clone();
-    let admission = match app.terrier.hub.admit(call, from) {
+    let admission = match app.line.hub.admit(call, from) {
         Ok(a) => a,
         Err(r) => {
             info!("🐰 {mac} call from {from} refused: {}", r.reason());
@@ -128,14 +128,14 @@ pub async fn call_in(
     let upgraded = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match upgraded.await {
-            Ok(io) => line::serve(hyper_util::rt::TokioIo::new(io), admission).await,
+            Ok(io) => session::serve(hyper_util::rt::TokioIo::new(io), admission).await,
             Err(e) => info!("🐰 {mac} call from {from}: upgrade failed: {e}"),
         }
     });
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, clapier_terrier::PROTOCOL)
+        .header(header::UPGRADE, clapier_line::PROTOCOL)
         .body(Body::empty())
         .expect("static response")
 }
@@ -143,7 +143,7 @@ pub async fn call_in(
 /// What the lines bring up, into the fleet register, the claims and the
 /// log, for as long as clapier runs. Taken once.
 pub async fn follow(app: Arc<AppState>) {
-    let Some(mut events) = app.terrier.events.lock().expect("events").take() else {
+    let Some(mut events) = app.line.events.lock().expect("events").take() else {
         return;
     };
     while let Some(event) = events.recv().await {
@@ -159,11 +159,11 @@ pub async fn follow(app: Arc<AppState>) {
                 info!("🐰 {mac}: {text}");
                 // a press, for a claim by the button that waits for one
                 if text == "button click"
-                    && let Some(ip) = app.terrier.hub.line(&mac).map(|l| l.peer.ip())
+                    && let Some(ip) = app.line.hub.line(&mac).map(|l| l.peer.ip())
                 {
                     crate::claim::pressed(&app, &mac, ip).await;
                 }
-                let mut said = app.terrier.said.lock().expect("said");
+                let mut said = app.line.said.lock().expect("said");
                 // bounded by the fleet: one entry per rabbit that has a line
                 if said.len() < 100_000 || said.contains_key(&mac) {
                     said.insert(mac, (now, text));
@@ -181,7 +181,7 @@ pub async fn follow(app: Arc<AppState>) {
 /// hosted one is claimed again.
 pub fn hand_key(app: &AppState, mac: &str) {
     if let Some(key) = key_of(&app.store, mac)
-        && app.terrier.hub.give_key(mac, key).is_err()
+        && app.line.hub.give_key(mac, key).is_err()
     {
         info!("🐰 {mac}: no line to hand its key over now");
     }
@@ -190,9 +190,9 @@ pub fn hand_key(app: &AppState, mac: &str) {
 /// Before a rabbit is let go, while its keyed line still holds: it is
 /// told to forget its key, so that it is nobody's on the line too.
 pub async fn before_release(app: &AppState, mac: &str) {
-    if app.terrier.hub.line(mac).is_some_and(|l| l.keyed) {
+    if app.line.hub.line(mac).is_some_and(|l| l.keyed) {
         let _ = app
-            .terrier
+            .line
             .hub
             .order(mac, "unpair", Duration::from_secs(3))
             .await;
@@ -234,8 +234,8 @@ pub struct LineInfo {
 }
 
 pub fn line_info(app: &AppState, mac: &str) -> Option<LineInfo> {
-    let line = app.terrier.hub.line(mac)?;
-    let said = app.terrier.last_said(mac);
+    let line = app.line.hub.line(mac)?;
+    let said = app.line.last_said(mac);
     Some(LineInfo {
         up_s: line.since.elapsed().as_secs(),
         keyed: line.keyed,

@@ -26,7 +26,7 @@ pub trait Keyring: Send + Sync + 'static {
     }
 }
 
-/// `rabbits/<mac>/terrier.key` under a root (the overlay), one line of
+/// `rabbits/<mac>/line.key` under a root (the overlay), one line of
 /// hex, readable by the owner alone. `mac` reaches the path only as 12
 /// lowercase hex digits (call.rs validates it; checked again here).
 pub struct DirKeyring {
@@ -46,14 +46,14 @@ impl DirKeyring {
         {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a mac"));
         }
-        Ok(self.root.join("rabbits").join(mac).join("terrier.key"))
+        Ok(self.root.join("rabbits").join(mac).join("line.key"))
     }
 }
 
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
     let dir = path.parent().expect("a key lives in a burrow");
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(".terrier.key.tmp");
+    let tmp = dir.join(".line.key.tmp");
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -122,7 +122,7 @@ mod tests {
         assert!(ring.key("0019db9c2815").is_none());
         ring.store("0019db9c2815", &k).unwrap();
         assert_eq!(ring.key("0019db9c2815"), Some(k));
-        let path = dir.path().join("rabbits/0019db9c2815/terrier.key");
+        let path = dir.path().join("rabbits/0019db9c2815/line.key");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

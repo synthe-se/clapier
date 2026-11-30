@@ -18,7 +18,7 @@
 //   query ID and source port, the answer must come from the resolver
 //   asked, from port 53, and repeat our question. On the path, DNS
 //   without DNSSEC is as open as the rest of the rabbit's traffic
-//   (docs/terrier.md says what that means).
+//   (docs/line.md says what that means).
 //
 // Pure pieces (query builder, answer parser) are tested on their own;
 // the sending edge goes through _dns_send_hook in the tests.

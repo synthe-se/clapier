@@ -61,7 +61,7 @@ struct Args {
     #[arg(long, value_parser = clapier::wake::parse_advertise)]
     advertise: Option<String>,
 
-    /// Rabbits' lines held at most (docs/terrier.md); beyond, calls are
+    /// Rabbits' lines held at most (docs/line.md); beyond, calls are
     /// asked to wait
     #[arg(long, default_value_t = 10_000)]
     max_lines: usize,
@@ -316,13 +316,13 @@ async fn main() -> Result<()> {
         quota,
         ctl_port: 9998,
         mailer,
-        lines: clapier_terrier::Config {
+        lines: clapier_line::Config {
             max_lines: args.max_lines,
-            ..clapier_terrier::Config::default()
+            ..clapier_line::Config::default()
         },
     })?;
-    tokio::spawn(clapier::terrier::follow(app.clone()));
-    let hub = app.terrier.hub.clone();
+    tokio::spawn(clapier::line::follow(app.clone()));
+    let hub = app.line.hub.clone();
     info!(
         "accounts in {}: {}{}{}",
         state.display(),

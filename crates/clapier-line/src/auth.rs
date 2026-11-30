@@ -3,7 +3,7 @@
 //! - A rabbit's key `K` is 32 random bytes, issued by the server
 //!   ([`Key::generate`]) and kept on both sides: in the rabbit's settings
 //!   sector, in the server's keyring.
-//! - Each call has a session key `Ks = HMAC-SHA256(K, "terrier1" ‖ MAC
+//! - Each call has a session key `Ks = HMAC-SHA256(K, "clapier1" ‖ MAC
 //!   ‖ Nr ‖ Ns)`, both nonces in it (the rabbit's from its request, the
 //!   server's from its WELCOME): nothing from another call verifies in
 //!   this one.
@@ -56,19 +56,19 @@ impl Key {
     }
 
     /// What the rabbit adds to its HTTP fetches (`&t=`) to be served its
-    /// household's files: 16 bytes of `HMAC-SHA256(K, "terrier ticket")`,
+    /// household's files: 16 bytes of `HMAC-SHA256(K, "clapier ticket")`,
     /// in hex. Unguessable without the key; not secret from whoever
     /// watches the wire (nothing is).
     pub fn ticket(&self) -> String {
         let mut m = HmacSha256::new_from_slice(&self.0).expect("any key length");
-        m.update(b"terrier ticket");
+        m.update(b"clapier ticket");
         hex(&m.finalize().into_bytes()[..16])
     }
 
     /// The session key of one call.
     pub fn session(&self, mac: &[u8; 6], nr: &[u8; NONCE_LEN], ns: &[u8; NONCE_LEN]) -> Session {
         let mut m = HmacSha256::new_from_slice(&self.0).expect("any key length");
-        m.update(b"terrier1");
+        m.update(b"clapier1");
         m.update(mac);
         m.update(nr);
         m.update(ns);
@@ -147,7 +147,7 @@ mod tests {
     }
 
     // The same vectors garenne's simulator suite checks its own
-    // implementation against (garenne/tests/t_terrier.mtl): both ends
+    // implementation against (garenne/tests/t_line.mtl): both ends
     // of the line compute alike.
     #[test]
     fn the_session_key_and_tags_agree_with_garenne() {
@@ -155,16 +155,16 @@ mod tests {
         let s = key().session(&mac, &[0x11; 8], &[0x22; 8]);
         assert_eq!(
             hex(&s.0),
-            "bd01164ed400e38a6cb70ce1ddcb118d861b47e0ebd8a1292a1998dbfb2700de"
+            "4b6fd1fce13e67b5ae620eae558b19f8dbefb17f37e8e688c78a6336b3f922f8"
         );
         let header = [3, 1, 0, 12, 0, 2, 0, 0];
         let tag = s.tag(Dir::FromServer, &header, b"color 7c5cff");
-        assert_eq!(hex(&tag), "7d0ed520717ace4c352d8ec7cfb932e3");
+        assert_eq!(hex(&tag), "6894ae4c311be8eaf5851e7ca1213e8b");
         assert!(s.verify(Dir::FromServer, &header, b"color 7c5cff", &tag));
         assert!(!s.verify(Dir::FromRabbit, &header, b"color 7c5cff", &tag));
         assert!(!s.verify(Dir::FromServer, &header, b"color 7c5cfe", &tag));
         assert_eq!(key().id(), "630dcd29");
-        assert_eq!(key().ticket(), "cba22a738eb2f362f32a5d7ae16a2865");
+        assert_eq!(key().ticket(), "b044acc84a9f6e7649b7b9cb7ba2017b");
     }
 
     #[test]

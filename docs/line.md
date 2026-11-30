@@ -1,4 +1,4 @@
-# The terrier: the line a rabbit opens to its clapier
+# The line: what a rabbit opens to its clapier
 
 A home router lets nothing in. So the rabbit calls: it opens one TCP
 connection to the clapier its settings name and keeps it open, and
@@ -7,8 +7,8 @@ may still reach a rabbit on its LAN the old way (UDP control port 9998,
 the rabbit's `/status` page); a clapier on the internet only has the
 line.
 
-The rabbit's half is `garenne/terrier.mtl`, the server's
-`crates/clapier-terrier` (wired in `crates/clapier/src/terrier.rs`).
+The rabbit's half is `garenne/line.mtl`, the server's
+`crates/clapier-line` (wired in `crates/clapier/src/line.rs`).
 
 ## The call
 
@@ -17,23 +17,21 @@ below), connects to the port its bytecode came from (80 unless the
 settings say otherwise) and sends:
 
 ```
-GET /vl/terrier?m=<mac, 12 hex>&v=<garenne version>&n=<nonce, 16 hex>&k=<key id, 8 hex | 0> HTTP/1.1
+GET /vl/line?m=<mac, 12 hex>&v=<garenne version>&n=<nonce, 16 hex>&k=<key id, 8 hex | 0> HTTP/1.1
 Host: <the server, as the settings name it>
 User-Agent: garenne/0.16.0
 Connection: Upgrade
-Upgrade: terrier/1
+Upgrade: clapier/1
 ```
 
-- `101 Switching Protocols` (`Upgrade: terrier/1`): the line is open,
+- `101 Switching Protocols` (`Upgrade: clapier/1`): the line is open,
   frames follow, the server's first.
-- `400`: the call is malformed. `403`: the server does not know the
-  key the rabbit holds, or holds one for it that the rabbit did not
-  present. The rabbit calls again in ten minutes.
+- `400`: the call is malformed. The rabbit calls again in ten minutes.
 - `429` or `503`, with `Retry-After`: too many calls from this address,
   or the server is full. The rabbit waits that long, plus up to a
   quarter more at random.
 - Anything else (an older clapier answers `404`): the server does not
-  speak terrier. The rabbit calls again in ten minutes; everything else
+  speak `clapier/1`. The rabbit calls again in ten minutes; everything else
   it does is unchanged.
 
 It is an HTTP upgrade so that the line uses the port the server already
@@ -70,13 +68,13 @@ offset  size
 A receiver ignores a type it does not know; a later version may add
 some. A frame out of its number, a body over 1024 bytes, or a tag that
 does not verify ends the line. The version is in the upgrade token
-(`terrier/1`) and in the WELCOME; a new version is a new token.
+(`clapier/1`) and in the WELCOME; a new version is a new token.
 
 Every verb of the control port works over the line, through the same
 table (`ctl_exec` in `garenne/ctl.mtl`): `ping`, `color`, `led`, `ears`,
 `play`, `stop`, `vol`, `dance`, `chor`, `fw`, `fwcheck`, `server`,
 `reboot`, `conf`, `lapin`, `heap`, plus `status` (the status page's
-lines), `terrier` (the line's own state) and `unpair`.
+lines), `line` (the line's own state) and `unpair`.
 
 ## Keeping it, losing it, calling again
 
@@ -109,7 +107,7 @@ over the emulated Wi-Fi):
 
 A held connection costs the rabbit one TCP connection record and a
 buffer of at most one frame. On the server, measured with
-`cargo run --release -p clapier --example terrier_load -- 1000` (one
+`cargo run --release -p clapier --example line_load -- 1000` (one
 machine, the rabbits' half in the same process): about 11 KB of memory
 a line, a thousand keyed lines up in 0.11 s, an order to all thousand at
 once answered in 40 ms. Their keepalives are twenty small frames a
@@ -152,7 +150,7 @@ rabbit knows it talks to the server that gave it its key.
   presents it by its id (`k`: 4 bytes of its SHA-256), never itself.
   Tied to the server's name: a rabbit that moves house starts without
   one.
-- **Each call.** `Ks = HMAC-SHA256(K, "terrier1" ‖ MAC ‖ Nr ‖ Ns)`, the
+- **Each call.** `Ks = HMAC-SHA256(K, "clapier1" ‖ MAC ‖ Nr ‖ Ns)`, the
   rabbit's nonce from its request, the server's from its WELCOME. The
   server tags its WELCOME under `Ks`, the rabbit its HELLO: each proves
   it holds `K`, fresh to this call. A tag is the first 16 bytes of
@@ -170,7 +168,7 @@ rabbit knows it talks to the server that gave it its key.
   costs about eleven blocks (1.5 s) once, nine (1.2 s) after; the rabbit
   makes none while it speaks.
 - **When keys are given.** After a claim, on the line that proved it
-  (`claim` then `terrier::hand_key`). At home, also to an owned rabbit
+  (`claim` then `line::hand_key`). At home, also to an owned rabbit
   that calls without its key (claimed while away, or taken over by the
   first account): trust on first contact, right where a stranger cannot
   call first. A hosted clapier (`--hosted`) gives keys after a claim
@@ -196,7 +194,7 @@ rabbit knows it talks to the server that gave it its key.
   router). Someone calling in the rabbit's name from elsewhere is not
   near; someone on the same network is within the household's walls.
 - **Its files.** A rabbit with its key adds to every fetch the ticket
-  it gives (`&t=`, 16 bytes of `HMAC-SHA256(K, "terrier ticket")`).
+  it gives (`&t=`, 16 bytes of `HMAC-SHA256(K, "clapier ticket")`).
   From outside a home network, clapier serves a household's files only
   to a fetch carrying the right ticket; on a home network, the MAC
   still suffices, as before. The bytecode itself (`bc.jsp`, fetched by
@@ -236,7 +234,7 @@ boot's unauthenticated fetch of `bc.jsp`. Closing it takes the firmware.
   after the accounts decided the person may: `orders::send` takes the
   line when there is one, the LAN control port when the rabbit lives on
   a private network, and nothing else.
-- `terrier::StoreKeyring` reads the rabbits' keys from the accounts'
+- `line::StoreKeyring` reads the rabbits' keys from the accounts'
   store and never makes one; `Hub::give_key` hands one over a line.
 - `claim.rs`: a claim by the button sends `claim NONCE` over the line
   and settles on the rabbit's answer, or on a press said as an event or

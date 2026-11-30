@@ -1,11 +1,11 @@
-// SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), for the terrier's
-// frame tags (docs/terrier.md). The VM has no hash native: its ints
+// SHA-256 and HMAC-SHA256 (FIPS 180-4, RFC 2104), for the line's
+// frame tags (docs/line.md). The VM has no hash native: its ints
 // are 31 bits wide, so every 32-bit word lives as two 16-bit halves,
 // high then low, and no intermediate ever needs more than 20 bits.
 // Rotations take the bits that wrap around through a mask first, so
 // no shift ever overflows.
 //
-// What it costs is measured, not guessed (see docs/terrier.md): one
+// What it costs is measured, not guessed (see docs/line.md): one
 // 64-byte block per few milliseconds of the rabbit's VM, a tag over a
 // short frame is two blocks once the key's pads are absorbed.
 

@@ -78,7 +78,7 @@ pub async fn api_release(
     let owned = me.rabbit(&app, &mac)?;
     me.owner_of(&app, &owned.household)?;
     // told over its keyed line to forget its key while it still can be
-    crate::terrier::before_release(&app, &mac).await;
+    crate::line::before_release(&app, &mac).await;
     app.store
         .write(|d| d.release(&mac).map(|_| ()).ok_or("unknown_rabbit"))?;
     clean(

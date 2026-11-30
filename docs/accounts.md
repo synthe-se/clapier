@@ -199,7 +199,7 @@ cross-site request.
 
 **What is proven, and where.** The rabbit says who it is with the `m`
 parameter of its requests, its MAC. A rabbit holding its key (garenne
-0.16) adds the ticket the key gives it (`&t=`, `docs/terrier.md`): from
+0.16) adds the ticket the key gives it (`&t=`, `docs/line.md`): from
 outside a home network a household's files go only to a fetch that
 carries it. On a home network the MAC still suffices, as before.
 
@@ -223,7 +223,7 @@ proves having it at hand:
   `button: click` on that channel.
 
 Both work wherever orders reach the rabbit: since garenne 0.16, over the
-line the rabbit opens to its clapier (`docs/terrier.md`), so a hosted
+line the rabbit opens to its clapier (`docs/line.md`), so a hosted
 clapier claims a rabbit behind a household's router too. By the button,
 over a line, clapier sends `claim NONCE`: the rabbit blinks, waits for a
 press, and answers (with an HMAC of the nonce under its key when it holds
@@ -251,7 +251,7 @@ The rabbit's key:
 - **looked up** with `Data::rabbit_key(mac)` or, from the key's public id,
   `Data::rabbit_by_key(id)`, under `app.store.read(|d| …)`.
 
-The lines consume it (`terrier::StoreKeyring`): handed to the rabbit
+The lines consume it (`line::StoreKeyring`): handed to the rabbit
 after its claim, proved at every call, its ticket on every fetch. A
 rabbit owned has exactly one key; a new claim means a new key; a rabbit
 nobody owns has none, and its line is open. A rabbit let go is told to

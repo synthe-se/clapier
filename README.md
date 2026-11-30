@@ -190,9 +190,9 @@ resolves it.
 
 A home router lets nothing in, so the rabbit calls its clapier and
 keeps the line open: one connection on the port it fetches its brain
-from, upgraded to `terrier/1`, every verb going down it and every
+from, upgraded to `clapier/1`, every verb going down it and every
 answer, button press and log line coming up
-([the protocol](docs/terrier.md)). The web app does not care which
+([the protocol](docs/line.md)). The web app does not care which
 road an order takes: the line when the rabbit holds one, the control
 port when it lives on the same network, never anything else.
 
@@ -206,7 +206,7 @@ A rabbit on an older garenne is reached exactly as before, on its
 network.
 
 The line proves who is calling; it hides nothing: the rabbit cannot do
-TLS. [What that means](docs/terrier.md#keys-what-is-proved-and-what-is-not).
+TLS. [What that means](docs/line.md#keys-what-is-proved-and-what-is-not).
 
 A rabbit takes its brain from its burrow at every start, but clapier
 installs it only once, the first time: to give a rabbit the new
@@ -231,7 +231,7 @@ the web app sends the same verbs through clapier's gate.
 | `server HOST[:PORT][/PATH]` | move to another clapier (numbers or a name), once it proved it serves the bytecode |
 | `fwcheck`, `fw` `/vl/… LEN ADLER32` | verify a firmware image; verify and flash it |
 | `status` | its status page, line by line |
-| `terrier`, `unpair` | its line home; forget its key, the next call starts without one |
+| `line`, `unpair` | its line home; forget its key, the next call starts without one |
 | `claim NONCE` | blink and wait for a press on its head; answer with a proof under its key |
 | `listen` | not a verb: follow the rabbits' log broadcasts |
 
@@ -309,7 +309,7 @@ crates/clapier-vl      the file service in the rabbit's 2006 HTTP dialect
 crates/clapier-pages   the embedded web app, directory listings
 crates/clapier-fleet   the fleet register, learned from the wire
 crates/clapier-accounts  accounts, households, the rabbits they own, their storage
-crates/clapier-terrier the line a rabbit opens home, the server's half
+crates/clapier-line the line a rabbit opens home, the server's half
 crates/clapier-*       journal, choreography encoder, firmware flasher
 web/                   the web app: Svelte 5, Bits UI, Paraglide (fr, en)
 i18n/                  its messages

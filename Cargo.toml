@@ -8,7 +8,7 @@ members = [
     "crates/clapier-fleet",
     "crates/clapier-journal",
     "crates/clapier-pages",
-    "crates/clapier-terrier",
+    "crates/clapier-line",
     "crates/clapier-vl",
 ]
 
@@ -54,7 +54,7 @@ clapier-chor = { path = "crates/clapier-chor" }
 clapier-fleet = { path = "crates/clapier-fleet" }
 clapier-journal = { path = "crates/clapier-journal" }
 clapier-pages = { path = "crates/clapier-pages" }
-clapier-terrier = { path = "crates/clapier-terrier" }
+clapier-line = { path = "crates/clapier-line" }
 clapier-vl = { path = "crates/clapier-vl" }
 
 # Argon2 is slow by design; unoptimised it makes the tests crawl

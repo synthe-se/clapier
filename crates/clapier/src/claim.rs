@@ -97,7 +97,7 @@ pub struct Nearby {
 fn heard(app: &AppState, r: &clapier_fleet::Rabbit) -> bool {
     r.last_pulse
         .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
-        || r.mac.as_deref().is_some_and(|m| app.terrier.hub.is_up(m))
+        || r.mac.as_deref().is_some_and(|m| app.line.hub.is_up(m))
 }
 
 pub fn nearby(app: &AppState, person: IpAddr) -> Vec<Nearby> {
@@ -260,13 +260,13 @@ async fn api_start(
             // Over its line, the rabbit is asked to blink and wait for a
             // press (garenne's `claim` verb): its answer is the press,
             // said by the very line the rabbit opened.
-            if app.terrier.hub.is_up(&req.mac) {
+            if app.line.hub.is_up(&req.mac) {
                 let (app, mac) = (app.clone(), req.mac.clone());
                 let nonce = clapier_accounts::secret::hex(&clapier_accounts::secret::random::<8>());
                 tokio::spawn(async move {
                     if let Ok(reply) = order(&app, &mac, &format!("claim {nonce}")).await
                         && reply.starts_with("claim pressed")
-                        && let Some(ip) = app.terrier.hub.line(&mac).map(|l| l.peer.ip())
+                        && let Some(ip) = app.line.hub.line(&mac).map(|l| l.peer.ip())
                     {
                         pressed(&app, &mac, ip).await;
                     }
@@ -437,8 +437,8 @@ async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<
             .rabbit(mac)
             .ip(ip),
     );
-    // its key, over the line that proved it (docs/terrier.md)
-    crate::terrier::hand_key(app, mac);
+    // its key, over the line that proved it (docs/line.md)
+    crate::line::hand_key(app, mac);
     // a salute: the rabbit says it understood
     let _ = order(app, mac, "dance").await;
     Ok(())

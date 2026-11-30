@@ -2,12 +2,12 @@
 //! this rabbit, get its answer or know there is none". The web app and
 //! the API never choose the road.
 //!
-//! - A rabbit whose line is up (it called, `terrier.rs`) is reached over
+//! - A rabbit whose line is up (it called, `line.rs`) is reached over
 //!   it: the only road to a rabbit behind a home router, and the one
 //!   preferred everywhere, as it needs nothing of the network.
 //! - Otherwise, a rabbit at a private address (the LAN) is reached the
 //!   old way: its UDP control port, its HTTP status page. A garenne from
-//!   before the terrier is reached exactly as it always was.
+//!   before the line is reached exactly as it always was.
 //! - Nothing is ever sent to a public address the server did not hear a
 //!   line from: a server on the internet does not aim packets at an
 //!   address a pulse or a request named.
@@ -15,7 +15,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use clapier_terrier::OrderError;
+use clapier_line::OrderError;
 
 use crate::AppState;
 
@@ -37,7 +37,7 @@ pub enum NoReply {
 pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a claim asks: lights, the press, a salute, a ping. All an owned
-/// rabbit takes on a line its key did not open (docs/terrier.md).
+/// rabbit takes on a line its key did not open (docs/line.md).
 pub fn claim_verb(verb: &str) -> bool {
     verb.starts_with("led ") || verb.starts_with("claim ") || verb == "dance" || verb == "ping"
 }
@@ -65,7 +65,7 @@ async fn by_lan(app: &AppState, ip: IpAddr, verb: &str) -> Result<String, NoRepl
 /// A verb to a rabbit, its reply awaited.
 pub async fn send(app: &AppState, mac: &str, verb: &str) -> Result<String, NoReply> {
     let lan = last_seen(app, mac).filter(|ip| on_lan(*ip));
-    if let Some(line) = app.terrier.hub.line(mac) {
+    if let Some(line) = app.line.hub.line(mac) {
         if !line.keyed && !claim_verb(verb) && app.store.read(|d| d.rabbit_key(mac).is_some()) {
             return Err(NoReply::Unreachable);
         }
@@ -74,7 +74,7 @@ pub async fn send(app: &AppState, mac: &str, verb: &str) -> Result<String, NoRep
         } else {
             LINE_TIMEOUT
         };
-        return match app.terrier.hub.order(mac, verb, within).await {
+        return match app.line.hub.order(mac, verb, within).await {
             Ok(reply) => Ok(reply),
             // the line closed under the order: the LAN may still do
             Err(OrderError::Gone | OrderError::NoLine) => match lan {
@@ -93,7 +93,7 @@ pub async fn send(app: &AppState, mac: &str, verb: &str) -> Result<String, NoRep
 /// The rabbit's status page, line by line: over its line when it has
 /// one (the `status` verb), else from its HTTP port on the LAN.
 pub async fn status(app: &AppState, mac: &str, ip: IpAddr) -> Option<String> {
-    if app.terrier.hub.is_up(mac) {
+    if app.line.hub.is_up(mac) {
         return send(app, mac, "status")
             .await
             .ok()

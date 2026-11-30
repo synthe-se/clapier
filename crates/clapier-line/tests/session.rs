@@ -7,10 +7,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clapier_terrier::auth::{Dir, Key, Session};
-use clapier_terrier::frame::{self, FLAG_TAGGED, Frame, Header, Kind};
-use clapier_terrier::{
-    Admission, Call, Config, Event, Hub, Keyring, MemKeyring, OrderError, Pairing, line,
+use clapier_line::auth::{Dir, Key, Session};
+use clapier_line::frame::{self, FLAG_TAGGED, Frame, Header, Kind};
+use clapier_line::{
+    Admission, Call, Config, Event, Hub, Keyring, MemKeyring, OrderError, Pairing, session,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
@@ -135,7 +135,7 @@ impl Rabbit {
 fn open(hub: &Arc<Hub>, c: Call, from: SocketAddr) -> (Rabbit, tokio::task::JoinHandle<()>) {
     let adm: Admission = hub.admit(c, from).expect("admitted");
     let (ours, theirs) = tokio::io::duplex(4096);
-    let task = tokio::spawn(line::serve(theirs, adm));
+    let task = tokio::spawn(session::serve(theirs, adm));
     let rabbit = Rabbit {
         io: ours,
         buf: Vec::new(),
@@ -469,7 +469,7 @@ async fn admission_keeps_strangers_and_floods_out() {
     ring.store(MAC, &k).unwrap();
     let a = hub.admit(call(None, [0; 8]), peer(10)).unwrap();
     assert!(
-        matches!(&a.mode, clapier_terrier::hub::Mode::Open { offer: Some(o), stale: false } if *o == k)
+        matches!(&a.mode, clapier_line::hub::Mode::Open { offer: Some(o), stale: false } if *o == k)
     );
     drop(a);
     let a = hub
@@ -477,7 +477,7 @@ async fn admission_keeps_strangers_and_floods_out() {
         .unwrap();
     assert!(matches!(
         a.mode,
-        clapier_terrier::hub::Mode::Open {
+        clapier_line::hub::Mode::Open {
             offer: None,
             stale: true
         }
@@ -487,7 +487,7 @@ async fn admission_keeps_strangers_and_floods_out() {
     let a = hub.admit(call(Some(&k), [0; 8]), peer(12)).unwrap();
     assert!(matches!(
         a.mode,
-        clapier_terrier::hub::Mode::Open {
+        clapier_line::hub::Mode::Open {
             offer: None,
             stale: true
         }

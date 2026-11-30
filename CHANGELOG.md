@@ -67,12 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The rabbit calls home** (garenne 0.16.0): it opens a line to its
   clapier and keeps it, so a rabbit behind a home router can be reached
   by a clapier that cannot reach it. An HTTP upgrade on the port it
-  fetches its brain from (`GET /vl/terrier`, `terrier/1`), then small
+  fetches its brain from (`GET /vl/line`, `clapier/1`), then small
   binary frames: every control-port verb down, the answers, the
   pulse, button presses, ear turns and log lines up. Dropped, the
   rabbit calls again after a pause doubling from 2 s to 5 minutes,
-  drawn at random; a clapier that does not speak terrier is left ten
-  minutes. `docs/terrier.md` is the protocol's reference.
+  drawn at random; a clapier that does not speak `clapier/1` is left ten
+  minutes. `docs/line.md` is the protocol's reference.
 - Keys for the lines are the accounts' rabbit keys: issued by a claim,
   handed to the rabbit over the line that proved it, kept in its
   settings sector. A rabbit with its key proves it at every call and
@@ -104,8 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   between a minute and an hour, an expired answer kept a day when no
   resolver answers). A dotted quad asks nothing, as before. The
   `server` verb and `--advertise` take names (not `.local` ones).
-- `status`, `terrier`, `unpair`, `claim` and `bench` verbs (garenne 0.16.0).
-- `cargo run --release -p clapier --example terrier_load -- 1000`: what
+- `status`, `line`, `unpair`, `claim` and `bench` verbs (garenne 0.16.0).
+- `cargo run --release -p clapier --example line_load -- 1000`: what
   a thousand lines cost this server.
 
 ### Changed

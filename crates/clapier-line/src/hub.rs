@@ -121,7 +121,7 @@ pub enum Refusal {
     Malformed(&'static str),
     /// Kept for a later version: today a rabbit with a key the server
     /// does not hold gets an open line, on which it takes nothing but a
-    /// claim (docs/terrier.md).
+    /// claim (docs/line.md).
     Key,
     /// This address calls too often, or holds too many lines: 429.
     TooMany {
