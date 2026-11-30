@@ -152,7 +152,7 @@
 	"ears_preset_up": "Up",
 	"ears_preset_flat": "Sideways",
 	"ears_preset_down": "Down",
-	"rabbits_empty_new": "A rabbit still on its old firmware? This page puts lapin in it and brings it here.",
+	"rabbits_empty_new": "A rabbit still on its old firmware? Waking it puts lapin in it and brings it here.",
 	"error_no_lapin": "The burrow has no lapin to give.",
 	"wake_title": "Wake a rabbit",
 	"wake_lead": "This page puts lapin, the rabbit’s new firmware, into a Nabaztag:tag, then brings the rabbit home to this clapier. Step by step, from your phone.",
