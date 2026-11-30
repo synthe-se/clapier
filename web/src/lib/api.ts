@@ -105,13 +105,14 @@ const post = <T>(path: string, body: unknown) =>
 
 export const api = {
 	status: () => call<Status>('status'),
-	ctl: (ip: string, cmd: string) => post<Reply>('ctl', { ip, cmd }),
+	/** A verb to a rabbit: by its MAC when known (rabbits behind one router share an address), the burrow picks the road. */
+	ctl: (ip: string, cmd: string, mac: string | null = null) => post<Reply>('ctl', { ip, mac, cmd }),
 	dance: (mac: string, ip: string, cdl: string) => post<Reply>('dance', { mac, ip, cdl }),
 	name: (mac: string, name: string) => post<void>('name', { mac, name }),
 	/** Tells the burrow what the rabbit's `ears` read with both ears up. */
 	earsUp: (mac: string, up: [number, number]) => post<void>('ears', { mac, up }),
 	/** Hands a rabbit one of the burrow's images: to check it only, or to flash it. */
-	firmware: (ip: string, name: string, flash: boolean) => post<Reply>('firmware', { ip, name, flash }),
+	firmware: (ip: string, name: string, flash: boolean, mac: string | null = null) => post<Reply>('firmware', { ip, mac, name, flash }),
 	/** What the "Wake a rabbit" page needs: lapin, and the address to give the rabbit. */
 	wake: () => call<Wake>('wake'),
 	/** The newest lapin, as the rabbit's update page takes it (a .sim). */

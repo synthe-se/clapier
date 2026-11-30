@@ -67,7 +67,7 @@
 	}
 
 	const said = (reply: string | null) => (reply === null ? m.reply_silent({ name }) : m.reply_said({ name, reply }));
-	const ctl = (key: string, cmd: string) => gesture(key, async () => said((await api.ctl(rabbit.ip, cmd)).reply));
+	const ctl = (key: string, cmd: string) => gesture(key, async () => said((await api.ctl(rabbit.ip, cmd, rabbit.mac)).reply));
 
 	const quick: { key: string; cmd: string; icon: IconName; label: () => string }[] = [
 		{ key: 'ping', cmd: 'ping', icon: 'radio', label: m.action_ping },
@@ -179,7 +179,7 @@
 	const picked = $derived(firmwares.find((f) => f.name === image));
 	const fetchFirmware = (flash: boolean) =>
 		gesture(flash ? 'fw-flash' : 'fw-check', async () => {
-			await api.firmware(rabbit.ip, image, flash);
+			await api.firmware(rabbit.ip, image, flash, rabbit.mac);
 			return flash ? m.fw_flashing({ name }) : m.fw_checking({ name });
 		});
 	let picker = $state<HTMLInputElement>();

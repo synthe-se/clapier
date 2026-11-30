@@ -55,11 +55,34 @@ struct Args {
     lapin: PathBuf,
 
     /// The address rabbits reach this clapier at, given to a new rabbit
-    /// by the "Wake a rabbit" page: a dotted IPv4 and a port
-    /// (192.168.1.10:8080), as rabbits have no DNS. Unset, the page
-    /// works it out from the address the browser used.
+    /// by the "Wake a rabbit" page: a dotted IPv4 or a name, and a port
+    /// (192.168.1.10:8080, clapier.example.org). Unset, the page works
+    /// it out from the address the browser used.
     #[arg(long, value_parser = clapier::wake::parse_advertise)]
     advertise: Option<String>,
+
+    /// When a rabbit's line gets a key (docs/terrier.md): first-contact
+    /// gives one to a rabbit that calls without one (right at home);
+    /// claim leaves it to whoever proves the rabbit is theirs (a server
+    /// on the internet); off keeps every line open
+    #[arg(long, value_enum, default_value_t = Pairing::FirstContact)]
+    pairing: Pairing,
+
+    /// Rabbits' lines held at most; beyond, calls are asked to wait
+    #[arg(long, default_value_t = 10_000)]
+    max_lines: usize,
+
+    /// clapier sits behind a reverse proxy: a line's caller is the
+    /// proxy's last X-Forwarded-For address, for the per-address limits
+    #[arg(long)]
+    behind_proxy: bool,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Pairing {
+    FirstContact,
+    Claim,
+    Off,
 }
 
 #[tokio::main]
@@ -134,13 +157,29 @@ async fn main() -> Result<()> {
         (_, false) => {}
     }
 
-    let app = AppState::with_advertise(
+    let terrier = clapier::terrier::Terrier::new(
+        clapier_terrier::Config {
+            pairing: match args.pairing {
+                Pairing::FirstContact => clapier_terrier::Pairing::FirstContact,
+                Pairing::Claim => clapier_terrier::Pairing::Claim,
+                Pairing::Off => clapier_terrier::Pairing::Off,
+            },
+            max_lines: args.max_lines,
+            ..clapier_terrier::Config::default()
+        },
+        clapier::terrier::keyring(overlay.as_deref()),
+        args.behind_proxy,
+    );
+    let app = AppState::with_terrier(
         root.clone(),
         overlay.clone(),
         args.rabbit,
         garenne,
         args.advertise,
+        terrier,
     );
+    tokio::spawn(clapier::terrier::follow(app.clone()));
+    let hub = app.terrier.hub.clone();
     if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }
@@ -177,7 +216,11 @@ async fn main() -> Result<()> {
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        // the rabbits are asked to call back spread over a minute
+        hub.bye_all("clapier is restarting").await;
+    })
     .await?;
     info!("clapier shut down");
     Ok(())

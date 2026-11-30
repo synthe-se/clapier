@@ -24,6 +24,8 @@ axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 getrandom = "0.4"
 hmac = "0.12"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 http = "1"
@@ -38,6 +40,7 @@ clapier-chor = { path = "crates/clapier-chor" }
 clapier-fleet = { path = "crates/clapier-fleet" }
 clapier-journal = { path = "crates/clapier-journal" }
 clapier-pages = { path = "crates/clapier-pages" }
+clapier-terrier = { path = "crates/clapier-terrier" }
 clapier-vl = { path = "crates/clapier-vl" }
 
 [profile.release]

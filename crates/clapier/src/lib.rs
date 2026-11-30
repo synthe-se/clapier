@@ -5,6 +5,8 @@
 //! for humans. This crate only wires them together.
 
 pub mod firmware;
+pub mod orders;
+pub mod terrier;
 pub mod wake;
 
 use std::{
@@ -43,6 +45,8 @@ pub struct AppState {
     /// checked: `IP[:PORT]/vl`); unset, the web app's setup page works
     /// it out from the browser's own way here.
     pub advertise: Option<String>,
+    /// The lines rabbits open to this burrow (`docs/terrier.md`).
+    pub terrier: terrier::Terrier,
     started: Instant,
     journal: Journal,
 }
@@ -65,12 +69,27 @@ impl AppState {
         garenne: Option<PathBuf>,
         advertise: Option<String>,
     ) -> Arc<Self> {
+        let keyring = terrier::keyring(overlay.as_deref());
+        let terrier = terrier::Terrier::new(clapier_terrier::Config::default(), keyring, false);
+        Self::with_terrier(base, overlay, rabbit, garenne, advertise, terrier)
+    }
+
+    /// The same, with the lines' settings (`--pairing`, `--behind-proxy`).
+    pub fn with_terrier(
+        base: Option<PathBuf>,
+        overlay: Option<PathBuf>,
+        rabbit: Option<IpAddr>,
+        garenne: Option<PathBuf>,
+        advertise: Option<String>,
+        terrier: terrier::Terrier,
+    ) -> Arc<Self> {
         Arc::new(Self {
             tree: ContentTree { base, overlay },
             rabbit,
             fleet: Fleet::new(),
             garenne,
             advertise,
+            terrier,
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         })
@@ -204,23 +223,44 @@ async fn fetch_status(ip: IpAddr) -> anyhow::Result<String> {
     tokio::time::timeout(Duration::from_secs(8), exchange).await?
 }
 
-/// Enrich the fleet with each named rabbit's `/status`, forever. One
+/// Enrich the fleet with each named rabbit's status, forever, over its
+/// line or from its HTTP port on the LAN (`orders::status`). One LAN
 /// rabbit at a time and a gentle cadence: the radio is shared and the
-/// dashboard is a guest on it.
+/// dashboard is a guest on it; lines, each to its own rabbit, a few
+/// dozen at a time.
 pub async fn poll_statuses(app: Arc<AppState>, every: Duration) {
+    let lines = Arc::new(tokio::sync::Semaphore::new(64));
     loop {
         tokio::time::sleep(every).await;
-        let targets: Vec<IpAddr> = app
+        let targets: Vec<orders::Rabbit> = app
             .fleet
             .snapshot()
             .iter()
             .filter(|r| r.mac.is_some())
-            .map(|r| r.ip)
+            .map(|r| orders::Rabbit {
+                mac: r.mac.clone(),
+                ip: r.ip,
+            })
             .collect();
-        for ip in targets {
-            if let Ok(body) = fetch_status(ip).await {
+        for rabbit in targets {
+            let Some(mac) = rabbit.mac.clone() else {
+                continue;
+            };
+            if app.terrier.hub.is_up(&mac) {
+                let (app, lines) = (app.clone(), lines.clone());
+                tokio::spawn(async move {
+                    let _turn = lines.acquire().await;
+                    if let Some(body) = orders::status(&app, &rabbit).await {
+                        app.fleet.status_of(
+                            &mac,
+                            clapier_fleet::parse_status(&body),
+                            Instant::now(),
+                        );
+                    }
+                });
+            } else if let Some(body) = orders::status(&app, &rabbit).await {
                 app.fleet
-                    .status(ip, clapier_fleet::parse_status(&body), Instant::now());
+                    .status_of(&mac, clapier_fleet::parse_status(&body), Instant::now());
             }
         }
     }
@@ -546,6 +586,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/sw.js", get(service_worker))
         .route("/health", get(|| async { "ok" }))
         .route("/api/status", get(api_status))
+        // a rabbit calls home: its line, upgraded from this request
+        .route(clapier_terrier::PATH, get(terrier::call_in))
         .route("/api/wake", get(api_wake))
         .route("/api/wake/lapin.sim", get(api_wake_sim))
         .route("/api/ctl", post(api_ctl))
@@ -777,21 +819,35 @@ pub struct Reply {
     bytes: Option<usize>,
 }
 
-/// An IP the fleet knows, or a refusal: the pilot never aims the radio
-/// at an address it was handed.
-fn known_rabbit(app: &AppState, ip: &str) -> Result<IpAddr, ApiError> {
+/// A rabbit the fleet knows, or a refusal: the pilot never aims the
+/// radio at an address it was handed. By its MAC when the request names
+/// one (several rabbits behind one router share an address), else by
+/// its address.
+fn known_rabbit(app: &AppState, ip: &str, mac: Option<&str>) -> Result<orders::Rabbit, ApiError> {
     let ip: IpAddr = ip
         .parse()
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad_ip"))?;
-    if !app.fleet.snapshot().iter().any(|r| r.ip == ip) {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown_rabbit"));
+    if mac.is_some_and(|m| !mac_ok(m)) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    Ok(ip)
+    let fleet = app.fleet.snapshot();
+    let found = match mac {
+        Some(mac) => fleet.iter().find(|r| r.mac.as_deref() == Some(mac)),
+        None => fleet.iter().find(|r| r.ip == ip),
+    };
+    let rabbit = found.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_rabbit"))?;
+    Ok(orders::Rabbit {
+        mac: rabbit.mac.clone(),
+        ip: rabbit.ip,
+    })
 }
 
 #[derive(serde::Deserialize)]
 pub struct CtlRequest {
     ip: String,
+    /// The rabbit's MAC, which names it where its address does not.
+    #[serde(default)]
+    mac: Option<String>,
     cmd: String,
 }
 
@@ -799,9 +855,9 @@ async fn api_ctl(
     State(app): State<Arc<AppState>>,
     Json(req): Json<CtlRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    let ip = known_rabbit(&app, &req.ip)?;
+    let rabbit = known_rabbit(&app, &req.ip, req.mac.as_deref())?;
     let cmd = vet_ctl(&req.cmd)?;
-    match ctl_send(ip, &cmd).await {
+    match orders::send(&app, &rabbit, &cmd).await {
         Ok(reply) => Ok(Json(Reply {
             reply: Some(reply),
             bytes: None,
@@ -819,6 +875,8 @@ impl From<firmware::Rejected> for ApiError {
 #[derive(serde::Deserialize)]
 pub struct FirmwareRequest {
     ip: String,
+    #[serde(default)]
+    mac: Option<String>,
     /// An image's file name, as the status lists it.
     name: String,
     /// `false` has the rabbit fetch and verify, and write nothing.
@@ -831,7 +889,7 @@ async fn api_firmware(
     State(app): State<Arc<AppState>>,
     Json(req): Json<FirmwareRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    let ip = known_rabbit(&app, &req.ip)?;
+    let rabbit = known_rabbit(&app, &req.ip, req.mac.as_deref())?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -842,7 +900,7 @@ async fn api_firmware(
     firmware::check(&bin)?;
     let verb = if req.flash { "fw" } else { "fwcheck" };
     let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &bin)))?;
-    match ctl_send(ip, &cmd).await {
+    match orders::send(&app, &rabbit, &cmd).await {
         Ok(reply) => Ok(Json(Reply {
             reply: Some(reply),
             bytes: Some(bin.len()),
@@ -1039,7 +1097,7 @@ async fn api_dance(
     if !mac_ok(&req.mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    let ip = known_rabbit(&app, &req.ip)?;
+    let rabbit = known_rabbit(&app, &req.ip, Some(&req.mac))?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -1063,7 +1121,9 @@ async fn api_dance(
         ));
     }
     // Installed either way; a silent rabbit is said, not failed.
-    let reply = ctl_send(ip, "chor /vl/chor/pilot.chor").await.ok();
+    let reply = orders::send(&app, &rabbit, "chor /vl/chor/pilot.chor")
+        .await
+        .ok();
     Ok(Json(Reply {
         reply,
         bytes: Some(bytes.len()),
@@ -1214,6 +1274,8 @@ pub struct RabbitView {
     firmware: Option<String>,
     /// How its last firmware fetch ended, in garenne's words.
     fw_last: Option<String>,
+    /// Its line to this burrow, when it holds one open.
+    line: Option<terrier::LineInfo>,
 }
 
 #[derive(serde::Serialize)]
@@ -1283,6 +1345,10 @@ async fn api_status(State(app): State<Arc<AppState>>) -> Json<StatusView> {
                 tcp_retx: status.and_then(|s| s.tcp_retx),
                 firmware: status.and_then(|s| s.firmware.clone()),
                 fw_last: status.and_then(|s| s.fw_last.clone()),
+                line: r
+                    .mac
+                    .as_deref()
+                    .and_then(|mac| terrier::line_info(&app, mac)),
             }
         })
         .collect();
