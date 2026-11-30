@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Accounts**: each person their own rabbit or rabbits, all on one
+  clapier. An account belongs to households (as owner or invited member);
+  a household owns rabbits; nobody sees or drives another household's
+  rabbits, sounds, images or journal. Kept in `overlay/state/clapier.json`
+  (one file, written atomically, private, versioned with migrations) with
+  an audit trail beside it, kept a year. See docs/accounts.md and
+  docs/privacy.md.
+- **Signing in** with passkeys (webauthn-rs) where the page is a secure
+  context at `--public-origin`, several per account, discoverable, user
+  verification required; with a password (Argon2id) on a plain-HTTP home
+  clapier. Ten recovery codes shown once; session cookies `HttpOnly`,
+  `SameSite=Lax`, `Secure` and `__Host-` over HTTPS; CSRF token,
+  `Sec-Fetch-Site` and `Origin` checks on every change; limits on
+  sign-in, registration and recovery; sign out everywhere.
+- **The first account** of a home clapier is made by its first visitor
+  from the home network, and takes over the rabbits already there; a
+  hosted one asks the code printed at start.
+- **Claiming**: a rabbit nobody owns becomes a household's when someone
+  near it reads the colours its lights show (two rounds of three), or
+  presses its head where clapier hears it. Each claim gives the rabbit a
+  key of its own, for its firmware to prove itself with later. An owner
+  lets a rabbit go; its name and settings are removed.
+- **Households**: members and owners, invitation links (by mail too),
+  leaving. An admin invites people to the clapier itself.
+- **Leaving**: a download of everything kept for a person, and deleting
+  the account with what only it held.
+- **Mail** through JMAP (`--jmap-url`, `--jmap-from`, a token or an app
+  password from a file or the environment): address checks, recovery
+  links, notices of a new passkey or a changed address, invitations.
+- `--hosted`, `--public-origin`, `--passwords`, `--registration`,
+  `--email`, `--quota-mb`, `--state`, `--recovery-codes-for`.
+
 - **Wake a rabbit** (`/wake`, from the header and from an empty burrow):
   the web app's front door. From a phone, in six numbered steps, it
   puts lapin into a rabbit through the rabbit's own update page, then
@@ -35,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The JSON API needs a session, and names rabbits by their MAC
+  (`/api/ctl`, `/api/dance`, `/api/firmware` take `mac`, not `ip`);
+  sounds and images are kept per household (`?household=`).
+- What a rabbit fetches goes through its household's folder before the
+  tribe's; a rabbit's folder answers under `/vl/` only.
+- The journal shows a person their rabbits' requests; the others, and
+  where the burrow lives on disk, only to the one running it.
 - The web app's policy lets it reach `http://192.168.0.1`, where a
   rabbit in setup mode answers, for `connect-src` and `form-action`;
   nothing broader.
