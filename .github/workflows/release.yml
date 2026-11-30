@@ -55,7 +55,7 @@ jobs:
     name: server ${{ matrix.name }}
     # garenne rides inside each archive so adoption works out of the box;
     # the web app is embedded into the binary at build time.
-    needs: [version, garenne, web]
+    needs: [version, garenne, web, lapin]
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +100,10 @@ jobs:
         with:
           name: web
           path: web/dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: lapin
+          path: lapin
       - name: build
         if: ${{ !matrix.zigbuild }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p clapier -p clapier-chor -p clapier-flash
@@ -121,6 +125,9 @@ jobs:
           cp "target/${{ matrix.target }}/release/flash-nabaztag$ext" "dist/$name/"
           cp README.md CHANGELOG.md LICENSE "dist/$name/"
           cp garenne-*.bin "dist/$name/garenne.bin"
+          # clapier keeps it among its images at start (--lapin), for the
+          # "Wake a rabbit" page
+          cp lapin/lapin-*.sim "dist/$name/lapin.sim"
           [ "${{ runner.os }}" = "macOS" ] && cp deploy/fr.uplg.clapier.plist "dist/$name/"
           cd dist
           if [ "${{ runner.os }}" = "Windows" ]; then
@@ -155,9 +162,25 @@ jobs:
           path: garenne-*.bin
           if-no-files-found: error
 
+  lapin:
+    name: lapin, the firmware, from the latest uplg/nabgcc release
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo uplg/nabgcc --pattern 'lapin-*.sim' --pattern 'lapin-*.bin' --dir lapin
+          [ "$(ls lapin/lapin-*.sim | wc -l)" -eq 1 ] || { echo "expected one lapin-*.sim" >&2; exit 1; }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lapin
+          path: lapin/*
+          if-no-files-found: error
+
   publish:
     name: publish release
-    needs: [server, garenne]
+    needs: [server, garenne, lapin]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -171,10 +194,11 @@ jobs:
         with:
           name: garenne
           path: artifacts
-      - name: lapin, the firmware, from the latest uplg/nabgcc release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release download --repo uplg/nabgcc --pattern 'lapin-*.sim' --pattern 'lapin-*.bin' --dir artifacts
+      # the very lapin the archives carry
+      - uses: actions/download-artifact@v8
+        with:
+          name: lapin
+          path: artifacts
       - name: checksums
         run: |
           cd artifacts
