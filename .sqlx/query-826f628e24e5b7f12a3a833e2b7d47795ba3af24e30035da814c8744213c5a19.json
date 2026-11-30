@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT at, action, account, household, rabbit, ip FROM audit WHERE ?1 IS NULL OR account = ?1 ORDER BY at, id",
+  "describe": {
+    "columns": [
+      {
+        "name": "at",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "name": "action",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "action"
+          }
+        }
+      },
+      {
+        "name": "account",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "account"
+          }
+        }
+      },
+      {
+        "name": "household",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "household"
+          }
+        }
+      },
+      {
+        "name": "rabbit",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "rabbit"
+          }
+        }
+      },
+      {
+        "name": "ip",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit",
+            "name": "ip"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "826f628e24e5b7f12a3a833e2b7d47795ba3af24e30035da814c8744213c5a19"
+}

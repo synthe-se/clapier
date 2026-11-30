@@ -66,7 +66,7 @@ async fn by_lan(app: &AppState, ip: IpAddr, verb: &str) -> Result<String, NoRepl
 pub async fn send(app: &AppState, mac: &str, verb: &str) -> Result<String, NoReply> {
     let lan = last_seen(app, mac).filter(|ip| on_lan(*ip));
     if let Some(line) = app.line.hub.line(mac) {
-        if !line.keyed && !claim_verb(verb) && app.store.read(|d| d.rabbit_key(mac).is_some()) {
+        if !line.keyed && !claim_verb(verb) && app.store.rabbit_key(mac).is_some() {
             return Err(NoReply::Unreachable);
         }
         let within = if verb.starts_with("claim ") {

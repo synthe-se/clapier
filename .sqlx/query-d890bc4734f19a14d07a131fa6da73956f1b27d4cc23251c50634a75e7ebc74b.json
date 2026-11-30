@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM passkeys WHERE account = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "d890bc4734f19a14d07a131fa6da73956f1b27d4cc23251c50634a75e7ebc74b"
+}

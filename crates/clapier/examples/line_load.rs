@@ -123,21 +123,21 @@ async fn main() {
         },
         ..clapier::Config::default()
     })
+    .await
     .unwrap();
     // every rabbit claimed: each has its key, as a hosted burrow's do
-    let keys: Vec<Key> = app
-        .store
-        .write(|d| {
-            let owner = d.create_account("load")?;
-            let home = d.create_household("load", &owner);
-            let mut keys = Vec::new();
-            for i in 0..n {
-                let o = d.claim(&mac_of(i).0, &home, Some(&owner))?;
-                keys.push(Key::from_hex(&o.key.secret).expect("a key"));
-            }
-            Ok(keys)
-        })
-        .unwrap();
+    let keys: Vec<Key> = {
+        let mut d = app.store.write().await.unwrap();
+        let owner = d.create_account("load").await.unwrap();
+        let home = d.create_household("load", &owner).await.unwrap();
+        let mut keys = Vec::new();
+        for i in 0..n {
+            let o = d.claim(&mac_of(i).0, &home, Some(&owner)).await.unwrap();
+            keys.push(Key::from_hex(&o.key.secret).expect("a key"));
+        }
+        d.commit().await.unwrap();
+        keys
+    };
     tokio::spawn(clapier::line::follow(app.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

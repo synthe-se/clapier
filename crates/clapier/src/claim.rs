@@ -100,10 +100,8 @@ fn heard(app: &AppState, r: &clapier_fleet::Rabbit) -> bool {
         || r.mac.as_deref().is_some_and(|m| app.line.hub.is_up(m))
 }
 
-pub fn nearby(app: &AppState, person: IpAddr) -> Vec<Nearby> {
-    let owned: Vec<String> = app
-        .store
-        .read(|d| d.rabbits.iter().map(|o| o.mac.clone()).collect());
+/// `owned`: every rabbit somebody owns (`Db::owned_macs`).
+pub fn nearby(app: &AppState, person: IpAddr, owned: &[String]) -> Vec<Nearby> {
     app.fleet
         .snapshot()
         .into_iter()
@@ -178,16 +176,21 @@ async fn lights_out(app: &AppState, mac: &str) {
 }
 
 /// The rabbit `mac` as a claim sees it: nobody's, near the person.
-fn claimable(app: &AppState, me: &Signed, mac: &str) -> Result<clapier_fleet::Rabbit, ApiError> {
+async fn claimable(
+    app: &AppState,
+    me: &Signed,
+    mac: &str,
+) -> Result<clapier_fleet::Rabbit, ApiError> {
     if !mac_ok(mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    if let Some(household) = app.store.read(|d| d.household_of(mac).cloned()) {
+    let owner = app.store.read().await?.household_of(mac).await?;
+    if let Some(household) = owner {
         // its own household pairs it again when it lost its key (its
         // setup page forgot it, or it was claimed elsewhere meanwhile):
         // its line is up and not keyed (docs/line.md)
         let lost = app.line.hub.line(mac).is_some_and(|l| !l.keyed);
-        if !(lost && me.role_in(app, &household).is_ok()) {
+        if !(lost && me.role_in(app, &household).await.is_ok()) {
             return Err(ApiError::new(StatusCode::CONFLICT, "claim_taken"));
         }
     }
@@ -203,12 +206,14 @@ async fn api_start(
     me: Signed,
     Json(req): Json<StartRequest>,
 ) -> Result<Json<Started>, ApiError> {
-    let rabbit = claimable(&app, &me, &req.mac)?;
+    let rabbit = claimable(&app, &me, &req.mac).await?;
+    // an open clapier's doors: a rabbit is claimed from a proven address
+    me.verified(&app)?;
     let household = match req.household.as_deref() {
         Some(raw) => {
             let id = Id::parse(raw)
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_household"))?;
-            me.role_in(&app, &id)?;
+            me.role_in(&app, &id).await?;
             Some(id)
         }
         None => None,
@@ -350,7 +355,8 @@ async fn api_answer(
                 .account(&me.account.id)
                 .rabbit(&req.mac)
                 .ip(me.ip),
-        );
+        )
+        .await;
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "claim_wrong",
@@ -414,33 +420,35 @@ pub async fn pressed(app: &AppState, mac: &str, ip: IpAddr) {
 /// The proof given: the rabbit joins the household, with a new key; or,
 /// already the household's, it is handed its key again.
 async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<(), ApiError> {
-    if app.store.read(|d| d.household_of(mac).is_some()) {
+    // already the household's (paired again): its key handed back
+    if app.store.rabbit_key(mac).is_some() {
         crate::line::hand_key(app, mac);
         let _ = order(app, mac, "dance").await;
         return Ok(());
     }
-    let household = app.store.write(|d| {
-        let household = match &c.household {
-            Some(h) if d.role(&c.account, h).is_some() => h.clone(),
-            Some(_) => return Err("unknown_household"),
-            None => match d
-                .households_of(&c.account)
-                .into_iter()
-                .find(|(_, role)| *role == Role::Owner)
-            {
-                Some((h, _)) => h.id.clone(),
-                None => {
-                    let login = d
-                        .account(&c.account)
-                        .map(|a| a.login.clone())
-                        .unwrap_or_default();
-                    d.create_household(&login, &c.account)
-                }
-            },
-        };
-        d.claim(mac, &household, Some(&c.account))?;
-        Ok(household)
-    })?;
+    let mut d = app.store.write().await?;
+    let household = match &c.household {
+        Some(h) if d.role(&c.account, h).await?.is_some() => h.clone(),
+        Some(_) => return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown_household")),
+        None => match d
+            .households_of(&c.account)
+            .await?
+            .into_iter()
+            .find(|(_, role)| *role == Role::Owner)
+        {
+            Some((h, _)) => h.id,
+            None => {
+                let login = d
+                    .account(&c.account)
+                    .await?
+                    .map(|a| a.login)
+                    .unwrap_or_default();
+                d.create_household(&login, &c.account).await?
+            }
+        },
+    };
+    d.claim(mac, &household, Some(&c.account)).await?;
+    d.commit().await?;
     app.limits.clear(&format!("claim-fail:{mac}"));
     app.audit(
         Entry::new("rabbit.claimed")
@@ -448,7 +456,8 @@ async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<
             .household(&household)
             .rabbit(mac)
             .ip(ip),
-    );
+    )
+    .await;
     // its key, over the line that proved it (docs/line.md)
     crate::line::hand_key(app, mac);
     // a salute: the rabbit says it understood

@@ -191,13 +191,17 @@ async fn session_of(parts: &mut Parts, app: &Arc<AppState>) -> Result<Recovering
     let visitor = Visitor::from_request_parts(parts, app).await?;
     let signed_out = || ApiError::new(StatusCode::UNAUTHORIZED, "signed_out");
     let token = session_token(app, &parts.headers).ok_or_else(signed_out)?;
-    let (account, session, kind, seen) = app
-        .store
-        .read(|d| {
-            let s = d.session(&token)?;
-            Some((d.account(&s.account)?.clone(), s.id.clone(), s.kind, s.seen))
-        })
-        .ok_or_else(signed_out)?;
+    let found = {
+        let mut d = app.store.read().await?;
+        match d.session(&token).await? {
+            Some(s) => d
+                .account(&s.account)
+                .await?
+                .map(|a| (a, s.id, s.kind, s.seen)),
+            None => None,
+        }
+    };
+    let (account, session, kind, seen) = found.ok_or_else(signed_out)?;
     if unsafe_method(&parts.method) {
         let sent = parts
             .headers
@@ -208,17 +212,18 @@ async fn session_of(parts: &mut Parts, app: &Arc<AppState>) -> Result<Recovering
             return Err(ApiError::new(StatusCode::FORBIDDEN, "csrf"));
         }
     }
-    // the last use, kept to the hour: no write for every request
+    // the last use, kept to the quarter of an hour: not a write per request
     let now = clapier_accounts::now();
-    if now >= seen + 60 {
-        app.store.touch(
-            |d| {
-                if let Some(s) = d.sessions.iter_mut().find(|s| s.id == session) {
-                    s.seen = now;
-                }
-            },
-            now >= seen + 3600,
-        );
+    if now >= seen + 900 {
+        let touched = async {
+            let mut d = app.store.write().await?;
+            d.touch_session(&session, now).await?;
+            d.commit().await
+        }
+        .await;
+        if touched.is_err() {
+            tracing::warn!("a session's last use was not kept");
+        }
     }
     Ok(Recovering {
         account,
@@ -255,15 +260,18 @@ impl FromRequestParts<Arc<AppState>> for Signed {
 impl Signed {
     /// The person's role in `household`, or the refusal that hides
     /// whether it exists.
-    pub fn role_in(&self, app: &AppState, household: &Id) -> Result<Role, ApiError> {
+    pub async fn role_in(&self, app: &AppState, household: &Id) -> Result<Role, ApiError> {
         app.store
-            .read(|d| d.role(&self.account.id, household))
+            .read()
+            .await?
+            .role(&self.account.id, household)
+            .await?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_household"))
     }
 
     /// Owner of `household`, or refused.
-    pub fn owner_of(&self, app: &AppState, household: &Id) -> Result<(), ApiError> {
-        match self.role_in(app, household)? {
+    pub async fn owner_of(&self, app: &AppState, household: &Id) -> Result<(), ApiError> {
+        match self.role_in(app, household).await? {
             Role::Owner => Ok(()),
             Role::Member => Err(ApiError::new(StatusCode::FORBIDDEN, "owners_only")),
         }
@@ -272,14 +280,31 @@ impl Signed {
     /// The rabbit `mac`, when this person may see and drive it. A rabbit
     /// of another household and one that does not exist are the same
     /// `unknown_rabbit`: the wall says nothing of what is behind it.
-    pub fn rabbit(
+    pub async fn rabbit(
         &self,
         app: &AppState,
         mac: &str,
     ) -> Result<clapier_accounts::Ownership, ApiError> {
         app.store
-            .read(|d| d.rabbit_for(&self.account.id, mac).cloned())
+            .read()
+            .await?
+            .rabbit_for(&self.account.id, mac)
+            .await?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_rabbit"))
+    }
+
+    /// Where an account must prove its address first (a hosted clapier
+    /// with open doors): its address verified, or refused. The one who
+    /// runs the clapier (who made the first account with the code printed
+    /// at start) is not asked.
+    pub fn verified(&self, app: &AppState) -> Result<(), ApiError> {
+        if app.email_required
+            && !self.account.admin
+            && !self.account.email.as_ref().is_some_and(|e| e.verified)
+        {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "email_unverified"));
+        }
+        Ok(())
     }
 }
 

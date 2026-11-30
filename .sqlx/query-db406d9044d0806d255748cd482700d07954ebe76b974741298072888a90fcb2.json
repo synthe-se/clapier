@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO rabbits (mac, household, claimed, claimed_by, key_id, key_secret, key_issued) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 7
+    },
+    "nullable": []
+  },
+  "hash": "db406d9044d0806d255748cd482700d07954ebe76b974741298072888a90fcb2"
+}

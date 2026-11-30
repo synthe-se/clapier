@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM rabbits WHERE mac = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "e20938e2c771eca144889f7221c48132019538f68d4d7810bffa69f0207b3bc8"
+}

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM invitations WHERE expires <= ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "153f9c37961d9bdec75e15c2a339ed9fb50f0e7ebb0fa853a0112d6c0fd1da87"
+}

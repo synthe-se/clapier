@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mac AS \"mac!\", key_id, key_secret, key_issued FROM rabbits",
+  "describe": {
+    "columns": [
+      {
+        "name": "mac!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "mac"
+          }
+        }
+      },
+      {
+        "name": "key_id",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_id"
+          }
+        }
+      },
+      {
+        "name": "key_secret",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_secret"
+          }
+        }
+      },
+      {
+        "name": "key_issued",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_issued"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "c880af087e825bdb9aa12a17a0062d5c7d7b42fa2ef00fc0007c398586e3af3b"
+}

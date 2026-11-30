@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT household FROM rabbits WHERE mac = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "household",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "household"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1c69f27ad629fb82d22202077c0f0e3067b33f2557e41be6cef0343723095d15"
+}

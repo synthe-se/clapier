@@ -94,9 +94,10 @@ struct Args {
     #[arg(long, value_enum)]
     passwords: Option<Toggle>,
 
-    /// Who may open an account: anybody, or only through an invitation
-    #[arg(long, value_enum, default_value = "invite")]
-    registration: clapier::Registration,
+    /// Who may open an account: anybody, or only through an invitation;
+    /// open on a hosted clapier that sends mail, by invitation otherwise
+    #[arg(long, value_enum)]
+    registration: Option<clapier::Registration>,
 
     /// Whether every account gives an e-mail address (with mail set up):
     /// optional at home, required when hosted
@@ -134,6 +135,11 @@ struct Args {
     /// codes for LOGIN (the old ones stop working), then exits
     #[arg(long, value_name = "LOGIN")]
     recovery_codes_for: Option<String>,
+
+    /// Writes a consistent copy of the accounts' database to PATH (which
+    /// must not exist yet), while clapier runs or not, then exits
+    #[arg(long, value_name = "PATH")]
+    backup: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -286,19 +292,46 @@ async fn main() -> Result<()> {
         .or(args.hosted.then_some(50))
         .map(|mb| mb * 1024 * 1024);
 
-    if let Some(login) = &args.recovery_codes_for {
-        let store = clapier_accounts::store::Store::open(&state)?;
-        let (codes, kept) = clapier_accounts::secret::recovery_codes();
+    if let Some(to) = &args.backup {
+        let store = clapier_accounts::store::Store::open(&state).await?;
         store
-            .write(|d| {
-                let id = d
-                    .by_login(login)
-                    .map(|a| a.id.clone())
-                    .ok_or("unknown_login")?;
-                d.account_mut(&id).expect("found").recovery = kept;
-                Ok(())
-            })
-            .map_err(|e| anyhow::anyhow!("{login}: {e:?}"))?;
+            .backup(to)
+            .await
+            .map_err(|e| anyhow::anyhow!("backup to {}: {e:?}", to.display()))?;
+        store.close().await;
+        println!(
+            "{} written: a whole copy of {}",
+            to.display(),
+            state.join("clapier.db").display()
+        );
+        return Ok(());
+    }
+
+    // a hosted clapier is open to all by default, where mail can prove the
+    // addresses it opens to; without mail, by invitation
+    let registration = args
+        .registration
+        .unwrap_or(if args.hosted && mailer.is_some() {
+            clapier::Registration::Open
+        } else {
+            clapier::Registration::Invite
+        });
+    if args.hosted && registration == clapier::Registration::Open && mailer.is_none() {
+        warn!("open registration without mail: nothing proves the addresses accounts give");
+    }
+
+    if let Some(login) = &args.recovery_codes_for {
+        let store = clapier_accounts::store::Store::open(&state).await?;
+        let (codes, kept) = clapier_accounts::secret::recovery_codes();
+        let renewed = async {
+            let mut d = store.write().await?;
+            let id = d.by_login(login).await?.ok_or("unknown_login")?.id;
+            d.set_recovery(&id, &kept).await?;
+            d.commit().await
+        }
+        .await;
+        store.close().await;
+        renewed.map_err(|e| anyhow::anyhow!("{login}: {e:?}"))?;
         println!("New recovery codes for {login} (each works once; the old ones no longer do):");
         for code in codes {
             println!("  {code}");
@@ -317,7 +350,7 @@ async fn main() -> Result<()> {
         hosted: args.hosted,
         public_origin: args.public_origin.clone(),
         passwords,
-        registration: args.registration,
+        registration,
         email_required,
         quota,
         ctl_port: 9998,
@@ -326,7 +359,8 @@ async fn main() -> Result<()> {
             max_lines: args.max_lines,
             ..clapier_line::Config::default()
         },
-    })?;
+    })
+    .await?;
     tokio::spawn(clapier::line::follow(app.clone()));
     let hub = app.line.hub.clone();
     info!(
@@ -340,7 +374,15 @@ async fn main() -> Result<()> {
         if passwords { ", passwords" } else { "" },
         if app.mail_ready() { ", mail" } else { "" },
     );
-    if app.store.read(|d| d.accounts.is_empty()) {
+    if app
+        .store
+        .read()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+        .accounts_empty()
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    {
         match &app.setup_code {
             Some(code) => info!(
                 "no account yet: the first one is made at {}/ with the code {code}",
@@ -351,6 +393,14 @@ async fn main() -> Result<()> {
             ),
         }
     }
+    // the hourly chores, the first right now
+    let chores = app.clone();
+    tokio::spawn(async move {
+        loop {
+            chores.keep_house().await;
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+    });
     if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }

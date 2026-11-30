@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT digest AS \"digest!\", account, purpose, address, expires FROM tokens WHERE digest = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "digest!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tokens",
+            "name": "digest"
+          }
+        }
+      },
+      {
+        "name": "account",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tokens",
+            "name": "account"
+          }
+        }
+      },
+      {
+        "name": "purpose",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tokens",
+            "name": "purpose"
+          }
+        }
+      },
+      {
+        "name": "address",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tokens",
+            "name": "address"
+          }
+        }
+      },
+      {
+        "name": "expires",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "tokens",
+            "name": "expires"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "8e909a8f84aaa61c25416e0a0d6ede24fb5f8137cd6cc7d68eacacc6955d2060"
+}

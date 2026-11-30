@@ -1,0 +1,410 @@
+//! A hosted clapier with its doors open: anybody may register, so what
+//! keeps it safe must hold. An account proves its address before it may
+//! claim a rabbit, keep files or invite; registrations are limited per
+//! address and in all; a household keeps no more than its quota; an
+//! account that never proved its address is forgotten after two days,
+//! with its files.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use clapier::mail::{Mailer, Message, Sending};
+use common::{Burrow, Person, burrow, send};
+use serde_json::json;
+
+/// A mail server that keeps what it is given.
+#[derive(Default)]
+struct Outbox(Mutex<Vec<Message>>);
+
+impl Mailer for Outbox {
+    fn send<'a>(&'a self, message: &'a Message) -> Sending<'a> {
+        self.0.lock().unwrap().push(message.clone());
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn open_doors(outbox: Arc<Outbox>, quota: Option<u64>) -> Burrow {
+    burrow(|c| {
+        c.hosted = true;
+        c.public_origin = Some("https://clapier.example".into());
+        c.passwords = true;
+        c.registration = clapier::Registration::Open;
+        c.email_required = true;
+        c.quota = quota;
+        c.mailer = Some(outbox);
+    })
+    .await
+}
+
+/// Someone registering from `ip` (behind the proxy).
+async fn register(
+    b: &Burrow,
+    ip: &str,
+    login: &str,
+    password: &str,
+    email: &str,
+) -> common::Answer {
+    send(
+        b.addr,
+        "POST",
+        "/api/register",
+        &[
+            ("x-forwarded-for", ip.to_string()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": login, "password": password, "email": email })
+            .to_string()
+            .as_bytes(),
+    )
+    .await
+}
+
+async fn call(
+    b: &Burrow,
+    p: &Person,
+    ip: &str,
+    method: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> common::Answer {
+    let h = [
+        (
+            "cookie",
+            format!("__Host-clapier={}", p.cookie.clone().unwrap()),
+        ),
+        ("x-clapier-csrf", p.csrf.clone().unwrap_or_default()),
+        ("x-forwarded-for", ip.to_string()),
+        ("content-type", "application/json".into()),
+    ];
+    send(b.addr, method, path, &h, body.to_string().as_bytes()).await
+}
+
+async fn put(b: &Burrow, p: &Person, ip: &str, path: &str, bytes: &[u8]) -> common::Answer {
+    let h = [
+        (
+            "cookie",
+            format!("__Host-clapier={}", p.cookie.clone().unwrap()),
+        ),
+        ("x-clapier-csrf", p.csrf.clone().unwrap_or_default()),
+        ("x-forwarded-for", ip.to_string()),
+        ("content-type", "application/octet-stream".into()),
+    ];
+    send(b.addr, "PUT", path, &h, bytes).await
+}
+
+async fn csrf(b: &Burrow, cookie: &str) -> String {
+    let s = send(
+        b.addr,
+        "GET",
+        "/api/session",
+        &[("cookie", format!("__Host-clapier={cookie}"))],
+        b"",
+    )
+    .await
+    .json();
+    s["csrf"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn an_address_is_proven_before_anything_is_kept() {
+    let outbox = Arc::new(Outbox::default());
+    let b = open_doors(outbox.clone(), None).await;
+    const IP: &str = "203.0.113.9";
+    // the first account (the operator's): with the code printed at start
+    let code = b.app.setup_code.clone().unwrap();
+    send(
+        b.addr,
+        "POST",
+        "/api/setup",
+        &[
+            ("x-forwarded-for", "198.51.100.1".into()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": "Admin", "password": "carotte des bois", "code": code })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    // anybody may open an account, with an address
+    let a = register(&b, IP, "Léa", "carotte des bois", "").await;
+    assert_eq!(a.code(), "email_needed");
+    let a = register(&b, IP, "Léa", "carotte des bois", "lea@example.org").await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let cookie = a
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: __Host-clapier="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let lea = Person {
+        csrf: Some(csrf(&b, &cookie).await),
+        cookie: Some(cookie),
+    };
+    let household = send(
+        b.addr,
+        "GET",
+        "/api/session",
+        &[(
+            "cookie",
+            format!("__Host-clapier={}", lea.cookie.clone().unwrap()),
+        )],
+        b"",
+    )
+    .await
+    .json()["households"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // not proven yet: no rabbit, no file, no invitation
+    common::send(
+        b.addr,
+        "GET",
+        "/vl/bc.jsp?m=0019db0a0b0c",
+        &[("x-forwarded-for", IP.into())],
+        b"",
+    )
+    .await;
+    let a = call(
+        &b,
+        &lea,
+        IP,
+        "POST",
+        "/api/claim",
+        json!({ "mac": "0019db0a0b0c", "proof": "colours" }),
+    )
+    .await;
+    assert_eq!((a.status, a.code().as_str()), (403, "email_unverified"));
+    let a = put(
+        &b,
+        &lea,
+        IP,
+        &format!("/api/sound/x.mp3?household={household}"),
+        b"ID3 sound",
+    )
+    .await;
+    assert_eq!((a.status, a.code().as_str()), (403, "email_unverified"));
+    let a = call(
+        &b,
+        &lea,
+        IP,
+        "POST",
+        &format!("/api/households/{household}/invitations"),
+        json!({}),
+    )
+    .await;
+    assert_eq!((a.status, a.code().as_str()), (403, "email_unverified"));
+
+    // the link that went to her address proves it
+    for _ in 0..50 {
+        if outbox
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.to == "lea@example.org")
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mail = outbox
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|m| m.to == "lea@example.org")
+        .cloned()
+        .expect("a link sent");
+    assert!(
+        mail.text.contains("https://clapier.example/verify#"),
+        "from the configured origin only"
+    );
+    let token = mail
+        .text
+        .split("/verify#")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let a = send(
+        b.addr,
+        "POST",
+        "/api/email/verify",
+        &[("content-type", "application/json".into())],
+        json!({ "token": token }).to_string().as_bytes(),
+    )
+    .await;
+    assert_eq!(a.status, 204, "{}", a.text());
+    let a = put(
+        &b,
+        &lea,
+        IP,
+        &format!("/api/sound/x.mp3?household={household}"),
+        b"ID3 sound",
+    )
+    .await;
+    assert_eq!(a.status, 200, "proven: {}", a.text());
+}
+
+#[tokio::test]
+async fn registrations_are_limited_per_address_and_in_all() {
+    let b = open_doors(Arc::new(Outbox::default()), None).await;
+    // five an hour from one address (counted whether they succeed or not)
+    for i in 0..5 {
+        let a = register(
+            &b,
+            "203.0.113.9",
+            &format!("x{i}"),
+            "short",
+            "x@example.org",
+        )
+        .await;
+        assert_eq!(a.code(), "password_short");
+    }
+    let a = register(&b, "203.0.113.9", "x5", "short", "x@example.org").await;
+    assert_eq!((a.status, a.code().as_str()), (429, "too_many"));
+    // sixty an hour in all, whatever the addresses
+    for i in 0..55 {
+        let a = register(
+            &b,
+            &format!("198.51.100.{i}"),
+            "yy",
+            "short",
+            "y@example.org",
+        )
+        .await;
+        assert_eq!(a.code(), "password_short", "{i}");
+    }
+    let a = register(&b, "192.0.2.77", "zz", "short", "z@example.org").await;
+    assert_eq!((a.status, a.code().as_str()), (429, "too_many"));
+}
+
+#[tokio::test]
+async fn a_household_keeps_no_more_than_its_quota() {
+    let outbox = Arc::new(Outbox::default());
+    let b = open_doors(outbox, Some(4096)).await;
+    let code = b.app.setup_code.clone().unwrap();
+    let a = send(
+        b.addr,
+        "POST",
+        "/api/setup",
+        &[
+            ("x-forwarded-for", "198.51.100.1".into()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": "Admin", "password": "carotte des bois", "code": code })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    let cookie = a
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: __Host-clapier="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let admin = Person {
+        csrf: Some(csrf(&b, &cookie).await),
+        cookie: Some(cookie.clone()),
+    };
+    let household = send(
+        b.addr,
+        "GET",
+        "/api/session",
+        &[("cookie", format!("__Host-clapier={cookie}"))],
+        b"",
+    )
+    .await
+    .json()["households"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut sound = b"ID3".to_vec();
+    sound.resize(3000, 0);
+    let a = put(
+        &b,
+        &admin,
+        "198.51.100.1",
+        &format!("/api/sound/a.mp3?household={household}"),
+        &sound,
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let a = put(
+        &b,
+        &admin,
+        "198.51.100.1",
+        &format!("/api/sound/b.mp3?household={household}"),
+        &sound,
+    )
+    .await;
+    assert_eq!((a.status, a.code().as_str()), (507, "quota"));
+    // the same name again replaces, and fits
+    let a = put(
+        &b,
+        &admin,
+        "198.51.100.1",
+        &format!("/api/sound/a.mp3?household={household}"),
+        &sound,
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", a.text());
+}
+
+#[tokio::test]
+async fn an_address_never_proven_is_forgotten_after_two_days() {
+    let outbox = Arc::new(Outbox::default());
+    let b = open_doors(outbox, None).await;
+    let code = b.app.setup_code.clone().unwrap();
+    send(
+        b.addr,
+        "POST",
+        "/api/setup",
+        &[
+            ("x-forwarded-for", "198.51.100.1".into()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": "Admin", "password": "carotte des bois", "code": code })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    let a = register(
+        &b,
+        "203.0.113.9",
+        "Late",
+        "carotte des bois",
+        "late@example.org",
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let late = common::account(&b, "Late").await.unwrap();
+    // a folder of its household, as a file would leave
+    let household = {
+        let mut d = b.app.store.read().await.unwrap();
+        d.households_of(&late.id).await.unwrap()[0].0.id.clone()
+    };
+    let dir = b.overlay().join("households").join(household.as_str());
+    std::fs::create_dir_all(&dir).unwrap();
+    // two days later and a bit
+    {
+        let mut d = b.app.store.write().await.unwrap();
+        d.backdate(late.id.as_str(), clapier_accounts::now() as i64 - 49 * 3600)
+            .await;
+        d.commit().await.unwrap();
+    }
+    b.app.keep_house().await;
+    assert!(common::account(&b, "Late").await.is_none(), "forgotten");
+    assert!(!dir.exists(), "with its household's files");
+    assert!(common::account(&b, "Admin").await.is_some());
+}

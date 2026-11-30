@@ -1,37 +1,59 @@
-//! Where [`Data`] lives: one JSON document, `clapier.json`, in the state
-//! folder (`<overlay>/state/` unless told otherwise), with the audit
-//! trail beside it. Every change is made under one lock, then the whole
-//! document is written to a temporary file, flushed to the disk and
-//! renamed over the old one: a crash leaves the old state or the new,
-//! never half of one. The folder and its files are readable by the
-//! server's user only.
+//! Where the accounts live: one SQLite database, `state/clapier.db`, in
+//! the state folder (`<overlay>/state/` unless told otherwise), private to
+//! the server's user, through sqlx on the server's own tokio runtime.
 //!
-//! A document carries its shape's `version`. An older one is brought up
-//! to date at start ([`migrate`]), after a copy of it is kept as
-//! `clapier.json.v<N>`; a newer one (a downgrade) stops the server
-//! rather than being misread.
+//! - **One transaction per operation.** [`Store::write`] begins an
+//!   immediate transaction (the write lock taken at once, so two writers
+//!   queue instead of failing half-way); the work runs on [`Db`] and the
+//!   caller commits. A refusal, an error or an early return drops the
+//!   transaction, which rolls it back. [`Store::read`] begins a deferred
+//!   one: a consistent view that never waits for a writer (WAL).
+//! - **Foreign keys on**, so a household's members, rabbits and
+//!   invitations, an account's passkeys, codes, sessions and links go with
+//!   them. **Busy timeout** five seconds.
+//! - **`synchronous = FULL`**: a commit waits for the disk. The changes are
+//!   a person's gestures, a few a minute at most, and the common home is a
+//!   Raspberry Pi on an SD card that is unplugged without warning: `NORMAL`
+//!   keeps the database whole but may forget the last commits before the
+//!   power went, a claim among them.
+//! - **Migrations** are the numbered files of `migrations/`, applied in
+//!   order at start (`sqlx::migrate!`); a database of a newer clapier (a
+//!   migration this build does not know) stops the server rather than
+//!   being misread. An integrity check and a foreign-key check run at
+//!   start, before anything is served.
+//! - **The JSON state** of the first accounts (`state/clapier.json`,
+//!   `audit.jsonl`) is imported once into an empty database, then set
+//!   aside as `*.imported`, never deleted.
+//! - **Queries are checked at compile time** (`sqlx::query!`) against the
+//!   schema, from the offline data in `.sqlx/` at the repository's root:
+//!   building needs no database and no network.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
-use crate::{Data, Refusal};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 
-/// The shape this build reads and writes.
-pub const VERSION: u32 = 1;
-pub const FILE: &str = "clapier.json";
+use crate::audit::Entry;
+use crate::{
+    Account, Email, Household, Id, Invitation, Membership, Ownership, PasskeyEntry, Purpose,
+    RabbitKey, Refusal, Removed, Role, Session, SessionKind, Token, Unix, now, secret,
+};
 
-pub struct Store {
-    /// `None`: kept in memory only (tests).
-    path: Option<PathBuf>,
-    data: Mutex<Data>,
-}
+pub const FILE: &str = "clapier.db";
 
-/// Why a change was not kept.
+/// The schema's steps, from `migrations/`, built into the program.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+/// Why a change, or a look, did not go through.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fail {
     /// The change made no sense (a stable code).
     Refused(Refusal),
-    /// It made sense, but the disk would not keep it.
+    /// It made sense, but the database would not keep it.
     Disk,
 }
 
@@ -41,159 +63,1630 @@ impl From<Refusal> for Fail {
     }
 }
 
+impl From<sqlx::Error> for Fail {
+    fn from(e: sqlx::Error) -> Self {
+        // a constraint is the database saying what the rules say
+        if let sqlx::Error::Database(db) = &e
+            && db.is_unique_violation()
+        {
+            return Fail::Refused("conflict");
+        }
+        eprintln!("clapier state: {e}");
+        Fail::Disk
+    }
+}
+
 #[derive(Debug)]
 pub enum OpenError {
     Io(std::io::Error),
-    Unreadable(String),
-    Newer(u32),
+    Sqlite(sqlx::Error),
+    Migrate(sqlx::migrate::MigrateError),
+    Damaged(String),
+    Import(String),
 }
 
 impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OpenError::Io(e) => write!(f, "{e}"),
-            OpenError::Unreadable(e) => write!(f, "not a state this clapier can read: {e}"),
-            OpenError::Newer(v) => write!(
+            OpenError::Sqlite(e) => write!(f, "{e}"),
+            OpenError::Migrate(sqlx::migrate::MigrateError::VersionMissing(v)) => write!(
                 f,
-                "written by a newer clapier (shape {v}, this one reads {VERSION}): run that one, or restore a backup"
+                "the database was migrated by a newer clapier (step {v} is unknown here): run that one, or restore a backup"
             ),
+            OpenError::Migrate(e) => write!(f, "the database could not be brought up to date: {e}"),
+            OpenError::Damaged(why) => write!(
+                f,
+                "the database fails its integrity check ({why}): restore a backup (docs/accounts.md)"
+            ),
+            OpenError::Import(why) => write!(f, "the JSON state could not be imported: {why}"),
         }
     }
 }
 
 impl std::error::Error for OpenError {}
 
-/// Brings a document of any older shape to [`VERSION`]. Each step is one
-/// `match` arm, from N to N+1; there is only the first shape so far.
-pub fn migrate(mut doc: serde_json::Value) -> Result<Data, OpenError> {
-    let version = doc
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
-    if version > VERSION {
-        return Err(OpenError::Newer(version));
-    }
-    let mut at = version;
-    while at < VERSION {
-        doc = match at {
-            // 0: a document without a version is an empty one
-            0 => serde_json::json!({ "version": 1 }),
-            _ => unreachable!("every older shape has its step"),
-        };
-        at += 1;
-    }
-    serde_json::from_value(doc).map_err(|e| OpenError::Unreadable(e.to_string()))
-}
-
-impl Store {
-    pub fn memory() -> Self {
-        Self {
-            path: None,
-            data: Mutex::new(Data {
-                version: VERSION,
-                ..Data::default()
-            }),
-        }
-    }
-
-    /// Opens the state in `dir`, making the folder (private) if needed.
-    pub fn open(dir: &Path) -> Result<Self, OpenError> {
-        make_private_dir(dir).map_err(OpenError::Io)?;
-        let path = dir.join(FILE);
-        let data = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let doc: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| OpenError::Unreadable(e.to_string()))?;
-                let version = doc.get("version").and_then(serde_json::Value::as_u64);
-                let data = migrate(doc)?;
-                if version != Some(u64::from(VERSION)) {
-                    let keep = dir.join(format!("{FILE}.v{}", version.unwrap_or(0)));
-                    std::fs::write(&keep, &bytes).map_err(OpenError::Io)?;
-                    write_atomic(&path, &data).map_err(OpenError::Io)?;
-                }
-                data
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data {
-                version: VERSION,
-                ..Data::default()
-            },
-            Err(e) => return Err(OpenError::Io(e)),
-        };
-        Ok(Self {
-            path: Some(path),
-            data: Mutex::new(data),
-        })
-    }
-
-    /// Where the state is kept, if on disk.
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
-    }
-
-    /// A look at the state, under the lock.
-    pub fn read<R>(&self, f: impl FnOnce(&Data) -> R) -> R {
-        f(&self.data.lock().expect("state lock"))
-    }
-
-    /// A change, kept on disk before it is answered. A change refused, or
-    /// one the disk would not take, leaves the state as it was.
-    pub fn write<R>(&self, f: impl FnOnce(&mut Data) -> Result<R, Refusal>) -> Result<R, Fail> {
-        let mut data = self.data.lock().expect("state lock");
-        let mut next = data.clone();
-        let out = f(&mut next)?;
-        if let Some(path) = &self.path
-            && write_atomic(path, &next).is_err()
-        {
-            return Err(Fail::Disk);
-        }
-        *data = next;
-        Ok(out)
-    }
-
-    /// A change only worth keeping if it lands (a session's last use):
-    /// made in memory, written along with the next change or now if
-    /// `flush`.
-    pub fn touch(&self, f: impl FnOnce(&mut Data), flush: bool) {
-        let mut data = self.data.lock().expect("state lock");
-        f(&mut data);
-        if flush && let Some(path) = &self.path {
-            let _ = write_atomic(path, &data);
-        }
+impl From<sqlx::Error> for OpenError {
+    fn from(e: sqlx::Error) -> Self {
+        OpenError::Sqlite(e)
     }
 }
 
-fn write_atomic(path: &Path, data: &Data) -> std::io::Result<()> {
-    let bytes = serde_json::to_vec_pretty(data).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        use std::io::Write;
-        let mut f = create_private(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
+impl From<sqlx::migrate::MigrateError> for OpenError {
+    fn from(e: sqlx::migrate::MigrateError) -> Self {
+        OpenError::Migrate(e)
     }
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent()
-        && let Ok(d) = std::fs::File::open(dir)
-    {
-        let _ = d.sync_all();
+}
+
+/// The rabbits' keys, by MAC, as the last commit left them: what the
+/// lines read on every call a rabbit makes, without a query.
+type Keys = Arc<RwLock<HashMap<String, RabbitKey>>>;
+
+pub struct Store {
+    pool: SqlitePool,
+    path: Option<PathBuf>,
+    keys: Keys,
+}
+
+/// Every rabbit's key, read whole (a few thousand rows at the very most).
+async fn load_keys(pool: &SqlitePool) -> Result<HashMap<String, RabbitKey>, sqlx::Error> {
+    Ok(
+        sqlx::query!(r#"SELECT mac AS "mac!", key_id, key_secret, key_issued FROM rabbits"#)
+            .fetch_all(pool)
+            .await?
+            .into_iter()
+            .map(|r| {
+                let key = RabbitKey {
+                    id: Id(r.key_id),
+                    secret: r.key_secret,
+                    issued: unix(r.key_issued),
+                };
+                (r.mac, key)
+            })
+            .collect(),
+    )
+}
+
+/// The connection settings every connection gets.
+fn options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+}
+
+/// The database's own checks: whole, and no row pointing nowhere.
+pub async fn check(pool: &SqlitePool) -> Result<(), OpenError> {
+    let verdict: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(pool)
+        .await?;
+    if verdict != "ok" {
+        return Err(OpenError::Damaged(verdict));
+    }
+    let dangling: Option<String> = sqlx::query_scalar("PRAGMA foreign_key_check")
+        .fetch_optional(pool)
+        .await?;
+    if let Some(table) = dangling {
+        return Err(OpenError::Damaged(format!(
+            "a row of {table} points nowhere"
+        )));
     }
     Ok(())
 }
 
-#[cfg(unix)]
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
+impl Store {
+    /// A database in memory (tests, tools): one connection, as a memory
+    /// database is that connection's own.
+    pub async fn memory() -> Self {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:")
+            .expect("memory url")
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("sqlite in memory");
+        MIGRATOR.run(&pool).await.expect("schema");
+        Self {
+            pool,
+            path: None,
+            keys: Keys::default(),
+        }
+    }
+
+    /// Opens the database in `dir` (made private if needed), checks it,
+    /// brings it up to date, and imports the JSON state of before if the
+    /// database holds no account yet.
+    pub async fn open(dir: &Path) -> Result<Self, OpenError> {
+        make_private_dir(dir).map_err(OpenError::Io)?;
+        let path = dir.join(FILE);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options(&path))
+            .await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        check(&pool).await?;
+        MIGRATOR.run(&pool).await?;
+        let store = Self {
+            pool,
+            path: Some(path),
+            keys: Keys::default(),
+        };
+        store.import_json(dir).await?;
+        *store.keys.write().expect("keys") = load_keys(&store.pool).await?;
+        Ok(store)
+    }
+
+    /// Where the database is, if on disk.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// A consistent look at the state.
+    pub async fn read(&self) -> Result<Db, Fail> {
+        Ok(Db {
+            tx: self.pool.begin().await?,
+            keys: None,
+            rabbits_changed: false,
+        })
+    }
+
+    /// A change: an immediate transaction, kept only by [`Db::commit`].
+    pub async fn write(&self) -> Result<Db, Fail> {
+        Ok(Db {
+            tx: self.pool.begin_with("BEGIN IMMEDIATE").await?,
+            keys: Some((self.keys.clone(), self.pool.clone())),
+            rabbits_changed: false,
+        })
+    }
+
+    /// A rabbit's key, from memory: no query, no waiting. Current as of
+    /// the last committed claim or release.
+    pub fn rabbit_key(&self, mac: &str) -> Option<RabbitKey> {
+        self.keys.read().expect("keys").get(mac).cloned()
+    }
+
+    /// A consistent copy of the database at `to`, taken while it runs
+    /// (`VACUUM INTO`): what a backup is. `to` must not exist.
+    pub async fn backup(&self, to: &Path) -> Result<(), Fail> {
+        let to = to.to_string_lossy().into_owned();
+        sqlx::query!("VACUUM INTO ?1", to)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// One line of the audit trail, in a transaction of its own.
+    pub async fn audit(&self, entry: Entry) -> Result<(), Fail> {
+        let mut d = self.write().await?;
+        d.audit(&entry).await?;
+        d.commit().await
+    }
+
+    /// Closes the pool (a tool that exits).
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Imports `clapier.json` and `audit.jsonl` of a state folder into a
+    /// database that holds no account yet, then sets them aside.
+    async fn import_json(&self, dir: &Path) -> Result<(), OpenError> {
+        let json = dir.join("clapier.json");
+        let lines = dir.join("audit.jsonl");
+        let failed = |e: Fail| OpenError::Import(format!("{e:?}"));
+        if json.exists() {
+            let bytes = std::fs::read(&json).map_err(OpenError::Io)?;
+            let data = crate::legacy::Data::read(&bytes).map_err(OpenError::Import)?;
+            let mut d = self.write().await.map_err(failed)?;
+            if d.accounts_empty().await.map_err(failed)? {
+                d.import(&data).await.map_err(failed)?;
+            }
+            d.commit().await.map_err(failed)?;
+            std::fs::rename(&json, dir.join("clapier.json.imported")).map_err(OpenError::Io)?;
+        }
+        if lines.exists() {
+            let text = std::fs::read_to_string(&lines).map_err(OpenError::Io)?;
+            let mut d = self.write().await.map_err(failed)?;
+            for e in text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
+            {
+                d.audit(&e).await.map_err(failed)?;
+            }
+            d.commit().await.map_err(failed)?;
+            std::fs::rename(&lines, dir.join("audit.jsonl.imported")).map_err(OpenError::Io)?;
+        }
+        Ok(())
+    }
 }
 
-#[cfg(not(unix))]
-fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::create(path)
+/// The state, inside one transaction: every rule about accounts lives in
+/// these methods. Dropped without [`Db::commit`], nothing it did is kept.
+pub struct Db {
+    tx: Transaction<'static, Sqlite>,
+    /// For a change: the keys in memory, reloaded if it touched a rabbit.
+    keys: Option<(Keys, SqlitePool)>,
+    rabbits_changed: bool,
+}
+
+fn role_text(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Member => "member",
+    }
+}
+
+fn role_of(text: &str) -> Role {
+    if text == "owner" {
+        Role::Owner
+    } else {
+        Role::Member
+    }
+}
+
+fn kind_text(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Full => "full",
+        SessionKind::Recovery => "recovery",
+    }
+}
+
+fn login_key(login: &str) -> String {
+    login.trim().to_lowercase()
+}
+
+/// Seconds as SQLite keeps them.
+fn sql(t: Unix) -> i64 {
+    i64::try_from(t).unwrap_or(i64::MAX)
+}
+
+fn unix(t: i64) -> Unix {
+    u64::try_from(t).unwrap_or(0)
+}
+
+/// An account row, before its passkeys and codes are read.
+struct AccountRow {
+    id: String,
+    login: String,
+    created: i64,
+    admin: bool,
+    handle: String,
+    password: Option<String>,
+    locale: String,
+    email: Option<String>,
+    email_verified: bool,
+    email_since: Option<i64>,
+}
+
+struct OwnershipRow {
+    mac: String,
+    household: String,
+    claimed: i64,
+    claimed_by: Option<String>,
+    key_id: String,
+    key_secret: String,
+    key_issued: i64,
+}
+
+impl From<OwnershipRow> for Ownership {
+    fn from(r: OwnershipRow) -> Self {
+        Ownership {
+            mac: r.mac,
+            household: Id(r.household),
+            claimed: unix(r.claimed),
+            claimed_by: r.claimed_by.map(Id),
+            key: RabbitKey {
+                id: Id(r.key_id),
+                secret: r.key_secret,
+                issued: unix(r.key_issued),
+            },
+        }
+    }
+}
+
+struct InvitationRow {
+    id: String,
+    digest: String,
+    household: Option<String>,
+    by_account: String,
+    created: i64,
+    expires: i64,
+}
+
+impl From<InvitationRow> for Invitation {
+    fn from(r: InvitationRow) -> Self {
+        Invitation {
+            id: Id(r.id),
+            hash: r.digest,
+            household: r.household.map(Id),
+            by: Id(r.by_account),
+            created: unix(r.created),
+            expires: unix(r.expires),
+        }
+    }
+}
+
+impl Db {
+    /// Keeps what this transaction did.
+    pub async fn commit(self) -> Result<(), Fail> {
+        self.tx.commit().await?;
+        if self.rabbits_changed
+            && let Some((keys, pool)) = self.keys
+        {
+            *keys.write().expect("keys") = load_keys(&pool).await?;
+        }
+        Ok(())
+    }
+
+    // ── accounts ──
+
+    async fn complete(&mut self, row: Option<AccountRow>) -> Result<Option<Account>, Fail> {
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let keys = sqlx::query!(
+            r#"SELECT id AS "id!", name, added, used, key FROM passkeys WHERE account = ?1 ORDER BY added, id"#,
+            r.id
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let passkeys = keys
+            .into_iter()
+            .filter_map(|k| {
+                Some(PasskeyEntry {
+                    id: Id(k.id),
+                    name: k.name,
+                    added: unix(k.added),
+                    used: k.used.map(unix),
+                    key: serde_json::from_str(&k.key).ok()?,
+                })
+            })
+            .collect();
+        let recovery =
+            sqlx::query_scalar!("SELECT digest FROM recovery_codes WHERE account = ?1", r.id)
+                .fetch_all(&mut *self.tx)
+                .await?;
+        Ok(Some(Account {
+            id: Id(r.id),
+            login: r.login,
+            created: unix(r.created),
+            admin: r.admin,
+            handle: uuid::Uuid::parse_str(&r.handle).unwrap_or_default(),
+            password: r.password,
+            passkeys,
+            recovery,
+            email: r.email.map(|address| Email {
+                address,
+                verified: r.email_verified,
+                since: r.email_since.map(unix).unwrap_or(0),
+            }),
+            locale: r.locale,
+        }))
+    }
+
+    pub async fn account(&mut self, id: &Id) -> Result<Option<Account>, Fail> {
+        let id = id.as_str();
+        let row = sqlx::query_as!(
+            AccountRow,
+            r#"SELECT id AS "id!", login, created, admin AS "admin: bool", handle, password, locale,
+                      email, email_verified AS "email_verified: bool", email_since
+               FROM accounts WHERE id = ?1"#,
+            id
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        self.complete(row).await
+    }
+
+    pub async fn by_login(&mut self, login: &str) -> Result<Option<Account>, Fail> {
+        let key = login_key(login);
+        let row = sqlx::query_as!(
+            AccountRow,
+            r#"SELECT id AS "id!", login, created, admin AS "admin: bool", handle, password, locale,
+                      email, email_verified AS "email_verified: bool", email_since
+               FROM accounts WHERE login_key = ?1"#,
+            key
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        self.complete(row).await
+    }
+
+    pub async fn by_handle(&mut self, handle: &uuid::Uuid) -> Result<Option<Account>, Fail> {
+        let handle = handle.to_string();
+        let row = sqlx::query_as!(
+            AccountRow,
+            r#"SELECT id AS "id!", login, created, admin AS "admin: bool", handle, password, locale,
+                      email, email_verified AS "email_verified: bool", email_since
+               FROM accounts WHERE handle = ?1"#,
+            handle
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        self.complete(row).await
+    }
+
+    /// The account a *verified* address belongs to.
+    pub async fn by_email(&mut self, address: &str) -> Result<Option<Account>, Fail> {
+        let address = address.trim();
+        let row = sqlx::query_as!(
+            AccountRow,
+            r#"SELECT id AS "id!", login, created, admin AS "admin: bool", handle, password, locale,
+                      email, email_verified AS "email_verified: bool", email_since
+               FROM accounts WHERE email_verified = 1 AND lower(email) = lower(?1)"#,
+            address
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        self.complete(row).await
+    }
+
+    pub async fn accounts_empty(&mut self) -> Result<bool, Fail> {
+        Ok(
+            sqlx::query_scalar!(r#"SELECT NOT EXISTS (SELECT 1 FROM accounts) AS "empty!: bool""#)
+                .fetch_one(&mut *self.tx)
+                .await?,
+        )
+    }
+
+    /// A new account; the first one runs the clapier.
+    pub async fn create_account(&mut self, login: &str) -> Result<Id, Fail> {
+        let login = crate::vet_login(login)?;
+        if self.by_login(&login).await?.is_some() {
+            return Err("login_taken".into());
+        }
+        let admin = self.accounts_empty().await?;
+        let id = Id::new();
+        let handle = uuid::Builder::from_random_bytes(secret::random::<16>())
+            .into_uuid()
+            .to_string();
+        let (sid, key, at) = (id.as_str(), login_key(&login), sql(now()));
+        sqlx::query!(
+            "INSERT INTO accounts (id, login, login_key, created, admin, handle) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            sid,
+            login,
+            key,
+            at,
+            admin,
+            handle
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn set_handle(&mut self, id: &Id, handle: &uuid::Uuid) -> Result<(), Fail> {
+        let (id, handle) = (id.as_str(), handle.to_string());
+        sqlx::query!("UPDATE accounts SET handle = ?2 WHERE id = ?1", id, handle)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_password(&mut self, id: &Id, hash: Option<&str>) -> Result<(), Fail> {
+        let id = id.as_str();
+        sqlx::query!("UPDATE accounts SET password = ?2 WHERE id = ?1", id, hash)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_locale(&mut self, id: &Id, locale: &str) -> Result<(), Fail> {
+        let id = id.as_str();
+        sqlx::query!("UPDATE accounts SET locale = ?2 WHERE id = ?1", id, locale)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets (or removes) an account's address, not verified yet.
+    pub async fn set_email(&mut self, id: &Id, address: Option<&str>) -> Result<(), Fail> {
+        let (id, since) = (id.as_str(), address.map(|_| sql(now())));
+        sqlx::query!(
+            "UPDATE accounts SET email = ?2, email_verified = 0, email_since = ?3 WHERE id = ?1",
+            id,
+            address,
+            since
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// The address a link was sent to is proven, if it is still the
+    /// account's. Another account's verified address is not taken.
+    pub async fn verify_email(&mut self, id: &Id, address: &str) -> Result<(), Fail> {
+        let id = id.as_str();
+        let done = sqlx::query!(
+            "UPDATE accounts SET email_verified = 1 WHERE id = ?1 AND email = ?2",
+            id,
+            address
+        )
+        .execute(&mut *self.tx)
+        .await;
+        match done {
+            Ok(r) if r.rows_affected() == 1 => Ok(()),
+            Ok(_) => Err("link_unknown".into()),
+            Err(e) => match Fail::from(e) {
+                Fail::Refused(_) => Err("email_taken".into()),
+                other => Err(other),
+            },
+        }
+    }
+
+    pub async fn set_recovery(&mut self, id: &Id, digests: &[String]) -> Result<(), Fail> {
+        let id = id.as_str();
+        sqlx::query!("DELETE FROM recovery_codes WHERE account = ?1", id)
+            .execute(&mut *self.tx)
+            .await?;
+        for d in digests {
+            sqlx::query!(
+                "INSERT INTO recovery_codes (account, digest) VALUES (?1, ?2)",
+                id,
+                d
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Uses one of `account`'s recovery codes: true when it was one, and
+    /// it is no more.
+    pub async fn take_recovery_code(&mut self, account: &Id, typed: &str) -> Result<bool, Fail> {
+        let (id, digest) = (
+            account.as_str(),
+            secret::digest(&secret::normalize_code(typed)),
+        );
+        let r = sqlx::query!(
+            "DELETE FROM recovery_codes WHERE account = ?1 AND digest = ?2",
+            id,
+            digest
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    // ── passkeys ──
+
+    pub async fn add_passkey(&mut self, account: &Id, entry: &PasskeyEntry) -> Result<(), Fail> {
+        let key = serde_json::to_string(&entry.key).map_err(|_| Fail::Disk)?;
+        let (id, acc, cred) = (
+            entry.id.as_str(),
+            account.as_str(),
+            entry.key.cred_id().as_slice(),
+        );
+        let (added, used) = (sql(entry.added), entry.used.map(sql));
+        let done = sqlx::query!(
+            "INSERT INTO passkeys (id, account, cred_id, name, added, used, key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            id,
+            acc,
+            cred,
+            entry.name,
+            added,
+            used,
+            key
+        )
+        .execute(&mut *self.tx)
+        .await;
+        match done {
+            Ok(_) => Ok(()),
+            Err(e) => match Fail::from(e) {
+                Fail::Refused(_) => Err("passkey_taken".into()),
+                other => Err(other),
+            },
+        }
+    }
+
+    /// The credential already belongs to an account (the spec's "MUST
+    /// assert it was not registered before").
+    pub async fn passkey_taken(&mut self, cred: &[u8]) -> Result<bool, Fail> {
+        Ok(sqlx::query_scalar!(
+            r#"SELECT EXISTS (SELECT 1 FROM passkeys WHERE cred_id = ?1) AS "taken!: bool""#,
+            cred
+        )
+        .fetch_one(&mut *self.tx)
+        .await?)
+    }
+
+    /// A credential after a sign-in: its counter and backup flags as the
+    /// authenticator now says, and when it was used.
+    pub async fn update_passkey(&mut self, account: &Id, entry: &PasskeyEntry) -> Result<(), Fail> {
+        let key = serde_json::to_string(&entry.key).map_err(|_| Fail::Disk)?;
+        let (id, acc, used) = (entry.id.as_str(), account.as_str(), entry.used.map(sql));
+        sqlx::query!(
+            "UPDATE passkeys SET key = ?3, used = ?4 WHERE id = ?1 AND account = ?2",
+            id,
+            acc,
+            key,
+            used
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn rename_passkey(&mut self, account: &Id, id: &Id, name: &str) -> Result<(), Fail> {
+        let (id, acc) = (id.as_str(), account.as_str());
+        let r = sqlx::query!(
+            "UPDATE passkeys SET name = ?3 WHERE id = ?1 AND account = ?2",
+            id,
+            acc,
+            name
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        if r.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err("passkey_unknown".into())
+        }
+    }
+
+    /// Removes a passkey, never the last way in.
+    pub async fn remove_passkey(
+        &mut self,
+        account: &Id,
+        id: &Id,
+        passwords: bool,
+    ) -> Result<(), Fail> {
+        let a = self.account(account).await?.ok_or("unknown_account")?;
+        if !a.passkeys.iter().any(|p| &p.id == id) {
+            return Err("passkey_unknown".into());
+        }
+        if !way_in(&a, passwords, Some(id)) {
+            return Err("last_way_in".into());
+        }
+        let (id, acc) = (id.as_str(), account.as_str());
+        sqlx::query!(
+            "DELETE FROM passkeys WHERE id = ?1 AND account = ?2",
+            id,
+            acc
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// A recovery's new way in replaces every passkey.
+    pub async fn replace_passkeys(
+        &mut self,
+        account: &Id,
+        with: Option<&PasskeyEntry>,
+    ) -> Result<(), Fail> {
+        let acc = account.as_str();
+        sqlx::query!("DELETE FROM passkeys WHERE account = ?1", acc)
+            .execute(&mut *self.tx)
+            .await?;
+        if let Some(entry) = with {
+            self.add_passkey(account, entry).await?;
+        }
+        Ok(())
+    }
+
+    // ── households ──
+
+    pub async fn household(&mut self, id: &Id) -> Result<Option<Household>, Fail> {
+        let hid = id.as_str();
+        let Some(h) = sqlx::query!("SELECT name, created FROM households WHERE id = ?1", hid)
+            .fetch_optional(&mut *self.tx)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let members = sqlx::query!(
+            "SELECT account, role, since FROM members WHERE household = ?1 ORDER BY since, account",
+            hid
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|m| Membership {
+            account: Id(m.account),
+            role: role_of(&m.role),
+            since: unix(m.since),
+        })
+        .collect();
+        Ok(Some(Household {
+            id: id.clone(),
+            name: h.name,
+            created: unix(h.created),
+            members,
+        }))
+    }
+
+    pub async fn create_household(&mut self, name: &str, owner: &Id) -> Result<Id, Fail> {
+        let id = Id::new();
+        let name = crate::vet_household_name(name).unwrap_or_else(|_| "Clapier".to_string());
+        let (hid, acc, at) = (id.as_str(), owner.as_str(), sql(now()));
+        sqlx::query!(
+            "INSERT INTO households (id, name, created) VALUES (?1, ?2, ?3)",
+            hid,
+            name,
+            at
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        sqlx::query!(
+            "INSERT INTO members (household, account, role, since) VALUES (?1, ?2, 'owner', ?3)",
+            hid,
+            acc,
+            at
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn rename_household(&mut self, id: &Id, name: &str) -> Result<(), Fail> {
+        let name = crate::vet_household_name(name)?;
+        let hid = id.as_str();
+        let r = sqlx::query!("UPDATE households SET name = ?2 WHERE id = ?1", hid, name)
+            .execute(&mut *self.tx)
+            .await?;
+        if r.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err("unknown_household".into())
+        }
+    }
+
+    pub async fn role(&mut self, account: &Id, household: &Id) -> Result<Option<Role>, Fail> {
+        let (hid, acc) = (household.as_str(), account.as_str());
+        Ok(sqlx::query_scalar!(
+            "SELECT role FROM members WHERE household = ?1 AND account = ?2",
+            hid,
+            acc
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| role_of(&r)))
+    }
+
+    /// The households `account` belongs to, with its role in each.
+    pub async fn households_of(&mut self, account: &Id) -> Result<Vec<(Household, Role)>, Fail> {
+        let acc = account.as_str();
+        let rows = sqlx::query!(
+            "SELECT household, role FROM members WHERE account = ?1 ORDER BY since, household",
+            acc
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(h) = self.household(&Id(r.household)).await? {
+                out.push((h, role_of(&r.role)));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn counts(&mut self, household: &Id) -> Result<(i64, i64), Fail> {
+        let hid = household.as_str();
+        let r = sqlx::query!(
+            r#"SELECT count(*) AS "members!: i64", coalesce(sum(role = 'owner'), 0) AS "owners!: i64"
+               FROM members WHERE household = ?1"#,
+            hid
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok((r.members, r.owners))
+    }
+
+    /// Changes a member's role. A household keeps an owner.
+    pub async fn set_role(&mut self, household: &Id, account: &Id, role: Role) -> Result<(), Fail> {
+        let was = self
+            .role(account, household)
+            .await?
+            .ok_or("unknown_member")?;
+        if was == Role::Owner && role == Role::Member && self.counts(household).await?.1 == 1 {
+            return Err("last_owner".into());
+        }
+        let (hid, acc, role) = (household.as_str(), account.as_str(), role_text(role));
+        sqlx::query!(
+            "UPDATE members SET role = ?3 WHERE household = ?1 AND account = ?2",
+            hid,
+            acc,
+            role
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// `account` leaves `household` (or is removed). The last owner cannot
+    /// leave others behind without an owner; the last member leaving takes
+    /// the household with them.
+    pub async fn leave(&mut self, household: &Id, account: &Id) -> Result<Removed, Fail> {
+        let role = self
+            .role(account, household)
+            .await?
+            .ok_or("unknown_member")?;
+        let (members, owners) = self.counts(household).await?;
+        if members == 1 {
+            return self.delete_household(household).await;
+        }
+        if role == Role::Owner && owners == 1 {
+            return Err("last_owner".into());
+        }
+        let (hid, acc) = (household.as_str(), account.as_str());
+        sqlx::query!(
+            "DELETE FROM members WHERE household = ?1 AND account = ?2",
+            hid,
+            acc
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(Removed::default())
+    }
+
+    /// A household gone: its rabbits let go, its invitations void (its
+    /// members, rabbits and invitations go with it, by foreign key).
+    pub async fn delete_household(&mut self, household: &Id) -> Result<Removed, Fail> {
+        self.rabbits_changed = true;
+        let rabbits = self
+            .rabbits_in(household)
+            .await?
+            .into_iter()
+            .map(|o| o.mac)
+            .collect();
+        let hid = household.as_str();
+        sqlx::query!("DELETE FROM households WHERE id = ?1", hid)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(Removed {
+            households: vec![household.clone()],
+            rabbits,
+        })
+    }
+
+    // ── rabbits ──
+
+    pub async fn ownership(&mut self, mac: &str) -> Result<Option<Ownership>, Fail> {
+        Ok(sqlx::query_as!(
+            OwnershipRow,
+            r#"SELECT mac AS "mac!", household, claimed, claimed_by, key_id, key_secret, key_issued
+               FROM rabbits WHERE mac = ?1"#,
+            mac
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(Ownership::from))
+    }
+
+    /// The rabbit, when `account` may see and drive it: owned by one of
+    /// its households. Anything else, owned by others or by nobody, is
+    /// the same `None`.
+    pub async fn rabbit_for(&mut self, account: &Id, mac: &str) -> Result<Option<Ownership>, Fail> {
+        let acc = account.as_str();
+        Ok(sqlx::query_as!(
+            OwnershipRow,
+            r#"SELECT r.mac AS "mac!", r.household, r.claimed, r.claimed_by, r.key_id, r.key_secret, r.key_issued
+               FROM rabbits r JOIN members m ON m.household = r.household
+               WHERE r.mac = ?1 AND m.account = ?2"#,
+            mac,
+            acc
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(Ownership::from))
+    }
+
+    /// Every rabbit `account` may see and drive.
+    pub async fn rabbits_of(&mut self, account: &Id) -> Result<Vec<Ownership>, Fail> {
+        let acc = account.as_str();
+        Ok(sqlx::query_as!(
+            OwnershipRow,
+            r#"SELECT r.mac AS "mac!", r.household, r.claimed, r.claimed_by, r.key_id, r.key_secret, r.key_issued
+               FROM rabbits r JOIN members m ON m.household = r.household
+               WHERE m.account = ?1 ORDER BY r.mac"#,
+            acc
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(Ownership::from)
+        .collect())
+    }
+
+    pub async fn rabbits_in(&mut self, household: &Id) -> Result<Vec<Ownership>, Fail> {
+        let hid = household.as_str();
+        Ok(sqlx::query_as!(
+            OwnershipRow,
+            r#"SELECT mac AS "mac!", household, claimed, claimed_by, key_id, key_secret, key_issued
+               FROM rabbits WHERE household = ?1 ORDER BY mac"#,
+            hid
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(Ownership::from)
+        .collect())
+    }
+
+    /// The household a rabbit belongs to, for the file service (on every
+    /// request a rabbit makes: one lookup by primary key).
+    pub async fn household_of(&mut self, mac: &str) -> Result<Option<Id>, Fail> {
+        Ok(
+            sqlx::query_scalar!("SELECT household FROM rabbits WHERE mac = ?1", mac)
+                .fetch_optional(&mut *self.tx)
+                .await?
+                .map(Id),
+        )
+    }
+
+    /// Every rabbit somebody owns.
+    pub async fn owned_macs(&mut self) -> Result<Vec<String>, Fail> {
+        Ok(sqlx::query_scalar!(r#"SELECT mac AS "mac!" FROM rabbits"#)
+            .fetch_all(&mut *self.tx)
+            .await?)
+    }
+
+    /// A rabbit nobody owned becomes `household`'s, with a new key.
+    pub async fn claim(
+        &mut self,
+        mac: &str,
+        household: &Id,
+        by: Option<&Id>,
+    ) -> Result<Ownership, Fail> {
+        if self.household(household).await?.is_none() {
+            return Err("unknown_household".into());
+        }
+        if self.ownership(mac).await?.is_some() {
+            return Err("claim_taken".into());
+        }
+        let key = RabbitKey::issue();
+        self.rabbits_changed = true;
+        let (hid, by, at, kid, issued) = (
+            household.as_str(),
+            by.map(Id::as_str),
+            sql(now()),
+            key.id.as_str(),
+            sql(key.issued),
+        );
+        sqlx::query!(
+            "INSERT INTO rabbits (mac, household, claimed, claimed_by, key_id, key_secret, key_issued) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            mac,
+            hid,
+            at,
+            by,
+            kid,
+            key.secret,
+            issued
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(self.ownership(mac).await?.expect("just claimed"))
+    }
+
+    /// A rabbit let go: owned by nobody, its key destroyed.
+    pub async fn release(&mut self, mac: &str) -> Result<Option<Ownership>, Fail> {
+        let was = self.ownership(mac).await?;
+        self.rabbits_changed = true;
+        sqlx::query!("DELETE FROM rabbits WHERE mac = ?1", mac)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(was)
+    }
+
+    /// The key a rabbit proves itself with: what the transport looks up.
+    pub async fn rabbit_key(&mut self, mac: &str) -> Result<Option<RabbitKey>, Fail> {
+        Ok(self.ownership(mac).await?.map(|o| o.key))
+    }
+
+    /// The rabbit a key belongs to, by the key's public id.
+    pub async fn rabbit_by_key(&mut self, key_id: &Id) -> Result<Option<Ownership>, Fail> {
+        let kid = key_id.as_str();
+        Ok(sqlx::query_as!(
+            OwnershipRow,
+            r#"SELECT mac AS "mac!", household, claimed, claimed_by, key_id, key_secret, key_issued
+               FROM rabbits WHERE key_id = ?1"#,
+            kid
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(Ownership::from))
+    }
+
+    // ── invitations ──
+
+    /// A link that lets someone into `household` (or onto this clapier).
+    /// Returns the token, shown once.
+    pub async fn invite(
+        &mut self,
+        household: Option<&Id>,
+        by: &Id,
+    ) -> Result<(String, Invitation), Fail> {
+        let (token, digest) = secret::token();
+        let i = Invitation {
+            id: Id::new(),
+            hash: digest,
+            household: household.cloned(),
+            by: by.clone(),
+            created: now(),
+            expires: now() + crate::INVITATION_TTL,
+        };
+        let (id, hid, by, created, expires) = (
+            i.id.as_str(),
+            i.household.as_ref().map(Id::as_str),
+            i.by.as_str(),
+            sql(i.created),
+            sql(i.expires),
+        );
+        sqlx::query!(
+            "INSERT INTO invitations (id, digest, household, by_account, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            id,
+            i.hash,
+            hid,
+            by,
+            created,
+            expires
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok((token, i))
+    }
+
+    pub async fn invitation(&mut self, token: &str) -> Result<Option<Invitation>, Fail> {
+        let (digest, at) = (secret::digest(token), sql(now()));
+        Ok(sqlx::query_as!(
+            InvitationRow,
+            r#"SELECT id AS "id!", digest, household, by_account, created, expires
+               FROM invitations WHERE digest = ?1 AND expires > ?2"#,
+            digest,
+            at
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(Invitation::from))
+    }
+
+    /// The open invitations into `household` (`None`: to the clapier).
+    pub async fn invitations(&mut self, household: Option<&Id>) -> Result<Vec<Invitation>, Fail> {
+        let (hid, at) = (household.map(Id::as_str), sql(now()));
+        Ok(sqlx::query_as!(
+            InvitationRow,
+            r#"SELECT id AS "id!", digest, household, by_account, created, expires
+               FROM invitations WHERE household IS ?1 AND expires > ?2 ORDER BY created"#,
+            hid,
+            at
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(Invitation::from)
+        .collect())
+    }
+
+    pub async fn revoke(&mut self, id: &Id, household: Option<&Id>) -> Result<(), Fail> {
+        let (id, hid) = (id.as_str(), household.map(Id::as_str));
+        let r = sqlx::query!(
+            "DELETE FROM invitations WHERE id = ?1 AND household IS ?2",
+            id,
+            hid
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        if r.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err("invitation_unknown".into())
+        }
+    }
+
+    /// Uses an invitation: `account` joins the household it opens (as a
+    /// member), or gets a household of its own for one to this clapier.
+    pub async fn accept(&mut self, token: &str, account: &Id, own_name: &str) -> Result<Id, Fail> {
+        let i = self.invitation(token).await?.ok_or("invitation_unknown")?;
+        let iid = i.id.as_str();
+        sqlx::query!("DELETE FROM invitations WHERE id = ?1", iid)
+            .execute(&mut *self.tx)
+            .await?;
+        match i.household {
+            Some(household) => {
+                let (hid, acc, at) = (household.as_str(), account.as_str(), sql(now()));
+                sqlx::query!(
+                    "INSERT OR IGNORE INTO members (household, account, role, since) VALUES (?1, ?2, 'member', ?3)",
+                    hid,
+                    acc,
+                    at
+                )
+                .execute(&mut *self.tx)
+                .await?;
+                Ok(household)
+            }
+            None => self.create_household(own_name, account).await,
+        }
+    }
+
+    // ── sessions and links ──
+
+    /// A new session for `account`; returns the token for the cookie.
+    pub async fn open_session(
+        &mut self,
+        account: &Id,
+        kind: SessionKind,
+        ip: Option<String>,
+        agent: Option<String>,
+    ) -> Result<(String, Session), Fail> {
+        let (token, digest) = secret::token();
+        let at = now();
+        let s = Session {
+            id: Id::new(),
+            hash: digest,
+            account: account.clone(),
+            kind,
+            created: at,
+            seen: at,
+            ip,
+            agent,
+        };
+        let (id, acc, k, t) = (s.id.as_str(), s.account.as_str(), kind_text(kind), sql(at));
+        sqlx::query!(
+            "INSERT INTO sessions (id, digest, account, kind, created, seen, ip, agent) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+            id,
+            s.hash,
+            acc,
+            k,
+            t,
+            s.ip,
+            s.agent
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok((token, s))
+    }
+
+    /// The live session a cookie's token opens.
+    pub async fn session(&mut self, token: &str) -> Result<Option<Session>, Fail> {
+        let digest = secret::digest(token);
+        let s = sqlx::query!(
+            r#"SELECT id AS "id!", digest, account, kind, created, seen, ip, agent FROM sessions WHERE digest = ?1"#,
+            digest
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| Session {
+            id: Id(r.id),
+            hash: r.digest,
+            account: Id(r.account),
+            kind: if r.kind == "full" { SessionKind::Full } else { SessionKind::Recovery },
+            created: unix(r.created),
+            seen: unix(r.seen),
+            ip: r.ip,
+            agent: r.agent,
+        });
+        Ok(s.filter(|s| s.alive(now())))
+    }
+
+    /// The account a live session (by its public id) belongs to.
+    pub async fn live_session_of(&mut self, id: &Id) -> Result<Option<Id>, Fail> {
+        let sid = id.as_str();
+        let s = sqlx::query!(
+            r#"SELECT account, kind, created, seen FROM sessions WHERE id = ?1"#,
+            sid
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(s.and_then(|r| {
+            let s = Session {
+                id: id.clone(),
+                hash: String::new(),
+                account: Id(r.account),
+                kind: if r.kind == "full" {
+                    SessionKind::Full
+                } else {
+                    SessionKind::Recovery
+                },
+                created: unix(r.created),
+                seen: unix(r.seen),
+                ip: None,
+                agent: None,
+            };
+            s.alive(now()).then_some(s.account)
+        }))
+    }
+
+    pub async fn touch_session(&mut self, id: &Id, at: Unix) -> Result<(), Fail> {
+        let (id, at) = (id.as_str(), sql(at));
+        sqlx::query!("UPDATE sessions SET seen = ?2 WHERE id = ?1", id, at)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn close_session(&mut self, id: &Id) -> Result<(), Fail> {
+        let id = id.as_str();
+        sqlx::query!("DELETE FROM sessions WHERE id = ?1", id)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Signs `account` out everywhere, but for `keep`.
+    pub async fn close_sessions(&mut self, account: &Id, keep: Option<&Id>) -> Result<(), Fail> {
+        let (acc, keep) = (account.as_str(), keep.map(Id::as_str));
+        sqlx::query!(
+            "DELETE FROM sessions WHERE account = ?1 AND id IS NOT ?2",
+            acc,
+            keep
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// The devices `account` is signed in on.
+    pub async fn live_sessions(&mut self, account: &Id) -> Result<usize, Fail> {
+        let (acc, at) = (account.as_str(), sql(now()));
+        let (max, idle) = (sql(crate::SESSION_MAX), sql(crate::SESSION_IDLE));
+        let n = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "n!: i64" FROM sessions
+               WHERE account = ?1 AND kind = 'full' AND created + ?2 > ?4 AND seen + ?3 > ?4"#,
+            acc,
+            max,
+            idle,
+            at
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// A single-use link for `account`; returns its token. One live link
+    /// of a kind per account: the newest.
+    pub async fn issue_token(&mut self, account: &Id, purpose: Purpose) -> Result<String, Fail> {
+        let (kind, address, ttl) = match &purpose {
+            Purpose::Verify { address } => ("verify", Some(address.clone()), crate::VERIFY_TTL),
+            Purpose::Recover => ("recover", None, crate::RECOVER_TTL),
+        };
+        let acc = account.as_str();
+        sqlx::query!(
+            "DELETE FROM tokens WHERE account = ?1 AND purpose = ?2",
+            acc,
+            kind
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        let (token, digest) = secret::token();
+        let expires = sql(now() + ttl);
+        sqlx::query!(
+            "INSERT INTO tokens (digest, account, purpose, address, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+            digest,
+            acc,
+            kind,
+            address,
+            expires
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(token)
+    }
+
+    /// Uses a link: it is gone whether it was still good or not.
+    pub async fn take_token(&mut self, token: &str) -> Result<Option<Token>, Fail> {
+        let digest = secret::digest(token);
+        let t = sqlx::query!(
+            r#"SELECT digest AS "digest!", account, purpose, address, expires FROM tokens WHERE digest = ?1"#,
+            digest
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| Token {
+            hash: r.digest,
+            account: Id(r.account),
+            purpose: if r.purpose == "verify" {
+                Purpose::Verify {
+                    address: r.address.unwrap_or_default(),
+                }
+            } else {
+                Purpose::Recover
+            },
+            expires: unix(r.expires),
+        });
+        sqlx::query!("DELETE FROM tokens WHERE digest = ?1", digest)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(t.filter(|t| t.expires > now()))
+    }
+
+    // ── leaving ──
+
+    /// An account deleted, with what only it held: the households it is
+    /// alone in (and their rabbits), its passkeys, codes, sessions, links
+    /// and invitations. Refused while it is the last owner of a household
+    /// others are in. Its lines of the audit trail lose it and the address.
+    pub async fn delete_account(&mut self, account: &Id) -> Result<Removed, Fail> {
+        let mine = self.households_of(account).await?;
+        for (h, role) in &mine {
+            let owners = h.members.iter().filter(|m| m.role == Role::Owner).count();
+            if *role == Role::Owner && owners == 1 && h.members.len() > 1 {
+                return Err("household_has_members".into());
+            }
+        }
+        let mut removed = Removed::default();
+        for (h, _) in mine {
+            let gone = self.leave(&h.id, account).await?;
+            removed.households.extend(gone.households);
+            removed.rabbits.extend(gone.rabbits);
+        }
+        let acc = account.as_str();
+        sqlx::query!("DELETE FROM accounts WHERE id = ?1", acc)
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query!(
+            "UPDATE audit SET account = NULL, ip = NULL WHERE account = ?1",
+            acc
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(removed)
+    }
+
+    /// Accounts made with an address to verify that never was, older than
+    /// `UNVERIFIED_TTL`: deleted, with what they hold. The first account
+    /// is never one of them.
+    pub async fn purge_unverified(&mut self) -> Result<Removed, Fail> {
+        let horizon = sql(now().saturating_sub(crate::UNVERIFIED_TTL));
+        let ids = sqlx::query_scalar!(
+            r#"SELECT id AS "id!" FROM accounts
+               WHERE email IS NOT NULL AND email_verified = 0 AND admin = 0 AND created < ?1"#,
+            horizon
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut removed = Removed::default();
+        for id in ids {
+            // one others rely on (the owner of a household with members) stays
+            if let Ok(gone) = self.delete_account(&Id(id)).await {
+                removed.households.extend(gone.households);
+                removed.rabbits.extend(gone.rabbits);
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Forgets what has expired: sessions, links, invitations, audit
+    /// lines older than a year.
+    pub async fn prune(&mut self) -> Result<(), Fail> {
+        let at = sql(now());
+        let (max, idle, rec) = (
+            sql(crate::SESSION_MAX),
+            sql(crate::SESSION_IDLE),
+            sql(crate::RECOVERY_SESSION),
+        );
+        sqlx::query!(
+            "DELETE FROM sessions WHERE (kind = 'full' AND (created + ?2 <= ?1 OR seen + ?3 <= ?1)) OR (kind = 'recovery' AND created + ?4 <= ?1)",
+            at,
+            max,
+            idle,
+            rec
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        sqlx::query!("DELETE FROM tokens WHERE expires <= ?1", at)
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query!("DELETE FROM invitations WHERE expires <= ?1", at)
+            .execute(&mut *self.tx)
+            .await?;
+        let horizon = sql(now().saturating_sub(crate::audit::RETENTION));
+        sqlx::query!("DELETE FROM audit WHERE at < ?1", horizon)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    // ── the audit trail ──
+
+    pub async fn audit(&mut self, e: &Entry) -> Result<(), Fail> {
+        let (at, acc, hid) = (
+            sql(e.at),
+            e.account.as_ref().map(Id::as_str),
+            e.household.as_ref().map(Id::as_str),
+        );
+        sqlx::query!(
+            "INSERT INTO audit (at, action, account, household, rabbit, ip) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            at,
+            e.action,
+            acc,
+            hid,
+            e.rabbit,
+            e.ip
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// The trail, oldest first; one account's when `of` is given.
+    pub async fn audit_entries(&mut self, of: Option<&Id>) -> Result<Vec<Entry>, Fail> {
+        let of = of.map(Id::as_str);
+        Ok(sqlx::query!(
+            "SELECT at, action, account, household, rabbit, ip FROM audit WHERE ?1 IS NULL OR account = ?1 ORDER BY at, id",
+            of
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|r| Entry {
+            at: unix(r.at),
+            action: r.action,
+            account: r.account.map(Id),
+            household: r.household.map(Id),
+            rabbit: r.rabbit,
+            ip: r.ip,
+        })
+        .collect())
+    }
+
+    /// Moves an account's creation back in time (tests of expiry).
+    #[doc(hidden)]
+    pub async fn backdate(&mut self, id: &str, created: i64) {
+        sqlx::query("UPDATE accounts SET created = ?2 WHERE id = ?1")
+            .bind(id)
+            .bind(created)
+            .execute(&mut *self.tx)
+            .await
+            .expect("backdate");
+    }
+
+    // ── the JSON state of before ──
+
+    /// Everything a JSON state held, into this (empty) database.
+    pub async fn import(&mut self, data: &crate::legacy::Data) -> Result<(), Fail> {
+        self.rabbits_changed = true;
+        for a in &data.accounts {
+            let (id, key, created, handle) = (
+                a.id.as_str(),
+                login_key(&a.login),
+                sql(a.created),
+                a.handle.to_string(),
+            );
+            let email = a.email.as_ref().map(|e| e.address.as_str());
+            let verified = a.email.as_ref().is_some_and(|e| e.verified);
+            let since = a.email.as_ref().map(|e| sql(e.since));
+            sqlx::query!(
+                "INSERT INTO accounts (id, login, login_key, created, admin, handle, password, locale, email, email_verified, email_since)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                id,
+                a.login,
+                key,
+                created,
+                a.admin,
+                handle,
+                a.password,
+                a.locale,
+                email,
+                verified,
+                since
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            for p in &a.passkeys {
+                self.add_passkey(&a.id, p).await?;
+            }
+            self.set_recovery(&a.id, &a.recovery).await?;
+        }
+        for h in &data.households {
+            let (hid, created) = (h.id.as_str(), sql(h.created));
+            sqlx::query!(
+                "INSERT INTO households (id, name, created) VALUES (?1, ?2, ?3)",
+                hid,
+                h.name,
+                created
+            )
+            .execute(&mut *self.tx)
+            .await?;
+            for m in &h.members {
+                let (acc, role, since) = (m.account.as_str(), role_text(m.role), sql(m.since));
+                sqlx::query!(
+                    "INSERT INTO members (household, account, role, since) VALUES (?1, ?2, ?3, ?4)",
+                    hid,
+                    acc,
+                    role,
+                    since
+                )
+                .execute(&mut *self.tx)
+                .await?;
+            }
+        }
+        for o in &data.rabbits {
+            let (hid, at, by, kid, issued) = (
+                o.household.as_str(),
+                sql(o.claimed),
+                o.claimed_by.as_ref().map(Id::as_str),
+                o.key.id.as_str(),
+                sql(o.key.issued),
+            );
+            sqlx::query!(
+                "INSERT INTO rabbits (mac, household, claimed, claimed_by, key_id, key_secret, key_issued) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                o.mac,
+                hid,
+                at,
+                by,
+                kid,
+                o.key.secret,
+                issued
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        for i in &data.invitations {
+            let (id, hid, by, created, expires) = (
+                i.id.as_str(),
+                i.household.as_ref().map(Id::as_str),
+                i.by.as_str(),
+                sql(i.created),
+                sql(i.expires),
+            );
+            sqlx::query!(
+                "INSERT INTO invitations (id, digest, household, by_account, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                id,
+                i.hash,
+                hid,
+                by,
+                created,
+                expires
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        for s in &data.sessions {
+            let (id, acc, kind, created, seen) = (
+                s.id.as_str(),
+                s.account.as_str(),
+                kind_text(s.kind),
+                sql(s.created),
+                sql(s.seen),
+            );
+            sqlx::query!(
+                "INSERT INTO sessions (id, digest, account, kind, created, seen, ip, agent) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                id,
+                s.hash,
+                acc,
+                kind,
+                created,
+                seen,
+                s.ip,
+                s.agent
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        for t in &data.tokens {
+            let (kind, address) = match &t.purpose {
+                Purpose::Verify { address } => ("verify", Some(address.clone())),
+                Purpose::Recover => ("recover", None),
+            };
+            let (acc, expires) = (t.account.as_str(), sql(t.expires));
+            sqlx::query!(
+                "INSERT INTO tokens (digest, account, purpose, address, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+                t.hash,
+                acc,
+                kind,
+                address,
+                expires
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether an account can still get in once `without` is gone: a
+/// passkey left, or a password where passwords are a way in.
+pub fn way_in(a: &Account, passwords: bool, without: Option<&Id>) -> bool {
+    a.passkeys.iter().any(|p| Some(&p.id) != without) || (passwords && a.password.is_some())
 }
 
 #[cfg(unix)]
@@ -216,62 +1709,4 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn make_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_is_kept_across_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = dir.path().join("state");
-        let store = Store::open(&state).unwrap();
-        let id = store.write(|d| d.create_account("Léa")).unwrap();
-        drop(store);
-        let again = Store::open(&state).unwrap();
-        assert_eq!(
-            again
-                .read(|d| d.account(&id).map(|a| a.login.clone()))
-                .as_deref(),
-            Some("Léa")
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&state), 0o700);
-            assert_eq!(mode(&state.join(FILE)), 0o600);
-        }
-    }
-
-    #[test]
-    fn a_refused_change_leaves_nothing() {
-        let store = Store::memory();
-        store.write(|d| d.create_account("Léa")).unwrap();
-        let refused = store.write(|d| {
-            d.create_account("Tom")?;
-            d.create_account("léa")
-        });
-        assert_eq!(refused, Err(Fail::Refused("login_taken")));
-        assert_eq!(
-            store.read(|d| d.accounts.len()),
-            1,
-            "Tom went with the refusal"
-        );
-    }
-
-    #[test]
-    fn older_shapes_are_brought_up_and_newer_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(FILE), "{}").unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        assert_eq!(store.read(|d| d.version), VERSION);
-        assert!(
-            dir.path().join(format!("{FILE}.v0")).exists(),
-            "the old one is kept"
-        );
-        std::fs::write(dir.path().join(FILE), r#"{"version":99}"#).unwrap();
-        assert!(matches!(Store::open(dir.path()), Err(OpenError::Newer(99))));
-    }
 }

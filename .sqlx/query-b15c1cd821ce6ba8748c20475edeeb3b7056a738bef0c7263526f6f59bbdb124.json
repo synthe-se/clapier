@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT digest FROM recovery_codes WHERE account = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "digest",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "recovery_codes",
+            "name": "digest"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b15c1cd821ce6ba8748c20475edeeb3b7056a738bef0c7263526f6f59bbdb124"
+}

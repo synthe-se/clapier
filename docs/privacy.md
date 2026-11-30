@@ -1,8 +1,11 @@
 # What clapier keeps, where, and for how long
 
 An inventory of the personal data a clapier holds, for the person running
-it and for the people using it. "The state" is `state/clapier.json` in the
-overlay (or `--state`), readable by clapier's user only. Nothing is sent to
+it and for the people using it. "The state" is the SQLite database
+`state/clapier.db` in the overlay (or `--state`), readable by clapier's
+user only; deleting a row there deletes it (no soft deletion), though
+SQLite may keep the bytes in free pages until they are reused, and a
+backup keeps what it held. Nothing is sent to
 any third party; mail goes only through the JMAP server the operator
 configured.
 
@@ -10,10 +13,11 @@ configured.
 |---|---|---|---|
 | **Login** (a name the person chose) | the state | as long as the account | deleting the account |
 | **E-mail address** (optional at home; required hosted, with mail set up) and whether it is verified | the state | as long as the account, or until changed or removed | the account page (change, remove), deleting the account |
+| **An account whose address must be proven and never was** (a hosted clapier): everything it holds | the state, its household's folder | two days from its creation | deleted by the hourly chores, as a deletion would |
 | **Password**, as an Argon2id hash with its salt | the state | until changed, or the account deleted; removed when a recovery replaces it | the account page, deleting the account |
 | **Passkeys**: the public key, credential id, signature counter, backup flags, the name given to it, when added and last used | the state | until removed | the account page, a recovery (removes all), deleting the account |
 | **Recovery codes**, as digests | the state | until used, renewed, or the account deleted | using one, renewing them, deleting the account |
-| **Sessions**: a digest of the cookie's token, when opened and last used, the address and a short user agent it was opened from | the state | 30 days unused or a year at most (pruned at start); a recovery session 15 minutes | signing out, *sign out everywhere*, a new password, a recovery, deleting the account |
+| **Sessions**: a digest of the cookie's token, when opened and last used (to the quarter of an hour), the address and a short user agent it was opened from | the state | 30 days unused or a year at most (pruned at start and every hour); a recovery session 15 minutes | signing out, *sign out everywhere*, a new password, a recovery, deleting the account |
 | **Links sent by mail** (address check, recovery), as digests | the state | until used or expired: 24 hours (address), 30 minutes (recovery) | using it, a newer one of the same kind, deleting the account |
 | **Invitations**, as digests, who made them, when | the state | until used, withdrawn or expired (7 days) | using it, withdrawing it, the maker deleting their account |
 | **Households**: name, members and roles, since when | the state | as long as a member remains | its last member leaving or deleting their account |
@@ -22,7 +26,9 @@ configured.
 | **A household's sounds and firmware images** | `overlay/households/<id>/vl/` | until removed | removing a sound, the household's deletion |
 | **The journal**: the requests rabbits made (address, path, status, size, time) | memory only | the last 200 requests, or until clapier restarts | letting a rabbit go forgets its lines; a restart forgets all |
 | **The fleet**: which MAC was last seen at which IP, its state (uptime, Wi-Fi strength, ears) | memory only | until clapier restarts | a restart |
-| **The audit trail**: sign-ins (and failures), accounts made, passkeys added or removed, recovery used, rabbits claimed, flashed or let go, invitations, membership changes; with the account, the household, the rabbit's MAC and the IP address | `state/audit.jsonl` | a year (pruned at start) | deleting an account removes its id and the addresses from its lines; the action and its date stay |
+| **The audit trail**: sign-ins (and failures), accounts made, passkeys added or removed, recovery used, rabbits claimed, flashed or let go, invitations, membership changes; with the account, the household, the rabbit's MAC and the IP address | the `audit` table of the state | a year (pruned at start and every hour) | deleting an account removes its id and the addresses from its lines, in the same transaction; the action and its date stay |
+| **The rabbits' keys**, whole (the server checks HMACs with them) | the state, and in memory for the lines | as long as the rabbit is owned | letting it go, its household's deletion |
+| **The JSON state of before** (`clapier.json`, `audit.jsonl`), once imported | the state folder, as `*.imported` | until the person running the clapier removes them | by hand: they hold what the database held at import |
 | **Rate limits**: addresses, logins and rabbits that tried recently | memory only | the window (15 minutes to an hour), or a restart | expiry, a restart |
 | **Server logs**: every request's address and path, mail subjects sent or failed (never a body, a link or a token) | wherever the operator sends clapier's output | the operator's choice | the operator's |
 
@@ -37,7 +43,10 @@ they belong to (members, rabbits, names, ear settings, choreographies,
 sounds, firmware images), the journal lines of their rabbits still in
 memory, and the audit lines that name them.
 
-**Not done yet**: retention periods are fixed in the code, not settings;
+**Not done yet**: retention periods (two days for an unproven address,
+a year for the audit trail, 30 days for an unused session) are fixed in
+the code, not settings; deleted rows may linger in SQLite's free pages
+until reused (no `secure_delete`, no `VACUUM` on a schedule);
 the server log is not filtered of addresses; an operator can read the
 state file (it is theirs to keep safe: hosted, encrypt the disk); a
 backup keeps what was deleted after it was made until the backup itself

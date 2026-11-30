@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Accounts**: each person their own rabbit or rabbits, all on one
   clapier. An account belongs to households (as owner or invited member);
   a household owns rabbits; nobody sees or drives another household's
-  rabbits, sounds, images or journal. Kept in `overlay/state/clapier.json`
+  rabbits, sounds, images or journal. Kept in `overlay/state/clapier.db`
   (one file, written atomically, private, versioned with migrations) with
   an audit trail beside it, kept a year. See docs/accounts.md and
   docs/privacy.md.
@@ -38,8 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mail** through JMAP (`--jmap-url`, `--jmap-from`, a token or an app
   password from a file or the environment): address checks, recovery
   links, notices of a new passkey or a changed address, invitations.
+- **Open doors** for a hosted clapier that sends mail: registration
+  open by default, an address proven before claiming, keeping files or
+  inviting, registrations limited per address and in all, a quota per
+  household, accounts never proven forgotten after two days.
 - `--hosted`, `--public-origin`, `--passwords`, `--registration`,
-  `--email`, `--quota-mb`, `--state`, `--recovery-codes-for`.
+  `--email`, `--quota-mb`, `--state`, `--recovery-codes-for`, `--backup`.
 
 - **Wake a rabbit** (`/wake`, from the header and from an empty burrow):
   the web app's front door. From a phone, in six numbered steps, it

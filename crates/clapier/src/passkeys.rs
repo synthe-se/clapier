@@ -159,22 +159,31 @@ impl Passkeys {
         }
     }
 
-    /// Checks a sign-in's answer against the credential `find` returns
-    /// for the user handle and credential id it names.
+    /// The user handle and credential id a sign-in's answer names, to
+    /// look its credential up; nothing is trusted from it yet.
+    pub fn identify(&self, answer: &PublicKeyCredential) -> Option<(Uuid, Vec<u8>)> {
+        self.webauthn
+            .identify_discoverable_authentication(answer)
+            .ok()
+            .map(|(handle, cred)| (handle, cred.to_vec()))
+    }
+
+    /// Checks a sign-in's answer against `key`, the credential its
+    /// identification led to. The ceremony is spent whatever the outcome.
     pub fn finish_sign_in(
         &self,
         id: &str,
         answer: &PublicKeyCredential,
-        find: impl FnOnce(&Uuid, &[u8]) -> Option<Passkey>,
+        key: Option<Passkey>,
     ) -> Result<Finished, &'static str> {
         let Some(Pending::SignIn { state }) = self.take(id) else {
             return Err("ceremony_unknown");
         };
-        let (handle, cred_id) = self
+        let (handle, _) = self
             .webauthn
             .identify_discoverable_authentication(answer)
             .map_err(|_| "passkey_refused")?;
-        let key = find(&handle, cred_id).ok_or("passkey_unknown")?;
+        let key = key.ok_or("passkey_unknown")?;
         self.webauthn
             .finish_discoverable_authentication_v2(answer, state, &key)
             .map(|result| Finished::SignedIn { handle, result })

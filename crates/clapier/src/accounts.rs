@@ -23,8 +23,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
+use clapier_accounts::store::{Db, Fail};
 use clapier_accounts::{
-    Data, Id, PasskeyEntry, Purpose, RECOVERY_SESSION, Role, SESSION_MAX, SessionKind,
+    Id, PasskeyEntry, Purpose, RECOVERY_SESSION, Role, SESSION_MAX, SessionKind, Token,
     audit::Entry, limits::Rule, secret, vet_email, vet_login, vet_password,
 };
 use serde::{Deserialize, Serialize};
@@ -169,10 +170,12 @@ fn clapier_view(app: &AppState, ip: IpAddr) -> ClapierView {
     }
 }
 
-pub fn account_view(d: &Data, id: &Id) -> Option<AccountView> {
-    let a = d.account(id)?;
-    let now = clapier_accounts::now();
-    Some(AccountView {
+pub async fn account_view(d: &mut Db, id: &Id) -> Result<Option<AccountView>, Fail> {
+    let Some(a) = d.account(id).await? else {
+        return Ok(None);
+    };
+    let sessions = d.live_sessions(id).await?;
+    Ok(Some(AccountView {
         id: a.id.clone(),
         login: a.login.clone(),
         admin: a.admin,
@@ -195,130 +198,148 @@ pub fn account_view(d: &Data, id: &Id) -> Option<AccountView> {
             })
             .collect(),
         recovery_left: a.recovery.len(),
-        sessions: d
-            .sessions
-            .iter()
-            .filter(|s| &s.account == id && s.kind == SessionKind::Full && s.alive(now))
-            .count(),
-    })
+        sessions,
+    }))
 }
 
-fn households_view(d: &Data, id: &Id) -> Vec<HouseholdView> {
-    d.households_of(id)
-        .into_iter()
-        .map(|(h, role)| HouseholdView {
-            id: h.id.clone(),
-            name: h.name.clone(),
+async fn households_view(d: &mut Db, id: &Id) -> Result<Vec<HouseholdView>, Fail> {
+    let mut out = Vec::new();
+    for (h, role) in d.households_of(id).await? {
+        let mut members = Vec::new();
+        for m in &h.members {
+            members.push(MemberView {
+                id: m.account.clone(),
+                login: d
+                    .account(&m.account)
+                    .await?
+                    .map(|a| a.login)
+                    .unwrap_or_default(),
+                role: m.role,
+                since: m.since,
+            });
+        }
+        let invitations = if role == Role::Owner {
+            invitations_view(d, Some(&h.id)).await?
+        } else {
+            Vec::new()
+        };
+        out.push(HouseholdView {
+            rabbits: d.rabbits_in(&h.id).await?.len(),
+            id: h.id,
+            name: h.name,
             role,
-            members: h
-                .members
-                .iter()
-                .map(|m| MemberView {
-                    id: m.account.clone(),
-                    login: d
-                        .account(&m.account)
-                        .map(|a| a.login.clone())
-                        .unwrap_or_default(),
-                    role: m.role,
-                    since: m.since,
-                })
-                .collect(),
-            invitations: if role == Role::Owner {
-                invitations_view(d, Some(&h.id))
-            } else {
-                Vec::new()
-            },
-            rabbits: d.rabbits_in(&h.id).len(),
-        })
-        .collect()
+            members,
+            invitations,
+        });
+    }
+    Ok(out)
 }
 
-fn invitations_view(d: &Data, household: Option<&Id>) -> Vec<InvitationView> {
-    let now = clapier_accounts::now();
-    d.invitations
-        .iter()
-        .filter(|i| i.household.as_ref() == household && i.expires > now)
+async fn invitations_view(d: &mut Db, household: Option<&Id>) -> Result<Vec<InvitationView>, Fail> {
+    Ok(d.invitations(household)
+        .await?
+        .into_iter()
         .map(|i| InvitationView {
-            id: i.id.clone(),
+            id: i.id,
             created: i.created,
             expires: i.expires,
         })
-        .collect()
+        .collect())
 }
 
 async fn api_session(
     State(app): State<Arc<AppState>>,
     visitor: Visitor,
     headers: HeaderMap,
-) -> Json<SessionView> {
+) -> Result<Json<SessionView>, ApiError> {
     let clapier = clapier_view(&app, visitor.ip);
     let token = access::session_token(&app, &headers);
-    let view = app.store.read(|d| {
-        if d.accounts.is_empty() {
-            return SessionView {
-                state: "setup",
-                clapier,
-                account: None,
-                households: None,
-                clapier_invitations: None,
-                csrf: None,
-            };
-        }
-        let session = token.as_deref().and_then(|t| d.session(t).map(|s| (t, s)));
-        match session {
-            Some((token, s)) => {
-                let full = s.kind == SessionKind::Full;
-                let admin = d.account(&s.account).is_some_and(|a| a.admin);
-                SessionView {
-                    state: if full { "signed_in" } else { "recovering" },
-                    clapier,
-                    account: account_view(d, &s.account),
-                    households: full.then(|| households_view(d, &s.account)),
-                    clapier_invitations: (full && admin).then(|| invitations_view(d, None)),
-                    csrf: Some(access::csrf_of(token)),
-                }
-            }
-            None => SessionView {
-                state: "signed_out",
-                clapier,
-                account: None,
-                households: None,
-                clapier_invitations: None,
-                csrf: None,
-            },
-        }
-    });
-    Json(view)
+    let mut d = app.store.read().await?;
+    let empty = SessionView {
+        state: "signed_out",
+        clapier,
+        account: None,
+        households: None,
+        clapier_invitations: None,
+        csrf: None,
+    };
+    if d.accounts_empty().await? {
+        return Ok(Json(SessionView {
+            state: "setup",
+            ..empty
+        }));
+    }
+    let session = match token.as_deref() {
+        Some(t) => d.session(t).await?.map(|s| (t, s)),
+        None => None,
+    };
+    let Some((token, s)) = session else {
+        return Ok(Json(empty));
+    };
+    let full = s.kind == SessionKind::Full;
+    let account = account_view(&mut d, &s.account).await?;
+    let admin = account.as_ref().is_some_and(|a| a.admin);
+    let households = if full {
+        Some(households_view(&mut d, &s.account).await?)
+    } else {
+        None
+    };
+    let clapier_invitations = if full && admin {
+        Some(invitations_view(&mut d, None).await?)
+    } else {
+        None
+    };
+    Ok(Json(SessionView {
+        state: if full { "signed_in" } else { "recovering" },
+        account,
+        households,
+        clapier_invitations,
+        csrf: Some(access::csrf_of(token)),
+        ..empty
+    }))
 }
 
 // ── opening a session ──
 
 /// A session opened: its cookie on the answer, and what the page needs.
-fn opened(
+async fn opened(
     app: &AppState,
     account: &Id,
     kind: SessionKind,
     visitor: &Visitor,
     body: serde_json::Value,
 ) -> Result<Response, ApiError> {
-    let ip = visitor.ip.to_string();
-    let agent = visitor.agent.clone();
-    let token = app.store.write(|d| {
-        let (token, _) = d.open_session(account, kind, Some(ip), agent);
-        Ok(token)
-    })?;
+    let mut d = app.store.write().await?;
+    let (token, _) = d
+        .open_session(
+            account,
+            kind,
+            Some(visitor.ip.to_string()),
+            visitor.agent.clone(),
+        )
+        .await?;
+    d.commit().await?;
+    Ok(with_session(app, &token, kind, body))
+}
+
+fn with_session(
+    app: &AppState,
+    token: &str,
+    kind: SessionKind,
+    body: serde_json::Value,
+) -> Response {
     let max_age = match kind {
         SessionKind::Full => SESSION_MAX,
         SessionKind::Recovery => RECOVERY_SESSION,
     };
-    Ok((
+    (
         [(
             header::SET_COOKIE,
-            access::session_cookie(app, &token, max_age),
+            access::session_cookie(app, token, max_age),
         )],
         Json(body),
     )
-        .into_response())
+        .into_response()
 }
 
 fn locale_of(raw: Option<&str>) -> String {
@@ -355,55 +376,70 @@ async fn verify(app: &AppState, password: String, kept: Option<String>) -> bool 
 /// How a new account will get in.
 enum FirstWay {
     Password(String),
-    Passkey(Box<PasskeyEntry>),
+    Passkey(Box<PasskeyEntry>, uuid::Uuid),
 }
 
-/// Everything a new account comes with, in one change: the account, its
-/// way in, its recovery codes, its household (its own, or the one an
-/// invitation opens), its address to check. The very first account also
-/// takes over the rabbits the burrow already knew.
-#[allow(clippy::too_many_arguments)]
-fn new_account(
-    d: &mut Data,
-    login: &str,
-    locale: &str,
+/// What a new account is made with.
+struct NewAccount<'a> {
+    login: &'a str,
+    locale: &'a str,
     way: FirstWay,
-    invitation: Option<&str>,
-    email: Option<&str>,
-    existing: &[String],
-) -> Result<(Id, Vec<String>), &'static str> {
-    let first = d.accounts.is_empty();
-    let id = d.create_account(login)?;
+    invitation: Option<&'a str>,
+    email: Option<&'a str>,
+    /// The burrow's first account: it takes over these rabbits.
+    first: Option<&'a [String]>,
+}
+
+/// Everything a new account comes with, in one transaction: the account,
+/// its way in, its recovery codes, its household (its own, or the one an
+/// invitation opens), its address to check, and for the very first
+/// account the rabbits the burrow already knew. A session is opened in
+/// the same transaction.
+async fn new_account(
+    app: &AppState,
+    n: NewAccount<'_>,
+    visitor: &Visitor,
+) -> Result<(Id, Vec<String>, String), ApiError> {
+    let mut d = app.store.write().await?;
+    if n.first.is_some() && !d.accounts_empty().await? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "already_set_up"));
+    }
+    let id = d.create_account(n.login).await?;
     let (codes, kept) = secret::recovery_codes();
-    let a = d.account_mut(&id).expect("just made");
-    a.locale = locale.to_string();
-    a.recovery = kept;
-    match way {
-        FirstWay::Password(hash) => a.password = Some(hash),
-        FirstWay::Passkey(entry) => a.passkeys.push(*entry),
+    d.set_locale(&id, n.locale).await?;
+    d.set_recovery(&id, &kept).await?;
+    match n.way {
+        FirstWay::Password(hash) => d.set_password(&id, Some(&hash)).await?,
+        FirstWay::Passkey(entry, handle) => {
+            d.set_handle(&id, &handle).await?;
+            d.add_passkey(&id, &entry).await?;
+        }
     }
-    if let Some(address) = email {
-        a.email = Some(clapier_accounts::Email {
-            address: address.to_string(),
-            verified: false,
-            since: clapier_accounts::now(),
-        });
+    if let Some(address) = n.email {
+        d.set_email(&id, Some(address)).await?;
     }
-    let login = a.login.clone();
-    match invitation {
+    let login = vet_login(n.login)?;
+    match n.invitation {
         Some(token) => {
-            d.accept(token, &id, &login)?;
+            d.accept(token, &id, &login).await?;
         }
         None => {
-            let household = d.create_household(&login, &id);
-            if first {
-                for mac in existing {
-                    let _ = d.claim(mac, &household, None);
-                }
+            let household = d.create_household(&login, &id).await?;
+            for mac in n.first.unwrap_or_default() {
+                d.claim(mac, &household, None).await?;
             }
         }
     }
-    Ok((id, codes))
+    let (token, _) = d
+        .open_session(
+            &id,
+            SessionKind::Full,
+            Some(visitor.ip.to_string()),
+            visitor.agent.clone(),
+        )
+        .await?;
+    d.commit().await?;
+    Ok((id, codes, token))
 }
 
 /// The rabbits a burrow already knew before it had accounts: every
@@ -432,8 +468,8 @@ fn known_rabbits(app: &AppState) -> Vec<String> {
 
 /// Whether the first account may be made by this visitor: with the code
 /// printed at start (hosted), or from the home network.
-fn may_set_up(app: &AppState, ip: IpAddr, code: Option<&str>) -> Result<(), ApiError> {
-    if !app.store.read(|d| d.accounts.is_empty()) {
+async fn may_set_up(app: &AppState, ip: IpAddr, code: Option<&str>) -> Result<(), ApiError> {
+    if !app.store.read().await?.accounts_empty().await? {
         return Err(ApiError::new(StatusCode::CONFLICT, "already_set_up"));
     }
     match &app.setup_code {
@@ -452,14 +488,14 @@ fn may_set_up(app: &AppState, ip: IpAddr, code: Option<&str>) -> Result<(), ApiE
 }
 
 /// Whether a new account may be made, and the address it gives.
-fn may_register(
+async fn may_register(
     app: &AppState,
     invitation: Option<&str>,
     email: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
     match invitation {
         Some(token) => {
-            if app.store.read(|d| d.invitation(token).is_none()) {
+            if app.store.read().await?.invitation(token).await?.is_none() {
                 return Err(ApiError::new(StatusCode::NOT_FOUND, "invitation_unknown"));
             }
         }
@@ -484,29 +520,35 @@ fn may_register(
     Ok(email)
 }
 
-/// Sends the link that checks an account's address.
-fn send_verification(app: &AppState, account: &Id) {
+/// Sends the link that checks an account's address, if it has one to
+/// check.
+async fn send_verification(app: &AppState, account: &Id) {
     let Some(origin) = app.public_origin.clone() else {
         return;
     };
     if !app.mail_ready() {
         return;
     }
-    let found = app.store.write(|d| {
-        let a = d.account(account).cloned().ok_or("unknown_account")?;
+    let found = async {
+        let mut d = app.store.write().await?;
+        let a = d.account(account).await?.ok_or("unknown_account")?;
         let email = a
             .email
             .clone()
             .filter(|e| !e.verified)
             .ok_or("nothing_to_verify")?;
-        let token = d.issue_token(
-            account,
-            Purpose::Verify {
-                address: email.address.clone(),
-            },
-        );
-        Ok((a, email, token))
-    });
+        let token = d
+            .issue_token(
+                account,
+                Purpose::Verify {
+                    address: email.address.clone(),
+                },
+            )
+            .await?;
+        d.commit().await?;
+        Ok::<_, Fail>((a, email, token))
+    }
+    .await;
     if let Ok((a, email, token)) = found {
         let url = format!("{origin}/verify#{token}");
         app.send_mail(mail::words::verify(
@@ -518,11 +560,14 @@ fn send_verification(app: &AppState, account: &Id) {
     }
 }
 
-fn notify_passkey(app: &AppState, account: &Id, name: &str) {
+async fn notify_passkey(app: &AppState, account: &Id, name: &str) {
     let Some(origin) = app.public_origin.clone() else {
         return;
     };
-    if let Some(a) = app.store.read(|d| d.account(account).cloned())
+    let Ok(mut d) = app.store.read().await else {
+        return;
+    };
+    if let Ok(Some(a)) = d.account(account).await
         && let Some(email) = a.email.filter(|e| e.verified)
     {
         app.send_mail(mail::words::passkey_added(
@@ -533,6 +578,12 @@ fn notify_passkey(app: &AppState, account: &Id, name: &str) {
             &origin,
         ));
     }
+}
+
+async fn after_creation(app: &AppState, id: &Id, visitor: &Visitor, action: &str) {
+    app.audit(Entry::new(action).account(id).ip(visitor.ip))
+        .await;
+    send_verification(app, id).await;
 }
 
 #[derive(Deserialize)]
@@ -559,7 +610,7 @@ async fn api_setup(
     app.limits
         .take(&format!("register:{}", visitor.ip), REGISTER_IP)
         .map_err(too_many)?;
-    may_set_up(&app, visitor.ip, req.code.as_deref())?;
+    may_set_up(&app, visitor.ip, req.code.as_deref()).await?;
     let login = vet_login(&req.login)?;
     vet_password(&req.password)?;
     let email = match req.email.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -570,33 +621,26 @@ async fn api_setup(
     let hashed = hash(&app, req.password).await?;
     let existing = known_rabbits(&app);
     let locale = locale_of(req.locale.as_deref());
-    let (id, codes) = app.store.write(|d| {
-        if !d.accounts.is_empty() {
-            return Err("already_set_up");
-        }
-        new_account(
-            d,
-            &login,
-            &locale,
-            FirstWay::Password(hashed),
-            None,
-            email.as_deref(),
-            &existing,
-        )
-    })?;
-    after_creation(&app, &id, &visitor, "account.setup");
-    opened(
+    let (id, codes, token) = new_account(
         &app,
-        &id,
-        SessionKind::Full,
+        NewAccount {
+            login: &login,
+            locale: &locale,
+            way: FirstWay::Password(hashed),
+            invitation: None,
+            email: email.as_deref(),
+            first: Some(&existing),
+        },
         &visitor,
-        serde_json::json!({ "recovery_codes": codes }),
     )
-}
-
-fn after_creation(app: &AppState, id: &Id, visitor: &Visitor, action: &str) {
-    app.audit(Entry::new(action).account(id).ip(visitor.ip));
-    send_verification(app, id);
+    .await?;
+    after_creation(&app, &id, &visitor, "account.setup").await;
+    Ok(with_session(
+        &app,
+        &token,
+        SessionKind::Full,
+        serde_json::json!({ "recovery_codes": codes }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -611,6 +655,16 @@ pub struct RegisterRequest {
     locale: Option<String>,
 }
 
+/// Counts a registration against the address and the whole clapier.
+fn registration_limits(app: &AppState, visitor: &Visitor) -> Result<(), ApiError> {
+    app.limits
+        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+        .map_err(too_many)?;
+    app.limits
+        .take("register:all", REGISTER_ALL)
+        .map_err(too_many)
+}
+
 async fn api_register(
     State(app): State<Arc<AppState>>,
     visitor: Visitor,
@@ -619,36 +673,32 @@ async fn api_register(
     if !app.passwords {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "passwords_off"));
     }
-    app.limits
-        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
-        .map_err(too_many)?;
-    app.limits
-        .take("register:all", REGISTER_ALL)
-        .map_err(too_many)?;
-    let email = may_register(&app, req.invitation.as_deref(), req.email.as_deref())?;
+    registration_limits(&app, &visitor)?;
+    let email = may_register(&app, req.invitation.as_deref(), req.email.as_deref()).await?;
     let login = vet_login(&req.login)?;
     vet_password(&req.password)?;
     let hashed = hash(&app, req.password).await?;
     let locale = locale_of(req.locale.as_deref());
-    let (id, codes) = app.store.write(|d| {
-        new_account(
-            d,
-            &login,
-            &locale,
-            FirstWay::Password(hashed),
-            req.invitation.as_deref(),
-            email.as_deref(),
-            &[],
-        )
-    })?;
-    after_creation(&app, &id, &visitor, "account.created");
-    opened(
+    let (id, codes, token) = new_account(
         &app,
-        &id,
-        SessionKind::Full,
+        NewAccount {
+            login: &login,
+            locale: &locale,
+            way: FirstWay::Password(hashed),
+            invitation: req.invitation.as_deref(),
+            email: email.as_deref(),
+            first: None,
+        },
         &visitor,
-        serde_json::json!({ "recovery_codes": codes }),
     )
+    .await?;
+    after_creation(&app, &id, &visitor, "account.created").await;
+    Ok(with_session(
+        &app,
+        &token,
+        SessionKind::Full,
+        serde_json::json!({ "recovery_codes": codes }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -672,10 +722,13 @@ async fn api_sign_in(
     app.limits
         .check(&by_login, SIGNIN_LOGIN)
         .map_err(too_many)?;
-    let found = app.store.read(|d| {
-        d.by_login(req.login.trim())
-            .map(|a| (a.id.clone(), a.password.clone()))
-    });
+    let found = app
+        .store
+        .read()
+        .await?
+        .by_login(&req.login)
+        .await?
+        .map(|a| (a.id, a.password));
     let kept = found.as_ref().and_then(|(_, p)| p.clone());
     if !verify(&app, req.password, kept).await {
         app.limits.hit(&by_login);
@@ -683,12 +736,14 @@ async fn api_sign_in(
         app.audit(match &found {
             Some((id, _)) => entry.account(id),
             None => entry,
-        });
+        })
+        .await;
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "signin_wrong"));
     }
     let (id, _) = found.expect("verified");
     app.limits.clear(&by_login);
-    app.audit(Entry::new("signin.ok").account(&id).ip(visitor.ip));
+    app.audit(Entry::new("signin.ok").account(&id).ip(visitor.ip))
+        .await;
     opened(
         &app,
         &id,
@@ -696,6 +751,7 @@ async fn api_sign_in(
         &visitor,
         serde_json::json!({}),
     )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -717,41 +773,56 @@ async fn api_sign_in_code(
     app.limits
         .check(&by_login, SIGNIN_LOGIN)
         .map_err(too_many)?;
-    let id = app
-        .store
-        .read(|d| d.by_login(req.login.trim()).map(|a| a.id.clone()));
+    let mut d = app.store.write().await?;
+    let id = d.by_login(&req.login).await?.map(|a| a.id);
     let taken = match &id {
-        Some(id) => app
-            .store
-            .write(|d| Ok(d.take_recovery_code(id, &req.code)))
-            .unwrap_or(false),
+        Some(id) => d.take_recovery_code(id, &req.code).await?,
         None => false,
     };
-    if !taken {
+    let opened = match (&id, taken) {
+        (Some(id), true) => Some(
+            d.open_session(
+                id,
+                SessionKind::Recovery,
+                Some(visitor.ip.to_string()),
+                visitor.agent.clone(),
+            )
+            .await?
+            .0,
+        ),
+        _ => None,
+    };
+    d.commit().await?;
+    let (Some(id), Some(token)) = (id, opened) else {
         app.limits.hit(&by_login);
-        app.audit(Entry::new("recovery.code_failed").ip(visitor.ip));
+        app.audit(Entry::new("recovery.code_failed").ip(visitor.ip))
+            .await;
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "code_wrong"));
-    }
-    let id = id.expect("taken");
+    };
     app.limits.clear(&by_login);
-    app.audit(Entry::new("recovery.code_used").account(&id).ip(visitor.ip));
-    opened(
+    app.audit(Entry::new("recovery.code_used").account(&id).ip(visitor.ip))
+        .await;
+    Ok(with_session(
         &app,
-        &id,
+        &token,
         SessionKind::Recovery,
-        &visitor,
         serde_json::json!({}),
-    )
+    ))
 }
 
 async fn api_sign_out(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(token) = access::session_token(&app, &headers) {
-        let _ = app.store.write(|d| {
-            if let Some(id) = d.session(&token).map(|s| s.id.clone()) {
-                d.close_session(&id);
+        let closed = async {
+            let mut d = app.store.write().await?;
+            if let Some(s) = d.session(&token).await? {
+                d.close_session(&s.id).await?;
             }
-            Ok(())
-        });
+            d.commit().await
+        }
+        .await;
+        if closed.is_err() {
+            tracing::warn!("a session was not closed");
+        }
     }
     (
         [(header::SET_COOKIE, access::closing_cookie(&app))],
@@ -764,15 +835,15 @@ async fn api_sign_out_everywhere(
     State(app): State<Arc<AppState>>,
     me: Signed,
 ) -> Result<Response, ApiError> {
-    app.store.write(|d| {
-        d.close_sessions(&me.account.id, None);
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.close_sessions(&me.account.id, None).await?;
+    d.commit().await?;
     app.audit(
         Entry::new("signout.everywhere")
             .account(&me.account.id)
             .ip(me.ip),
-    );
+    )
+    .await;
     Ok((
         [(header::SET_COOKIE, access::closing_cookie(&app))],
         StatusCode::NO_CONTENT,
@@ -788,7 +859,8 @@ pub struct PasswordRequest {
 }
 
 /// Sets or changes the password. Signed in with one already, the
-/// current one is asked; in a recovery session it is the new way in.
+/// current one is asked; in a recovery session it is the new way in,
+/// and replaces the passkeys.
 async fn api_password(
     State(app): State<Arc<AppState>>,
     me: Recovering,
@@ -814,16 +886,28 @@ async fn api_password(
         }
     }
     let hashed = hash(&app, req.password).await?;
-    app.store.write(|d| {
-        let a = d.account_mut(&me.account.id).ok_or("unknown_account")?;
-        a.password = Some(hashed);
-        if recovering {
-            a.passkeys.clear();
-        }
+    let mut d = app.store.write().await?;
+    d.set_password(&me.account.id, Some(&hashed)).await?;
+    let token = if recovering {
+        // a recovery done: the old passkeys go, every session ends, a full one opens
+        d.replace_passkeys(&me.account.id, None).await?;
+        d.close_sessions(&me.account.id, None).await?;
+        Some(
+            d.open_session(
+                &me.account.id,
+                SessionKind::Full,
+                Some(me.ip.to_string()),
+                None,
+            )
+            .await?
+            .0,
+        )
+    } else {
         // a new password ends the other sessions
-        d.close_sessions(&me.account.id, Some(&me.session));
-        Ok(())
-    })?;
+        d.close_sessions(&me.account.id, Some(&me.session)).await?;
+        None
+    };
+    d.commit().await?;
     app.audit(
         Entry::new(if recovering {
             "recovery.completed"
@@ -832,30 +916,12 @@ async fn api_password(
         })
         .account(&me.account.id)
         .ip(me.ip),
-    );
-    if recovering {
-        return reopen(&app, &me);
-    }
-    Ok(StatusCode::NO_CONTENT.into_response())
-}
-
-/// A recovery done: the recovery session gives way to a full one.
-fn reopen(app: &AppState, me: &Recovering) -> Result<Response, ApiError> {
-    let visitor = Visitor {
-        ip: me.ip,
-        agent: None,
-    };
-    app.store.write(|d| {
-        d.close_sessions(&me.account.id, None);
-        Ok(())
-    })?;
-    opened(
-        app,
-        &me.account.id,
-        SessionKind::Full,
-        &visitor,
-        serde_json::json!({}),
     )
+    .await;
+    Ok(match token {
+        Some(token) => with_session(&app, &token, SessionKind::Full, serde_json::json!({})),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -868,13 +934,10 @@ async fn api_locale(
     me: Signed,
     Json(req): Json<LocaleRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let locale = locale_of(Some(&req.locale));
-    app.store.write(|d| {
-        d.account_mut(&me.account.id)
-            .ok_or("unknown_account")?
-            .locale = locale;
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.set_locale(&me.account.id, &locale_of(Some(&req.locale)))
+        .await?;
+    d.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -884,17 +947,15 @@ async fn api_recovery_codes(
     me: Signed,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let (codes, kept) = secret::recovery_codes();
-    app.store.write(|d| {
-        d.account_mut(&me.account.id)
-            .ok_or("unknown_account")?
-            .recovery = kept;
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.set_recovery(&me.account.id, &kept).await?;
+    d.commit().await?;
     app.audit(
         Entry::new("recovery.codes_renewed")
             .account(&me.account.id)
             .ip(me.ip),
-    );
+    )
+    .await;
     Ok(Json(serde_json::json!({ "recovery_codes": codes })))
 }
 
@@ -929,23 +990,18 @@ async fn api_email(
     let old = me.account.email.clone();
     if old.as_ref().map(|e| e.address.as_str()) == address.as_deref() {
         // the same address again: the link again, if it is not proven yet
-        send_verification(&app, &me.account.id);
+        send_verification(&app, &me.account.id).await;
         return Ok(StatusCode::ACCEPTED);
     }
-    app.store.write(|d| {
-        let a = d.account_mut(&me.account.id).ok_or("unknown_account")?;
-        a.email = address.clone().map(|address| clapier_accounts::Email {
-            address,
-            verified: false,
-            since: clapier_accounts::now(),
-        });
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.set_email(&me.account.id, address.as_deref()).await?;
+    d.commit().await?;
     app.audit(
         Entry::new("email.changed")
             .account(&me.account.id)
             .ip(me.ip),
-    );
+    )
+    .await;
     if let Some(old) = old.filter(|e| e.verified) {
         let new = address.clone().unwrap_or_else(|| "—".to_string());
         app.send_mail(mail::words::address_changed(
@@ -955,7 +1011,7 @@ async fn api_email(
             &new,
         ));
     }
-    send_verification(&app, &me.account.id);
+    send_verification(&app, &me.account.id).await;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -973,19 +1029,27 @@ async fn api_verify(
     app.limits
         .take(&format!("verify:{}", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
-    let id = app.store.write(|d| {
-        let t = d.take_token(&req.token).ok_or("link_unknown")?;
-        let Purpose::Verify { address } = t.purpose else {
-            return Err("link_unknown");
-        };
-        let a = d.account_mut(&t.account).ok_or("link_unknown")?;
-        match a.email.as_mut() {
-            Some(e) if e.address == address => e.verified = true,
-            _ => return Err("link_unknown"),
-        }
-        Ok(t.account)
-    })?;
-    app.audit(Entry::new("email.verified").account(&id).ip(visitor.ip));
+    let mut d = app.store.write().await?;
+    let t = d.take_token(&req.token).await?;
+    // the link is spent whatever comes next
+    d.commit().await?;
+    let Some(Token {
+        account,
+        purpose: Purpose::Verify { address },
+        ..
+    }) = t
+    else {
+        return Err("link_unknown".into());
+    };
+    let mut d = app.store.write().await?;
+    d.verify_email(&account, &address).await?;
+    d.commit().await?;
+    app.audit(
+        Entry::new("email.verified")
+            .account(&account)
+            .ip(visitor.ip),
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1016,17 +1080,23 @@ async fn api_recover(
         return Ok(StatusCode::ACCEPTED);
     }
     let origin = app.public_origin.clone().unwrap_or_default();
-    let found = app.store.write(|d| {
-        let a = d.by_email(&address).cloned().ok_or("none")?;
-        let token = d.issue_token(&a.id, Purpose::Recover);
-        Ok((a, token))
-    });
-    if let Ok((a, token)) = found {
+    let found = async {
+        let mut d = app.store.write().await?;
+        let Some(a) = d.by_email(&address).await? else {
+            return Ok::<_, Fail>(None);
+        };
+        let token = d.issue_token(&a.id, Purpose::Recover).await?;
+        d.commit().await?;
+        Ok(Some((a, token)))
+    }
+    .await;
+    if let Ok(Some((a, token))) = found {
         app.audit(
             Entry::new("recovery.link_sent")
                 .account(&a.id)
                 .ip(visitor.ip),
-        );
+        )
+        .await;
         let to = a
             .email
             .as_ref()
@@ -1050,21 +1120,37 @@ async fn api_recover_open(
     app.limits
         .take(&format!("recover-ip:{}", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
-    let id = app.store.write(|d| {
-        let t = d.take_token(&req.token).ok_or("link_unknown")?;
-        if t.purpose != Purpose::Recover {
-            return Err("link_unknown");
-        }
-        Ok(t.account)
-    })?;
-    app.audit(Entry::new("recovery.link_used").account(&id).ip(visitor.ip));
-    opened(
-        &app,
-        &id,
-        SessionKind::Recovery,
-        &visitor,
-        serde_json::json!({}),
+    let mut d = app.store.write().await?;
+    let t = d.take_token(&req.token).await?;
+    let token = match &t {
+        Some(t) if t.purpose == Purpose::Recover => Some(
+            d.open_session(
+                &t.account,
+                SessionKind::Recovery,
+                Some(visitor.ip.to_string()),
+                visitor.agent.clone(),
+            )
+            .await?
+            .0,
+        ),
+        _ => None,
+    };
+    d.commit().await?;
+    let (Some(t), Some(token)) = (t, token) else {
+        return Err("link_unknown".into());
+    };
+    app.audit(
+        Entry::new("recovery.link_used")
+            .account(&t.account)
+            .ip(visitor.ip),
     )
+    .await;
+    Ok(with_session(
+        &app,
+        &token,
+        SessionKind::Recovery,
+        serde_json::json!({}),
+    ))
 }
 
 // ── passkeys ──
@@ -1104,43 +1190,39 @@ async fn api_register_start(
 ) -> Result<Json<Ceremony<webauthn_rs::prelude::CreationChallengeResponse>>, ApiError> {
     let pk = passkeys(&app)?;
     let locale = locale_of(req.locale.as_deref());
-    let (handle, login, exclude, why) = match req.why.as_str() {
-        "setup" | "register" => {
+    let login = vet_login(req.login.as_deref().unwrap_or_default())?;
+    let why = match req.why.as_str() {
+        "setup" => {
             app.limits
                 .take(&format!("register:{}", visitor.ip), REGISTER_IP)
                 .map_err(too_many)?;
-            let login = vet_login(req.login.as_deref().unwrap_or_default())?;
-            if app.store.read(|d| d.by_login(&login).is_some()) {
-                return Err(ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "login_taken",
-                ));
+            may_set_up(&app, visitor.ip, req.code.as_deref()).await?;
+            Why::Setup {
+                login: login.clone(),
+                locale,
             }
-            let why = if req.why == "setup" {
-                may_set_up(&app, visitor.ip, req.code.as_deref())?;
-                Why::Setup {
-                    login: login.clone(),
-                    locale,
-                }
-            } else {
-                app.limits
-                    .take("register:all", REGISTER_ALL)
-                    .map_err(too_many)?;
-                let email = may_register(&app, req.invitation.as_deref(), req.email.as_deref())?;
-                Why::Register {
-                    login: login.clone(),
-                    locale,
-                    invitation: req.invitation.clone(),
-                    email,
-                }
-            };
-            let handle = uuid::Builder::from_random_bytes(secret::random::<16>()).into_uuid();
-            (handle, login, Vec::new(), why)
+        }
+        "register" => {
+            registration_limits(&app, &visitor)?;
+            let email = may_register(&app, req.invitation.as_deref(), req.email.as_deref()).await?;
+            Why::Register {
+                login: login.clone(),
+                locale,
+                invitation: req.invitation.clone(),
+                email,
+            }
         }
         _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "passkey_why")),
     };
+    if app.store.read().await?.by_login(&login).await?.is_some() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "login_taken",
+        ));
+    }
+    let handle = uuid::Builder::from_random_bytes(secret::random::<16>()).into_uuid();
     let (ceremony, options) = pk
-        .start_register(handle, &login, exclude, why)
+        .start_register(handle, &login, Vec::new(), why)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "passkey_failed"))?;
     Ok(Json(Ceremony { ceremony, options }))
 }
@@ -1233,30 +1315,26 @@ async fn api_register_finish(
     match why {
         Why::Setup { login, locale } => {
             let existing = known_rabbits(&app);
-            let (id, codes) = app.store.write(|d| {
-                if !d.accounts.is_empty() {
-                    return Err("already_set_up");
-                }
-                let (id, codes) = new_account(
-                    d,
-                    &login,
-                    &locale,
-                    FirstWay::Passkey(Box::new(entry)),
-                    None,
-                    None,
-                    &existing,
-                )?;
-                d.account_mut(&id).expect("made").handle = handle;
-                Ok((id, codes))
-            })?;
-            after_creation(&app, &id, &visitor, "account.setup");
-            opened(
+            let (id, codes, token) = new_account(
                 &app,
-                &id,
-                SessionKind::Full,
+                NewAccount {
+                    login: &login,
+                    locale: &locale,
+                    way: FirstWay::Passkey(Box::new(entry), handle),
+                    invitation: None,
+                    email: None,
+                    first: Some(&existing),
+                },
                 &visitor,
-                serde_json::json!({ "recovery_codes": codes }),
             )
+            .await?;
+            after_creation(&app, &id, &visitor, "account.setup").await;
+            Ok(with_session(
+                &app,
+                &token,
+                SessionKind::Full,
+                serde_json::json!({ "recovery_codes": codes }),
+            ))
         }
         Why::Register {
             login,
@@ -1264,79 +1342,68 @@ async fn api_register_finish(
             invitation,
             email,
         } => {
-            let (id, codes) = app.store.write(|d| {
-                if d.passkey_taken(entry.key.cred_id()) {
-                    return Err("passkey_taken");
-                }
-                let (id, codes) = new_account(
-                    d,
-                    &login,
-                    &locale,
-                    FirstWay::Passkey(Box::new(entry)),
-                    invitation.as_deref(),
-                    email.as_deref(),
-                    &[],
-                )?;
-                d.account_mut(&id).expect("made").handle = handle;
-                Ok((id, codes))
-            })?;
-            after_creation(&app, &id, &visitor, "account.created");
-            opened(
+            let (id, codes, token) = new_account(
                 &app,
-                &id,
-                SessionKind::Full,
+                NewAccount {
+                    login: &login,
+                    locale: &locale,
+                    way: FirstWay::Passkey(Box::new(entry), handle),
+                    invitation: invitation.as_deref(),
+                    email: email.as_deref(),
+                    first: None,
+                },
                 &visitor,
-                serde_json::json!({ "recovery_codes": codes }),
             )
+            .await?;
+            after_creation(&app, &id, &visitor, "account.created").await;
+            Ok(with_session(
+                &app,
+                &token,
+                SessionKind::Full,
+                serde_json::json!({ "recovery_codes": codes }),
+            ))
         }
         Why::Add { account } => {
-            app.store.write(|d| {
-                if d.passkey_taken(entry.key.cred_id()) {
-                    return Err("passkey_taken");
-                }
-                d.account_mut(&account)
-                    .ok_or("unknown_account")?
-                    .passkeys
-                    .push(entry);
-                Ok(())
-            })?;
-            app.audit(Entry::new("passkey.added").account(&account).ip(visitor.ip));
-            notify_passkey(&app, &account, &name);
+            let mut d = app.store.write().await?;
+            d.add_passkey(&account, &entry).await?;
+            d.commit().await?;
+            app.audit(Entry::new("passkey.added").account(&account).ip(visitor.ip))
+                .await;
+            notify_passkey(&app, &account, &name).await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         Why::Recover { account, session } => {
-            app.store.write(|d| {
-                // the session that started it must still be the one
-                if !d.sessions.iter().any(|s| s.id == session) {
-                    return Err("signed_out");
-                }
-                if d.accounts
-                    .iter()
-                    .filter(|a| a.id != account)
-                    .flat_map(|a| &a.passkeys)
-                    .any(|p| p.key.cred_id() == entry.key.cred_id())
-                {
-                    return Err("passkey_taken");
-                }
-                let a = d.account_mut(&account).ok_or("unknown_account")?;
-                // whoever lost the old ones may not be the only one holding them
-                a.passkeys = vec![entry];
-                d.close_sessions(&account, None);
-                Ok(())
-            })?;
+            let mut d = app.store.write().await?;
+            // the recovery session that started it must still be open
+            let still: Option<Id> = d.live_session_of(&session).await?;
+            if still.as_ref() != Some(&account) {
+                return Err(ApiError::new(StatusCode::UNAUTHORIZED, "signed_out"));
+            }
+            // whoever lost the old ones may not be the only one holding them
+            d.replace_passkeys(&account, Some(&entry)).await?;
+            d.close_sessions(&account, None).await?;
+            let (token, _) = d
+                .open_session(
+                    &account,
+                    SessionKind::Full,
+                    Some(visitor.ip.to_string()),
+                    visitor.agent.clone(),
+                )
+                .await?;
+            d.commit().await?;
             app.audit(
                 Entry::new("recovery.completed")
                     .account(&account)
                     .ip(visitor.ip),
-            );
-            notify_passkey(&app, &account, &name);
-            opened(
-                &app,
-                &account,
-                SessionKind::Full,
-                &visitor,
-                serde_json::json!({}),
             )
+            .await;
+            notify_passkey(&app, &account, &name).await;
+            Ok(with_session(
+                &app,
+                &token,
+                SessionKind::Full,
+                serde_json::json!({}),
+            ))
         }
     }
 }
@@ -1367,45 +1434,55 @@ async fn api_sign_in_finish(
     Json(req): Json<SignInFinish>,
 ) -> Result<Response, ApiError> {
     let pk = passkeys(&app)?;
-    let finished = pk.finish_sign_in(&req.ceremony, &req.credential, |handle, cred| {
-        app.store.read(|d| {
-            d.by_handle(handle)?
-                .passkeys
-                .iter()
-                .find(|p| p.key.cred_id().as_slice() == cred)
-                .map(|p| p.key.clone())
-        })
-    });
-    let Ok(Finished::SignedIn { handle, result }) = finished else {
-        app.audit(Entry::new("signin.failed").ip(visitor.ip));
-        let code = finished.err().unwrap_or("passkey_refused");
+    // the credential the answer names, looked up before anything is trusted
+    let found = match pk.identify(&req.credential) {
+        Some((handle, cred)) => app
+            .store
+            .read()
+            .await?
+            .by_handle(&handle)
+            .await?
+            .and_then(|a| {
+                let entry = a
+                    .passkeys
+                    .into_iter()
+                    .find(|p| p.key.cred_id().as_slice() == cred)?;
+                Some((a.id, entry))
+            }),
+        None => None,
+    };
+    let finished = pk.finish_sign_in(
+        &req.ceremony,
+        &req.credential,
+        found.as_ref().map(|(_, e)| e.key.clone()),
+    );
+    let (Ok(Finished::SignedIn { result, .. }), Some((id, mut entry))) = (&finished, found) else {
+        app.audit(Entry::new("signin.failed").ip(visitor.ip)).await;
+        let code = finished.err().unwrap_or("passkey_unknown");
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, code));
     };
-    let id = app.store.write(|d| {
-        let a = d
-            .accounts
-            .iter_mut()
-            .find(|a| a.handle == handle)
-            .ok_or("passkey_unknown")?;
-        if let Some(p) = a
-            .passkeys
-            .iter_mut()
-            .find(|p| p.key.cred_id() == result.cred_id())
-        {
-            // the counter and backup flags as the authenticator now says
-            p.key.update_credential(&result);
-            p.used = Some(clapier_accounts::now());
-        }
-        Ok(a.id.clone())
-    })?;
-    app.audit(Entry::new("signin.ok").account(&id).ip(visitor.ip));
-    opened(
+    // the counter and backup flags as the authenticator now says
+    entry.key.update_credential(result);
+    entry.used = Some(clapier_accounts::now());
+    let mut d = app.store.write().await?;
+    d.update_passkey(&id, &entry).await?;
+    let (token, _) = d
+        .open_session(
+            &id,
+            SessionKind::Full,
+            Some(visitor.ip.to_string()),
+            visitor.agent.clone(),
+        )
+        .await?;
+    d.commit().await?;
+    app.audit(Entry::new("signin.ok").account(&id).ip(visitor.ip))
+        .await;
+    Ok(with_session(
         &app,
-        &id,
+        &token,
         SessionKind::Full,
-        &visitor,
         serde_json::json!({}),
-    )
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1421,16 +1498,10 @@ async fn api_passkey_rename(
 ) -> Result<StatusCode, ApiError> {
     let id =
         Id::parse(&id).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "passkey_unknown"))?;
-    let name = passkey_name(Some(&req.name));
-    app.store.write(|d| {
-        let a = d.account_mut(&me.account.id).ok_or("unknown_account")?;
-        a.passkeys
-            .iter_mut()
-            .find(|p| p.id == id)
-            .ok_or("passkey_unknown")?
-            .name = name;
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.rename_passkey(&me.account.id, &id, &passkey_name(Some(&req.name)))
+        .await?;
+    d.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1442,27 +1513,14 @@ async fn api_passkey_remove(
 ) -> Result<StatusCode, ApiError> {
     let id =
         Id::parse(&id).ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "passkey_unknown"))?;
-    let passwords = app.passwords;
-    app.store.write(|d| {
-        if !d
-            .account(&me.account.id)
-            .is_some_and(|a| a.passkeys.iter().any(|p| p.id == id))
-        {
-            return Err("passkey_unknown");
-        }
-        if !d.has_way_in(&me.account.id, passwords, Some(&id)) {
-            return Err("last_way_in");
-        }
-        d.account_mut(&me.account.id)
-            .expect("found")
-            .passkeys
-            .retain(|p| p.id != id);
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.remove_passkey(&me.account.id, &id, app.passwords).await?;
+    d.commit().await?;
     app.audit(
         Entry::new("passkey.removed")
             .account(&me.account.id)
             .ip(me.ip),
-    );
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM members WHERE household = ?1 AND account = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "825b4299c1de7739e6cb6c63b1d310a6ca792c87c4268ae5bf4af2da20b4ab6d"
+}

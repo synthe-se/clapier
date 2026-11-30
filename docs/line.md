@@ -142,7 +142,7 @@ rabbit knows it talks to the server that gave it its key.
 
 - **The key.** The accounts' rabbit key (`docs/accounts.md`): 32
   random bytes issued when a household claims the rabbit
-  (`Data::claim`), destroyed when it is let go, kept in
+  (`Db::claim`), destroyed when it is let go, kept in
   `state/clapier.json`. clapier hands it to the rabbit in a KEY frame,
   over the line that just proved the claim; the rabbit keeps it in its
   settings sector (offset 0xE00, 40 bytes: `TER1`, a mark of the

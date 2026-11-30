@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT NOT EXISTS (SELECT 1 FROM accounts) AS \"empty!: bool\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "empty!: bool",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "df809b1241b191a0d3663df8fc586efe84d1b667da754da2cc0a636f719ca1d3"
+}

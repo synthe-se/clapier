@@ -17,7 +17,7 @@ const MAC: &str = "0019db9c2815";
 const MAC_BYTES: [u8; 6] = [0x00, 0x19, 0xdb, 0x9c, 0x28, 0x15];
 
 async fn serve(overlay: std::path::PathBuf) -> (Arc<AppState>, SocketAddr) {
-    let app = AppState::new(None, Some(overlay), None, None);
+    let app = AppState::new(None, Some(overlay), None, None).await;
     tokio::spawn(clapier::line::follow(app.clone()));
     let router = clapier::router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -133,20 +133,18 @@ impl Rabbit {
     }
 }
 
-fn claim(app: &AppState) {
-    app.store
-        .write(|d| {
-            let lea = d.create_account("lea")?;
-            let home = d.create_household("lea", &lea);
-            d.claim(MAC, &home, Some(&lea)).map(|_| ())
-        })
-        .unwrap();
+async fn claim(app: &AppState) {
+    let mut d = app.store.write().await.unwrap();
+    let lea = d.create_account("lea").await.unwrap();
+    let home = d.create_household("lea", &lea).await.unwrap();
+    d.claim(MAC, &home, Some(&lea)).await.unwrap();
+    d.commit().await.unwrap();
 }
 
 fn stored_key(app: &AppState) -> Key {
     app.store
-        .read(|d| d.rabbit_key(MAC).map(|k| k.secret.clone()))
-        .and_then(|h| Key::from_hex(&h))
+        .rabbit_key(MAC)
+        .and_then(|k| Key::from_hex(&k.secret))
         .unwrap()
 }
 
@@ -172,7 +170,7 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     until("the line up", || app.line.hub.is_up(MAC)).await;
 
     // Claimed: its key, over the line that is up.
-    claim(&app);
+    claim(&app).await;
     let k = stored_key(&app);
     clapier::line::hand_key(&app, MAC);
     let key = r.recv().await.unwrap();
@@ -244,7 +242,7 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
 async fn a_rabbit_with_a_key_this_clapier_lost_takes_only_a_claim() {
     let overlay = tempfile::tempdir().unwrap();
     let (app, addr) = serve(overlay.path().to_path_buf()).await;
-    claim(&app);
+    claim(&app).await;
     // It holds another key (claimed elsewhere, or before a release).
     let mut r = Rabbit::call(addr, Some(&Key::generate()), [1; 8])
         .await
@@ -322,13 +320,15 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
 async fn a_rabbit_let_go_while_away_forgets_its_key_at_its_next_call() {
     let overlay = tempfile::tempdir().unwrap();
     let (app, addr) = serve(overlay.path().to_path_buf()).await;
-    claim(&app);
+    claim(&app).await;
     let k = stored_key(&app);
     // let go with no line up: its key is kept aside, the rabbit is
     // nobody's at once
     clapier::line::before_release(&app, MAC).await;
-    app.store.write(|d| Ok(d.release(MAC).is_some())).unwrap();
-    assert!(app.store.read(|d| d.rabbit_key(MAC).is_none()));
+    let mut d = app.store.write().await.unwrap();
+    assert!(d.release(MAC).await.unwrap().is_some());
+    d.commit().await.unwrap();
+    assert!(app.store.rabbit_key(MAC).is_none());
     // it calls with the old key: a keyed line, and at once `unpair`
     let mut r = Rabbit::call(addr, Some(&k), [9; 8]).await.unwrap();
     let order = r.recv().await.unwrap();
@@ -351,7 +351,7 @@ async fn the_bytecode_carries_its_signature() {
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("garenne.bin");
     std::fs::write(&bin, b"amber garenne").unwrap();
-    let app = AppState::new(None, Some(dir.path().to_path_buf()), None, Some(bin));
+    let app = AppState::new(None, Some(dir.path().to_path_buf()), None, Some(bin)).await;
     let router = clapier::router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -474,7 +474,7 @@ async fn tls_call(addr: SocketAddr, pin: String) -> Result<String, String> {
 #[tokio::test]
 async fn the_line_over_tls_is_reached_by_its_pin_and_by_nothing_else() {
     let overlay = tempfile::tempdir().unwrap();
-    let app = AppState::new(None, Some(overlay.path().to_path_buf()), None, None);
+    let app = AppState::new(None, Some(overlay.path().to_path_buf()), None, None).await;
     tokio::spawn(clapier::line::follow(app.clone()));
     let config = clapier::line_tls::server_config(&app.line.keys.line).unwrap();
     let listener = clapier::line_tls::TlsListener::bind("127.0.0.1:0".parse().unwrap(), config)

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM sessions WHERE (kind = 'full' AND (created + ?2 <= ?1 OR seen + ?3 <= ?1)) OR (kind = 'recovery' AND created + ?4 <= ?1)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": []
+  },
+  "hash": "941ccde4e62921cc08117b283710032ab126f52b5f2079a4682df3f41f24340c"
+}

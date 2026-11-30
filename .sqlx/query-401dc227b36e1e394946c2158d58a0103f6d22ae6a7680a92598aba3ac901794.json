@@ -1,0 +1,28 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"members!: i64\", coalesce(sum(role = 'owner'), 0) AS \"owners!: i64\"\n               FROM members WHERE household = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "members!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      },
+      {
+        "name": "owners!: i64",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "401dc227b36e1e394946c2158d58a0103f6d22ae6a7680a92598aba3ac901794"
+}

@@ -52,12 +52,11 @@ async fn api_rename(
     Json(req): Json<RenameRequest>,
 ) -> Result<StatusCode, ApiError> {
     let id = household_id(&id)?;
-    me.owner_of(&app, &id)?;
+    me.owner_of(&app, &id).await?;
     let name = vet_household_name(&req.name)?;
-    app.store.write(|d| {
-        d.household_mut(&id).ok_or("unknown_household")?.name = name;
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.rename_household(&id, &name).await?;
+    d.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -81,12 +80,14 @@ pub struct Invited {
     mailed: bool,
 }
 
-fn invite(
+async fn invite(
     app: &AppState,
     me: &Signed,
     household: Option<&Id>,
     req: InviteRequest,
 ) -> Result<Invited, ApiError> {
+    // an open clapier's doors: invitations (and their mail) from a proven address
+    me.verified(app)?;
     app.limits
         .take(&format!("invite:{}", me.account.id), INVITE)
         .map_err(too_many)?;
@@ -95,21 +96,22 @@ fn invite(
         Some(_) => return Err(ApiError::new(StatusCode::CONFLICT, "no_mail")),
         None => None,
     };
-    let (token, id, expires, name) = app.store.write(|d| {
-        let name = household
-            .and_then(|h| d.household(h))
-            .map(|h| h.name.clone())
-            .unwrap_or_else(|| "Clapier".into());
-        let (token, i) = d.invite(household, &me.account.id);
-        Ok((token, i.id.clone(), i.expires, name))
-    })?;
+    let mut d = app.store.write().await?;
+    let name = match household {
+        Some(h) => d.household(h).await?.map(|h| h.name),
+        None => None,
+    }
+    .unwrap_or_else(|| "Clapier".into());
+    let (token, i) = d.invite(household, &me.account.id).await?;
+    d.commit().await?;
+    let (id, expires) = (i.id, i.expires);
     let mut entry = Entry::new("invitation.created")
         .account(&me.account.id)
         .ip(me.ip);
     if let Some(h) = household {
         entry = entry.household(h);
     }
-    app.audit(entry);
+    app.audit(entry).await;
     if let (Some(to), Some(origin)) = (&email, &app.public_origin) {
         let locale = req.locale.as_deref().unwrap_or(&me.account.locale);
         let url = format!("{origin}/join#{token}");
@@ -136,13 +138,10 @@ async fn api_invite(
     body: Option<Json<InviteRequest>>,
 ) -> Result<Json<Invited>, ApiError> {
     let id = household_id(&id)?;
-    me.owner_of(&app, &id)?;
-    Ok(Json(invite(
-        &app,
-        &me,
-        Some(&id),
-        body.map(|b| b.0).unwrap_or_default(),
-    )?))
+    me.owner_of(&app, &id).await?;
+    Ok(Json(
+        invite(&app, &me, Some(&id), body.map(|b| b.0).unwrap_or_default()).await?,
+    ))
 }
 
 async fn api_revoke(
@@ -151,18 +150,12 @@ async fn api_revoke(
     Path((id, inv)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let id = household_id(&id)?;
-    me.owner_of(&app, &id)?;
+    me.owner_of(&app, &id).await?;
     let inv = Id::parse(&inv)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "invitation_unknown"))?;
-    app.store.write(|d| {
-        let before = d.invitations.len();
-        d.invitations
-            .retain(|i| !(i.id == inv && i.household.as_ref() == Some(&id)));
-        if d.invitations.len() == before {
-            return Err("invitation_unknown");
-        }
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.revoke(&inv, Some(&id)).await?;
+    d.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -178,16 +171,19 @@ async fn api_role(
     Json(req): Json<RoleRequest>,
 ) -> Result<StatusCode, ApiError> {
     let id = household_id(&id)?;
-    me.owner_of(&app, &id)?;
+    me.owner_of(&app, &id).await?;
     let account = Id::parse(&account)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_member"))?;
-    app.store.write(|d| d.set_role(&id, &account, req.role))?;
+    let mut d = app.store.write().await?;
+    d.set_role(&id, &account, req.role).await?;
+    d.commit().await?;
     app.audit(
         Entry::new("member.role")
             .account(&me.account.id)
             .household(&id)
             .ip(me.ip),
-    );
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -201,11 +197,13 @@ async fn api_remove(
     let account = Id::parse(&account)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_member"))?;
     if account != me.account.id {
-        me.owner_of(&app, &id)?;
+        me.owner_of(&app, &id).await?;
     } else {
-        me.role_in(&app, &id)?;
+        me.role_in(&app, &id).await?;
     }
-    let removed = app.store.write(|d| d.leave(&id, &account))?;
+    let mut d = app.store.write().await?;
+    let removed = d.leave(&id, &account).await?;
+    d.commit().await?;
     app.audit(
         Entry::new(if account == me.account.id {
             "member.left"
@@ -215,7 +213,8 @@ async fn api_remove(
         .account(&me.account.id)
         .household(&id)
         .ip(me.ip),
-    );
+    )
+    .await;
     leave::clean(&app, &removed).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -242,24 +241,21 @@ async fn api_peek(
     app.limits
         .take(&format!("peek:{}", visitor.ip), PEEK)
         .map_err(too_many)?;
-    app.store
-        .read(|d| {
-            let i = d.invitation(&req.token)?;
-            Some(Peek {
-                household: i
-                    .household
-                    .as_ref()
-                    .and_then(|h| d.household(h))
-                    .map(|h| h.name.clone()),
-                by: d
-                    .account(&i.by)
-                    .map(|a| a.login.clone())
-                    .unwrap_or_default(),
-                expires: i.expires,
-            })
-        })
-        .map(Json)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "invitation_unknown"))
+    let mut d = app.store.read().await?;
+    let i = d
+        .invitation(&req.token)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "invitation_unknown"))?;
+    let household = match &i.household {
+        Some(h) => d.household(h).await?.map(|h| h.name),
+        None => None,
+    };
+    let by = d.account(&i.by).await?.map(|a| a.login).unwrap_or_default();
+    Ok(Json(Peek {
+        household,
+        by,
+        expires: i.expires,
+    }))
 }
 
 /// A signed-in person takes an invitation into a household.
@@ -271,20 +267,26 @@ async fn api_join(
     app.limits
         .take(&format!("peek:{}", me.ip), PEEK)
         .map_err(too_many)?;
-    let household = app.store.write(|d| {
-        let i = d.invitation(&req.token).ok_or("invitation_unknown")?;
-        if i.household.is_none() {
-            // an invitation to the clapier is for someone without an account
-            return Err("invitation_unknown");
-        }
-        d.accept(&req.token, &me.account.id, &me.account.login)
-    })?;
+    let mut d = app.store.write().await?;
+    let i = d
+        .invitation(&req.token)
+        .await?
+        .ok_or("invitation_unknown")?;
+    if i.household.is_none() {
+        // an invitation to the clapier is for someone without an account
+        return Err("invitation_unknown".into());
+    }
+    let household = d
+        .accept(&req.token, &me.account.id, &me.account.login)
+        .await?;
+    d.commit().await?;
     app.audit(
         Entry::new("invitation.accepted")
             .account(&me.account.id)
             .household(&household)
             .ip(me.ip),
-    );
+    )
+    .await;
     Ok(Json(serde_json::json!({ "household": household })))
 }
 
@@ -296,12 +298,9 @@ async fn api_invite_clapier(
     if !me.account.admin {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "admins_only"));
     }
-    Ok(Json(invite(
-        &app,
-        &me,
-        None,
-        body.map(|b| b.0).unwrap_or_default(),
-    )?))
+    Ok(Json(
+        invite(&app, &me, None, body.map(|b| b.0).unwrap_or_default()).await?,
+    ))
 }
 
 async fn api_revoke_clapier(
@@ -314,14 +313,8 @@ async fn api_revoke_clapier(
     }
     let inv = Id::parse(&inv)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "invitation_unknown"))?;
-    app.store.write(|d| {
-        let before = d.invitations.len();
-        d.invitations
-            .retain(|i| !(i.id == inv && i.household.is_none()));
-        if d.invitations.len() == before {
-            return Err("invitation_unknown");
-        }
-        Ok(())
-    })?;
+    let mut d = app.store.write().await?;
+    d.revoke(&inv, None).await?;
+    d.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }

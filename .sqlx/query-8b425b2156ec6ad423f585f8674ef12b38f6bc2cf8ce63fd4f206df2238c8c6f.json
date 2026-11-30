@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE audit SET account = NULL, ip = NULL WHERE account = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "8b425b2156ec6ad423f585f8674ef12b38f6bc2cf8ce63fd4f206df2238c8c6f"
+}

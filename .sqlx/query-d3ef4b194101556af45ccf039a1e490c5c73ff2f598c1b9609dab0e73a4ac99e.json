@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE accounts SET email = ?2, email_verified = 0, email_since = ?3 WHERE id = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "d3ef4b194101556af45ccf039a1e490c5c73ff2f598c1b9609dab0e73a4ac99e"
+}

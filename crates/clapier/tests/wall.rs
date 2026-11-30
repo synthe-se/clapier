@@ -32,8 +32,8 @@ async fn wall() -> Wall {
     assert_ne!(chez_lea, chez_tom);
     rabbit_calls(&b, GAREN).await;
     rabbit_calls(&b, POMPON).await;
-    give(&b, GAREN, &chez_lea);
-    give(&b, POMPON, &chez_tom);
+    give(&b, GAREN, &chez_lea).await;
+    give(&b, POMPON, &chez_tom).await;
     // what each household keeps: a sound, an image, a name
     let o = b.overlay();
     for (h, file) in [(&chez_lea, "lea.mp3"), (&chez_tom, "tom.mp3")] {
@@ -208,7 +208,7 @@ async fn nothing_crosses_the_wall() {
         std::fs::read_to_string(w.b.overlay().join("rabbits").join(GAREN).join("name")).unwrap(),
         "Garen\n"
     );
-    assert!(w.b.app.store.read(|d| d.ownership(GAREN).is_some()));
+    assert!(common::owned(&w.b, GAREN).await);
 }
 
 #[tokio::test]
@@ -461,7 +461,10 @@ async fn letting_go_and_leaving_remove_what_they_say() {
         )
         .await;
     assert_eq!(a.status, 204, "{}", a.text());
-    assert!(w.b.app.store.read(|d| d.rabbit_key(GAREN).is_none()));
+    assert!(
+        !common::owned(&w.b, GAREN).await,
+        "nobody's, its key gone with it"
+    );
     assert!(!o.join("rabbits").join(GAREN).join("name").exists());
     let status = w.lea.get(&w.b, "/api/status").await.text();
     assert!(
@@ -486,20 +489,14 @@ async fn letting_go_and_leaving_remove_what_they_say() {
         .await;
     assert_eq!(a.status, 204, "{}", a.text());
     assert!(!o.join("households").join(&w.chez_tom).exists());
-    assert!(
-        w.b.app
-            .store
-            .read(|d| d.ownership(POMPON).is_none() && d.by_login("Tom").is_none())
-    );
+    assert!(!common::owned(&w.b, POMPON).await && common::account(&w.b, "Tom").await.is_none());
     assert_eq!(w.tom.get(&w.b, "/api/status").await.status, 401);
     // the audit trail keeps what happened, not who nor from where
-    let tom_lines =
-        w.b.app
-            .audit
-            .entries()
-            .into_iter()
-            .filter(|e| e.action == "account.created")
-            .collect::<Vec<_>>();
+    let tom_lines = common::audit(&w.b)
+        .await
+        .into_iter()
+        .filter(|e| e.action == "account.created")
+        .collect::<Vec<_>>();
     assert!(
         tom_lines
             .iter()

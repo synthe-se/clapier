@@ -133,15 +133,15 @@ impl Forgetting {
 }
 
 /// The rabbits' keys are the accounts': issued when a rabbit is claimed
-/// (`Data::claim`), destroyed when it is let go. The lines read them and
-/// never make one. A rabbit let go while away keeps its old key for the
+/// (`Db::claim`), destroyed when it is let go. The lines read them and
+/// never make one; they read them from the store's memory
+/// (`Store::rabbit_key`), refreshed at each committed claim or release:
+/// no query on the path of a rabbit's call. A rabbit let go while away keeps its old key for the
 /// line until it has been told to forget it (`Forgetting`).
 pub struct StoreKeyring(pub Arc<Store>, pub Arc<Forgetting>);
 
 fn key_of(store: &Store, mac: &str) -> Option<Key> {
-    store
-        .read(|d| d.rabbit_key(mac).map(|k| k.secret.clone()))
-        .and_then(|hex| Key::from_hex(&hex))
+    store.rabbit_key(mac).and_then(|k| Key::from_hex(&k.secret))
 }
 
 impl Keyring for StoreKeyring {

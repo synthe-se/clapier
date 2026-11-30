@@ -12,7 +12,7 @@ build: web
     cargo build --release
 
 # Exactly what CI checks: format, lints, tests, the web app's checks and tests
-check:
+check: sqlx-check
     cargo fmt --check
     cargo clippy --all-targets -- -D warnings
     cargo test
@@ -77,3 +77,19 @@ ctl *args:
 # Watch the rabbits' log broadcasts, timestamped
 listen:
     cargo run --release -q -p clapier --bin garenne-ctl -- listen
+
+# The accounts' queries, checked again against the migrations, and their offline data (.sqlx/)
+# written anew: after changing a query or adding a migration (needs sqlx-cli)
+sqlx:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    db="$PWD/target/sqlx-dev.db"
+    rm -f "$db"
+    export DATABASE_URL="sqlite:$db"
+    sqlx database create
+    sqlx migrate run --source crates/clapier-accounts/migrations
+    cargo sqlx prepare --workspace
+
+# Builds as CI does, from .sqlx/ alone: a query whose offline data is missing fails here
+sqlx-check:
+    SQLX_OFFLINE=true cargo check -q -p clapier-accounts

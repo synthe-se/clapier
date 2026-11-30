@@ -116,7 +116,12 @@ async fn a_rabbit_claimed_by_its_colours() {
     let key = b
         .app
         .store
-        .read(|d| d.rabbit_key(MAC).cloned())
+        .read()
+        .await
+        .unwrap()
+        .rabbit_key(MAC)
+        .await
+        .unwrap()
         .expect("a key issued");
     assert_eq!(key.secret.len(), 64);
     let a = lea
@@ -124,9 +129,8 @@ async fn a_rabbit_claimed_by_its_colours() {
         .await;
     assert_eq!(a.status, 200, "now hers: {}", a.text());
     assert!(
-        b.app
-            .audit
-            .entries()
+        common::audit(&b)
+            .await
             .iter()
             .any(|e| e.action == "rabbit.claimed")
     );
@@ -201,7 +205,7 @@ async fn wrong_colours_claim_nothing_and_tries_run_out() {
         )
         .await;
     assert_eq!(locked.code(), "too_many");
-    assert!(b.app.store.read(|d| d.ownership(MAC).is_none()));
+    assert!(!common::owned(&b, MAC).await);
 }
 
 #[tokio::test]
@@ -236,10 +240,7 @@ async fn a_rabbit_claimed_by_its_button() {
         .await;
     assert_eq!(a.status, 200, "{}", a.text());
     clapier::claim::button_pressed(&b.app, ip).await;
-    assert!(
-        b.app.store.read(|d| d.ownership(MAC).is_some()),
-        "claimed by the press"
-    );
+    assert!(common::owned(&b, MAC).await, "claimed by the press");
 }
 
 #[tokio::test]
