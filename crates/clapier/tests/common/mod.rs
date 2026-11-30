@@ -33,7 +33,7 @@ pub async fn burrow(tune: impl FnOnce(&mut Config)) -> Burrow {
         ..Config::default()
     };
     tune(&mut config);
-    let app = AppState::start(config).expect("start");
+    let app = AppState::start(config).await.expect("start");
     let router = clapier::router(app.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -272,10 +272,46 @@ pub fn control_port() -> ControlPort {
 
 /// Owns `mac` for `household`, as a claim would (tests of the wall do
 /// not need the lights).
-pub fn give(b: &Burrow, mac: &str, household: &str) {
+pub async fn give(b: &Burrow, mac: &str, household: &str) {
     let h = clapier_accounts::Id::parse(household).expect("id");
+    let mut d = b.app.store.write().await.expect("write");
+    d.claim(mac, &h, None).await.expect("claim");
+    d.commit().await.expect("commit");
+}
+
+/// An account as the store has it, by its login.
+pub async fn account(b: &Burrow, login: &str) -> Option<clapier_accounts::Account> {
     b.app
         .store
-        .write(|d| d.claim(mac, &h, None).map(|_| ()))
-        .expect("claim");
+        .read()
+        .await
+        .expect("read")
+        .by_login(login)
+        .await
+        .expect("account")
+}
+
+/// The whole audit trail.
+pub async fn audit(b: &Burrow) -> Vec<clapier_accounts::audit::Entry> {
+    b.app
+        .store
+        .read()
+        .await
+        .expect("read")
+        .audit_entries(None)
+        .await
+        .expect("audit")
+}
+
+/// Whether somebody owns `mac`.
+pub async fn owned(b: &Burrow, mac: &str) -> bool {
+    b.app
+        .store
+        .read()
+        .await
+        .expect("read")
+        .ownership(mac)
+        .await
+        .expect("ownership")
+        .is_some()
 }

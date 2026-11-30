@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO members (household, account, role, since) VALUES (?1, ?2, 'owner', ?3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "5ad5f5288e207997d0125f27211c0cbcd51f1c0fd6ffc507e4e3bc442eb3939d"
+}

@@ -1,0 +1,98 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mac AS \"mac!\", household, claimed, claimed_by, key_id, key_secret, key_issued\n               FROM rabbits WHERE key_id = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "mac!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "mac"
+          }
+        }
+      },
+      {
+        "name": "household",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "household"
+          }
+        }
+      },
+      {
+        "name": "claimed",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "claimed"
+          }
+        }
+      },
+      {
+        "name": "claimed_by",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "claimed_by"
+          }
+        }
+      },
+      {
+        "name": "key_id",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_id"
+          }
+        }
+      },
+      {
+        "name": "key_secret",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_secret"
+          }
+        }
+      },
+      {
+        "name": "key_issued",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_issued"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "474a76c0df7ee442a423654bf2cca93ded794c3221e5e5bf0eb51542895be962"
+}

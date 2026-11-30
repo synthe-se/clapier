@@ -521,5 +521,8 @@
 	"error_file_missing": "Ce fichier n’est plus là.",
 	"error_household_name_length": "Un nom de maisonnée tient entre 1 et 48 caractères.",
 	"error_confirm_login": "Écris ton nom tel quel pour confirmer.",
-	"rabbit_unheard": "Pas entendu depuis que clapier a démarré"
+	"rabbit_unheard": "Pas entendu depuis que clapier a démarré",
+	"error_email_unverified": "Confirme d’abord ton adresse : ouvre le lien qu’on t’a envoyé.",
+	"error_email_taken": "Cette adresse sert déjà un autre compte.",
+	"error_conflict": "Quelqu’un a fait la même chose juste avant. Recharge la page."
 }

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM recovery_codes WHERE account = ?1 AND digest = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "9a893f21c0df615ae3dbd7ffc51a8636d2eeedab8ba2e450670927317dc33b64"
+}

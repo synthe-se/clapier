@@ -36,6 +36,9 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 percent-encoding = "2"
+# accounts: SQLite through sqlx, its own SQLite sources built in (no system library to
+# match), on tokio; compile-time checked queries from the offline data in .sqlx/
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "macros", "migrate"] }
 socket2 = "0.6"
 tempfile = "3"
 uuid = "1"

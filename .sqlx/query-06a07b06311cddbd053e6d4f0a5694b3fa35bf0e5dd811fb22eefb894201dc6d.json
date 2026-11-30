@@ -1,0 +1,98 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT r.mac AS \"mac!\", r.household, r.claimed, r.claimed_by, r.key_id, r.key_secret, r.key_issued\n               FROM rabbits r JOIN members m ON m.household = r.household\n               WHERE r.mac = ?1 AND m.account = ?2",
+  "describe": {
+    "columns": [
+      {
+        "name": "mac!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "mac"
+          }
+        }
+      },
+      {
+        "name": "household",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "household"
+          }
+        }
+      },
+      {
+        "name": "claimed",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "claimed"
+          }
+        }
+      },
+      {
+        "name": "claimed_by",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "claimed_by"
+          }
+        }
+      },
+      {
+        "name": "key_id",
+        "ordinal": 4,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_id"
+          }
+        }
+      },
+      {
+        "name": "key_secret",
+        "ordinal": 5,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_secret"
+          }
+        }
+      },
+      {
+        "name": "key_issued",
+        "ordinal": 6,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "rabbits",
+            "name": "key_issued"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "06a07b06311cddbd053e6d4f0a5694b3fa35bf0e5dd811fb22eefb894201dc6d"
+}

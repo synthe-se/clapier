@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT household, role FROM members WHERE account = ?1 ORDER BY since, household",
+  "describe": {
+    "columns": [
+      {
+        "name": "household",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "members",
+            "name": "household"
+          }
+        }
+      },
+      {
+        "name": "role",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "members",
+            "name": "role"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "fb5e2c53d4eba262aef7a730e1fa861df1919c24892ce6c108ce67bf3b8e3ed6"
+}

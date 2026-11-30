@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE members SET role = ?3 WHERE household = ?1 AND account = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "86a1d6bbf1e32b10e34fd3fe9dd85c005fbff5b37d20b20b7b3ae35bfad709cf"
+}

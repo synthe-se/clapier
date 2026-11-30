@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT OR IGNORE INTO members (household, account, role, since) VALUES (?1, ?2, 'member', ?3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "1b16a7938798fe650977845a335b384c8e6fbf21750acd7dd21be7763d9adf5e"
+}

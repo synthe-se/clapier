@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM households WHERE id = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "49a8d6fc802de9894ac2c0c90ae48be0e9180c05d4e7f16d743ac1de95d0d89b"
+}

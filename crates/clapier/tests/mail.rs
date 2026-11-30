@@ -348,7 +348,7 @@ async fn back_in_through_a_link_sent_to_a_verified_address() {
         "the old sessions are over"
     );
     assert_eq!(
-        b.app.store.read(|d| d.accounts[0].passkeys.len()),
+        common::account(&b, "Léa").await.unwrap().passkeys.len(),
         1,
         "the lost passkey is gone"
     );

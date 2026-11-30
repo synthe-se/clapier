@@ -24,7 +24,7 @@ async fn spawn_server_full(
     overlay: Option<std::path::PathBuf>,
     garenne: Option<std::path::PathBuf>,
 ) -> SocketAddr {
-    let app = AppState::new(root, overlay, None, garenne);
+    let app = AppState::new(root, overlay, None, garenne).await;
     let router = clapier::router(app);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM invitations WHERE id = ?1 AND household IS ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "272e7bf6837751618433434b9bb07f0993cc63b585fc4e9f8edff81013390d30"
+}

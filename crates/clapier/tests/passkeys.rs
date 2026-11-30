@@ -94,7 +94,7 @@ async fn an_account_made_and_entered_with_a_passkey() {
     let (signed, _) = sign_in(&b, &mut auth).await;
     assert_eq!(signed.status, 200, "{}", signed.text());
     assert!(signed.cookie().is_some(), "a session opened");
-    let used = b.app.store.read(|d| d.accounts[0].passkeys[0].used);
+    let used = common::account(&b, "Léa").await.unwrap().passkeys[0].used;
     assert!(used.is_some(), "its last use is kept");
 }
 
@@ -145,10 +145,13 @@ async fn an_answer_for_another_origin_is_refused() {
     // and a registration made at another origin
     let mut far = Authenticator::new("https://clapier.evil.example");
     let p = Person::default();
-    let inv = b.app.store.write(|d| {
-        let by = d.accounts[0].id.clone();
-        Ok(d.invite(None, &by).0)
-    });
+    let inv = {
+        let by = common::account(&b, "Léa").await.unwrap().id;
+        let mut d = b.app.store.write().await.unwrap();
+        let (token, _) = d.invite(None, &by).await.unwrap();
+        d.commit().await.unwrap();
+        Ok::<_, ()>(token)
+    };
     let start = p
         .call(
             &b,
@@ -168,7 +171,10 @@ async fn an_answer_for_another_origin_is_refused() {
         )
         .await;
     assert_eq!(done.status, 422, "{}", done.text());
-    assert_eq!(b.app.store.read(|d| d.accounts.len()), 1, "no account made");
+    assert!(
+        common::account(&b, "Tom").await.is_none(),
+        "no account made"
+    );
 }
 
 #[tokio::test]
@@ -221,13 +227,13 @@ async fn a_recovery_code_serves_once_and_replaces_the_passkeys() {
         )
         .await;
     assert_eq!(done.status, 200, "{}", done.text());
-    let names: Vec<String> = b.app.store.read(|d| {
-        d.accounts[0]
-            .passkeys
-            .iter()
-            .map(|p| p.name.clone())
-            .collect()
-    });
+    let names: Vec<String> = common::account(&b, "Léa")
+        .await
+        .unwrap()
+        .passkeys
+        .iter()
+        .map(|p| p.name.clone())
+        .collect();
     assert_eq!(names, ["New phone"], "the lost passkey is gone");
     assert_eq!(
         lea.get(&b, "/api/status").await.status,

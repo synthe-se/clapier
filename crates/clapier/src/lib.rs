@@ -29,7 +29,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use clapier_accounts::{Id, audit::Audit, limits::Limiter, store::Store};
+use clapier_accounts::{Id, limits::Limiter, store::Store};
 use clapier_fleet::Fleet;
 use clapier_journal::{Hit, Journal};
 use clapier_pages as pages;
@@ -114,7 +114,6 @@ pub struct AppState {
     /// it out from the browser's own way here.
     pub advertise: Option<String>,
     pub store: Store,
-    pub audit: Audit,
     pub limits: Limiter,
     pub hosted: bool,
     pub public_origin: Option<String>,
@@ -135,50 +134,31 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(
+    /// A burrow with accounts in memory: for tests and tools.
+    pub async fn new(
         base: Option<PathBuf>,
         overlay: Option<PathBuf>,
         rabbit: Option<IpAddr>,
         garenne: Option<PathBuf>,
-    ) -> Arc<Self> {
-        Self::with_advertise(base, overlay, rabbit, garenne, None)
-    }
-
-    /// The same, with the address new rabbits are given (`--advertise`).
-    /// Accounts in memory: for tests and tools.
-    pub fn with_advertise(
-        base: Option<PathBuf>,
-        overlay: Option<PathBuf>,
-        rabbit: Option<IpAddr>,
-        garenne: Option<PathBuf>,
-        advertise: Option<String>,
     ) -> Arc<Self> {
         Self::start(Config {
             base,
             overlay,
             rabbit,
             garenne,
-            advertise,
             ..Config::default()
         })
+        .await
         .expect("a burrow in memory always starts")
     }
 
-    /// The burrow as configured, its accounts opened (and brought up to
-    /// date) from the state folder.
-    pub fn start(config: Config) -> anyhow::Result<Arc<Self>> {
-        let (store, audit) = match &config.state {
-            Some(dir) => {
-                let store = Store::open(dir)?;
-                let audit = Audit::at(dir.join("audit.jsonl"));
-                if let Err(e) = audit.prune() {
-                    tracing::warn!("audit trail not pruned: {e}");
-                }
-                (store, audit)
-            }
-            None => (Store::memory(), Audit::memory()),
+    /// The burrow as configured, its accounts opened (checked, brought up
+    /// to date, the JSON state of before imported) from the state folder.
+    pub async fn start(config: Config) -> anyhow::Result<Arc<Self>> {
+        let store = match &config.state {
+            Some(dir) => Store::open(dir).await?,
+            None => Store::memory().await,
         };
-        store.write(|d| Ok(d.prune())).ok();
         let passkeys = match &config.public_origin {
             Some(origin) => match passkeys::Passkeys::new(origin) {
                 Ok(p) => Some(p),
@@ -189,7 +169,13 @@ impl AppState {
             },
             None => None,
         };
-        let empty = store.read(|d| d.accounts.is_empty());
+        let empty = store
+            .read()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .accounts_empty()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let setup_code = (config.hosted && empty).then(|| {
             let raw = clapier_accounts::secret::hex(&clapier_accounts::secret::random::<5>());
             format!("{}-{}", &raw[..5], &raw[5..])
@@ -204,7 +190,6 @@ impl AppState {
             garenne: config.garenne,
             advertise: config.advertise,
             store,
-            audit,
             limits: Limiter::new(),
             hosted: config.hosted,
             public_origin: config
@@ -239,9 +224,35 @@ impl AppState {
 
     /// Records a line of the audit trail; a trail that will not take it
     /// is said in the log, never a reason to refuse.
-    pub fn audit(&self, entry: clapier_accounts::audit::Entry) {
-        if let Err(e) = self.audit.record(entry) {
-            tracing::warn!("audit trail not written: {e}");
+    pub async fn audit(&self, entry: clapier_accounts::audit::Entry) {
+        if let Err(e) = self.store.audit(entry).await {
+            tracing::warn!("audit trail not written: {e:?}");
+        }
+    }
+
+    /// The hourly chores: what has expired forgotten (sessions, links,
+    /// invitations, audit lines past a year), accounts whose address was
+    /// never verified removed after two days, with their files.
+    pub async fn keep_house(&self) {
+        let done = async {
+            let mut d = self.store.write().await?;
+            d.prune().await?;
+            let removed = d.purge_unverified().await?;
+            d.commit().await?;
+            Ok::<_, clapier_accounts::store::Fail>(removed)
+        }
+        .await;
+        match done {
+            Ok(removed) => {
+                if !removed.households.is_empty() || !removed.rabbits.is_empty() {
+                    info!(
+                        "{} household(s) of never verified accounts removed",
+                        removed.households.len()
+                    );
+                }
+                leave::clean(self, &removed).await;
+            }
+            Err(e) => tracing::warn!("housekeeping failed: {e:?}"),
         }
     }
 
@@ -325,7 +336,7 @@ async fn api_ears(
     if !mac_ok(&req.mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    me.rabbit(&app, &req.mac)?;
+    me.rabbit(&app, &req.mac).await?;
     if req.up.is_some_and(|up| up.iter().any(|&p| p > 16)) {
         return Err(Refusal::Ears.into());
     }
@@ -860,18 +871,21 @@ pub struct WakeView {
 
 /// The folders a person's lapin may be in: the tribe's images, and
 /// those of their households.
-fn lapin_dirs(app: &AppState, me: &Signed) -> Option<Vec<PathBuf>> {
-    let overlay = app.tree.overlay.clone()?;
+async fn lapin_dirs(app: &AppState, me: &Signed) -> Result<Option<Vec<PathBuf>>, ApiError> {
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return Ok(None);
+    };
     let mut dirs = vec![firmware::dir(&overlay)];
-    for (h, _) in app.store.read(|d| {
-        d.households_of(&me.account.id)
-            .into_iter()
-            .map(|(h, r)| (h.id.clone(), r))
-            .collect::<Vec<_>>()
-    }) {
-        dirs.push(household_dir(&overlay, &h).join("vl/fw"));
+    for (h, _) in app
+        .store
+        .read()
+        .await?
+        .households_of(&me.account.id)
+        .await?
+    {
+        dirs.push(household_dir(&overlay, &h.id).join("vl/fw"));
     }
-    Some(dirs)
+    Ok(Some(dirs))
 }
 
 async fn api_wake(
@@ -879,10 +893,10 @@ async fn api_wake(
     me: Signed,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
-) -> Json<WakeView> {
+) -> Result<Json<WakeView>, ApiError> {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let address = wake::server_address(app.advertise.as_deref(), host, peer.ip());
-    let lapin = match lapin_dirs(&app, &me) {
+    let lapin = match lapin_dirs(&app, &me).await? {
         Some(dirs) => tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
             .await
             .ok()
@@ -890,18 +904,18 @@ async fn api_wake(
             .map(|(lapin, _)| lapin),
         None => None,
     };
-    Json(WakeView {
+    Ok(Json(WakeView {
         lapin,
         server_from: address.as_ref().map(|(_, from)| *from),
         server: address.map(|(field, _)| field),
         overlay: app.tree.overlay.is_some(),
         adoption: app.garenne.is_some() && app.tree.overlay.is_some(),
-    })
+    }))
 }
 
 /// The newest lapin as the rabbit's update page takes it: a `.sim`.
 async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Response, ApiError> {
-    let Some(dirs) = lapin_dirs(&app, &me) else {
+    let Some(dirs) = lapin_dirs(&app, &me).await? else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
     let found = tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
@@ -1047,7 +1061,7 @@ pub struct Reply {
 
 /// A rabbit named in a request: a MAC of the right shape, owned by one
 /// of the person's households. The radio is never aimed at an address.
-fn my_rabbit(
+async fn my_rabbit(
     app: &AppState,
     me: &Signed,
     mac: &str,
@@ -1055,7 +1069,7 @@ fn my_rabbit(
     if !mac_ok(mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    me.rabbit(app, mac)
+    me.rabbit(app, mac).await
 }
 
 #[derive(serde::Deserialize)]
@@ -1069,7 +1083,7 @@ async fn api_ctl(
     me: Signed,
     Json(req): Json<CtlRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    my_rabbit(&app, &me, &req.mac)?;
+    my_rabbit(&app, &me, &req.mac).await?;
     let cmd = vet_ctl(&req.cmd)?;
     let reply = order(&app, &req.mac, &cmd).await?;
     Ok(Json(Reply {
@@ -1100,7 +1114,7 @@ async fn api_firmware(
     me: Signed,
     Json(req): Json<FirmwareRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    let owned = my_rabbit(&app, &me, &req.mac)?;
+    let owned = my_rabbit(&app, &me, &req.mac).await?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -1126,7 +1140,8 @@ async fn api_firmware(
                 .household(&owned.household)
                 .rabbit(&req.mac)
                 .ip(me.ip),
-        );
+        )
+        .await;
     }
     Ok(Json(Reply {
         reply: Some(reply),
@@ -1146,10 +1161,16 @@ pub struct ForHousehold {
     household: String,
 }
 
-fn upload_target(app: &AppState, me: &Signed, q: &ForHousehold) -> Result<(PathBuf, Id), ApiError> {
+async fn upload_target(
+    app: &AppState,
+    me: &Signed,
+    q: &ForHousehold,
+) -> Result<(PathBuf, Id), ApiError> {
     let household = Id::parse(&q.household)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_household"))?;
-    me.role_in(app, &household)?;
+    me.role_in(app, &household).await?;
+    // an open clapier's doors: what is kept on its disk comes from a proven address
+    me.verified(app)?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -1206,7 +1227,7 @@ async fn api_firmware_upload(
     Query(q): Query<ForHousehold>,
     body: axum::body::Bytes,
 ) -> Result<Json<Reply>, ApiError> {
-    let (home, _) = upload_target(&app, &me, &q)?;
+    let (home, _) = upload_target(&app, &me, &q).await?;
     let name = firmware::file_name(&name)?;
     let bin = firmware::image(&body)?;
     let dir = home.join("vl/fw");
@@ -1267,7 +1288,7 @@ async fn api_sound_upload(
     body: axum::body::Bytes,
 ) -> Result<Json<Reply>, ApiError> {
     let unprocessable = |code| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code);
-    let (home, _) = upload_target(&app, &me, &q)?;
+    let (home, _) = upload_target(&app, &me, &q).await?;
     let name = sound_name(&name).ok_or_else(|| unprocessable("sound_name"))?;
     if body.len() > SOUND_MAX {
         return Err(unprocessable("sound_size"));
@@ -1306,7 +1327,7 @@ async fn api_sound_delete(
     Path(name): Path<String>,
     Query(q): Query<ForHousehold>,
 ) -> Result<StatusCode, ApiError> {
-    let (home, _) = upload_target(&app, &me, &q)?;
+    let (home, _) = upload_target(&app, &me, &q).await?;
     let name = sound_name(&name)
         .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "sound_name"))?;
     remove_kept(&home.join("vl/sound").join(name)).await
@@ -1319,7 +1340,7 @@ async fn api_firmware_delete(
     Path(name): Path<String>,
     Query(q): Query<ForHousehold>,
 ) -> Result<StatusCode, ApiError> {
-    let (home, _) = upload_target(&app, &me, &q)?;
+    let (home, _) = upload_target(&app, &me, &q).await?;
     let name = firmware::listed_name(&name).ok_or(firmware::Rejected::Name)?;
     remove_kept(&home.join("vl/fw").join(name)).await
 }
@@ -1419,7 +1440,7 @@ async fn api_dance(
     me: Signed,
     Json(req): Json<DanceRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    my_rabbit(&app, &me, &req.mac)?;
+    my_rabbit(&app, &me, &req.mac).await?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -1461,7 +1482,7 @@ async fn api_name(
     me: Signed,
     Json(req): Json<NameRequest>,
 ) -> Result<StatusCode, ApiError> {
-    my_rabbit(&app, &me, &req.mac)?;
+    my_rabbit(&app, &me, &req.mac).await?;
     let name = vet_name(&req.name)
         .map_err(|code| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code))?;
     let Some(overlay) = app.tree.overlay.clone() else {
@@ -1498,9 +1519,13 @@ async fn serve_content(
     let peer = access::client_ip(&app, peer.ip(), &headers);
     let mac = clapier_vl::rabbit_id(&uri);
     // a rabbit owned is served its household's files too, and only it
-    let household = mac
-        .as_deref()
-        .and_then(|mac| app.store.read(|d| d.household_of(mac).cloned()));
+    let household = match mac.as_deref() {
+        Some(mac) => match app.store.read().await {
+            Ok(mut d) => d.household_of(mac).await.ok().flatten(),
+            Err(_) => None,
+        },
+        None => None,
+    };
     let respond =
         |tree| clapier_vl::respond_for(tree, &method, &uri, household.as_ref().map(Id::as_str));
     let mut resp = respond(&app.tree).await;
@@ -1639,17 +1664,22 @@ pub struct HitView {
     rabbit: bool,
 }
 
-async fn api_status(State(app): State<Arc<AppState>>, me: Signed) -> Json<StatusView> {
+async fn api_status(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+) -> Result<Json<StatusView>, ApiError> {
     let admin = me.account.admin;
-    let (mine, households): (Vec<clapier_accounts::Ownership>, Vec<Id>) = app.store.read(|d| {
-        (
-            d.rabbits_of(&me.account.id).into_iter().cloned().collect(),
-            d.households_of(&me.account.id)
-                .into_iter()
-                .map(|(h, _)| h.id.clone())
-                .collect(),
-        )
-    });
+    let (mine, households, owned) = {
+        let mut d = app.store.read().await?;
+        let mine = d.rabbits_of(&me.account.id).await?;
+        let households: Vec<Id> = d
+            .households_of(&me.account.id)
+            .await?
+            .into_iter()
+            .map(|(h, _)| h.id)
+            .collect();
+        (mine, households, d.owned_macs().await?)
+    };
     let macs: Vec<String> = mine.iter().map(|o| o.mac.clone()).collect();
     let journal = app.journal.snapshot();
     let fleet = app.fleet.snapshot();
@@ -1749,16 +1779,16 @@ async fn api_status(State(app): State<Arc<AppState>>, me: Signed) -> Json<Status
             }
         }
     }
-    Json(StatusView {
+    Ok(Json(StatusView {
         version: env!("CARGO_PKG_VERSION"),
         uptime_s: app.started.elapsed().as_secs(),
         serving,
         tagged,
         rabbits,
-        nearby: claim::nearby(&app, me.ip),
+        nearby: claim::nearby(&app, me.ip, &owned),
         chors: chor_library(&app, &macs).await,
         firmwares,
         sounds,
         journal,
-    })
+    }))
 }

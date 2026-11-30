@@ -521,5 +521,8 @@
 	"error_file_missing": "This file is gone.",
 	"error_household_name_length": "A household name is 1 to 48 characters.",
 	"error_confirm_login": "Type your name as it is to confirm.",
-	"rabbit_unheard": "Not heard since clapier started"
+	"rabbit_unheard": "Not heard since clapier started",
+	"error_email_unverified": "Confirm your address first: open the link we sent you.",
+	"error_email_taken": "This address already serves another account.",
+	"error_conflict": "Someone did the same thing just before. Reload the page."
 }

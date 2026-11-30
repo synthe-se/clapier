@@ -75,10 +75,11 @@ pub async fn api_release(
     if !mac_ok(&mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    let owned = me.rabbit(&app, &mac)?;
-    me.owner_of(&app, &owned.household)?;
-    app.store
-        .write(|d| d.release(&mac).map(|_| ()).ok_or("unknown_rabbit"))?;
+    let owned = me.rabbit(&app, &mac).await?;
+    me.owner_of(&app, &owned.household).await?;
+    let mut d = app.store.write().await?;
+    d.release(&mac).await?.ok_or("unknown_rabbit")?;
+    d.commit().await?;
     clean(
         &app,
         &Removed {
@@ -93,7 +94,8 @@ pub async fn api_release(
             .household(&owned.household)
             .rabbit(&mac)
             .ip(me.ip),
-    );
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -128,12 +130,12 @@ async fn api_delete(
             return Err(ApiError::new(StatusCode::UNAUTHORIZED, "password_wrong"));
         }
     }
-    let removed = app.store.write(|d| d.delete_account(&me.account.id))?;
+    // the account, what only it held, and its name in the audit trail, at once
+    let mut d = app.store.write().await?;
+    let removed = d.delete_account(&me.account.id).await?;
+    d.audit(&Entry::new("account.deleted")).await?;
+    d.commit().await?;
     clean(&app, &removed).await;
-    app.audit(Entry::new("account.deleted"));
-    if let Err(e) = app.audit.forget_account(&me.account.id) {
-        tracing::warn!("audit trail not scrubbed: {e}");
-    }
     Ok((
         [(header::SET_COOKIE, crate::access::closing_cookie(&app))],
         StatusCode::NO_CONTENT,
@@ -148,31 +150,35 @@ async fn api_delete(
 /// name them.
 async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Response, ApiError> {
     let id = me.account.id.clone();
-    let (account, households) = app.store.read(|d| {
-        let account = crate::accounts::account_view(d, &id);
-        let households: Vec<serde_json::Value> = d
-            .households_of(&id)
-            .into_iter()
-            .map(|(h, role)| {
-                serde_json::json!({
-                    "id": h.id,
-                    "name": h.name,
-                    "role": role,
-                    "created": h.created,
-                    "members": h.members.iter().map(|m| serde_json::json!({
-                        "login": d.account(&m.account).map(|a| a.login.clone()),
-                        "role": m.role,
-                        "since": m.since,
-                    })).collect::<Vec<_>>(),
-                    "rabbits": d.rabbits_in(&h.id).iter().map(|o| serde_json::json!({
-                        "mac": o.mac,
-                        "claimed": o.claimed,
-                    })).collect::<Vec<_>>(),
-                })
-            })
+    let mut d = app.store.read().await?;
+    let account = crate::accounts::account_view(&mut d, &id).await?;
+    let mut households: Vec<serde_json::Value> = Vec::new();
+    for (h, role) in d.households_of(&id).await? {
+        let mut members = Vec::new();
+        for m in &h.members {
+            members.push(serde_json::json!({
+                "login": d.account(&m.account).await?.map(|a| a.login),
+                "role": m.role,
+                "since": m.since,
+            }));
+        }
+        let rabbits: Vec<serde_json::Value> = d
+            .rabbits_in(&h.id)
+            .await?
+            .iter()
+            .map(|o| serde_json::json!({ "mac": o.mac, "claimed": o.claimed }))
             .collect();
-        (account, households)
-    });
+        households.push(serde_json::json!({
+            "id": h.id,
+            "name": h.name,
+            "role": role,
+            "created": h.created,
+            "members": members,
+            "rabbits": rabbits,
+        }));
+    }
+    let audit = d.audit_entries(Some(&id)).await?;
+    drop(d);
     let mut tar = Tar::default();
     tar.add(
         "clapier-export/account.json",
@@ -229,17 +235,12 @@ async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Resp
         "clapier-export/journal.json",
         &serde_json::to_vec_pretty(&journal).unwrap_or_default(),
     );
-    let audit: Vec<_> = app
-        .audit
-        .entries()
-        .into_iter()
-        .filter(|e| e.account.as_ref() == Some(&id))
-        .collect();
     tar.add(
         "clapier-export/audit.json",
         &serde_json::to_vec_pretty(&audit).unwrap_or_default(),
     );
-    app.audit(Entry::new("account.exported").account(&id).ip(me.ip));
+    app.audit(Entry::new("account.exported").account(&id).ip(me.ip))
+        .await;
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-tar".to_string()),

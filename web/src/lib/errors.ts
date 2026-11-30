@@ -71,7 +71,10 @@ const WORDS: Record<string, () => string> = {
 	rabbit_away: m.error_rabbit_away,
 	file_missing: m.error_file_missing,
 	household_name_length: m.error_household_name_length,
-	confirm_login: m.error_confirm_login
+	confirm_login: m.error_confirm_login,
+	email_unverified: m.error_email_unverified,
+	email_taken: m.error_email_taken,
+	conflict: m.error_conflict
 };
 
 export function errorText(error: unknown): string {

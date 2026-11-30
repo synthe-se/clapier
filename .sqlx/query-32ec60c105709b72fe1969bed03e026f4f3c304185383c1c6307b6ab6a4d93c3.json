@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"n!: i64\" FROM sessions\n               WHERE account = ?1 AND kind = 'full' AND created + ?2 > ?4 AND seen + ?3 > ?4",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 4
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "32ec60c105709b72fe1969bed03e026f4f3c304185383c1c6307b6ab6a4d93c3"
+}

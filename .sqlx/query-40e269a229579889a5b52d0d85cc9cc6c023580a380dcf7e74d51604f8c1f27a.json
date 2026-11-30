@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM audit WHERE at < ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "40e269a229579889a5b52d0d85cc9cc6c023580a380dcf7e74d51604f8c1f27a"
+}
