@@ -27,8 +27,16 @@ pub struct Lapin {
 /// The lapin image to offer: of the burrow's images, the lapin ones,
 /// the newest version first (an unnamed build last), then the name.
 pub fn newest_lapin(overlay: &Path) -> Option<(Lapin, Vec<u8>)> {
-    let entries = std::fs::read_dir(firmware::dir(overlay)).ok()?;
-    let mut found: Vec<(Lapin, Vec<u8>)> = entries
+    newest_lapin_in(&[firmware::dir(overlay)])
+}
+
+/// The same, among the images of several folders (the tribe's, and the
+/// households' of the person asking).
+pub fn newest_lapin_in(dirs: &[PathBuf]) -> Option<(Lapin, Vec<u8>)> {
+    let mut found: Vec<(Lapin, Vec<u8>)> = dirs
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();

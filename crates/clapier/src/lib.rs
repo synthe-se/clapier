@@ -858,17 +858,32 @@ pub struct WakeView {
     adoption: bool,
 }
 
+/// The folders a person's lapin may be in: the tribe's images, and
+/// those of their households.
+fn lapin_dirs(app: &AppState, me: &Signed) -> Option<Vec<PathBuf>> {
+    let overlay = app.tree.overlay.clone()?;
+    let mut dirs = vec![firmware::dir(&overlay)];
+    for (h, _) in app.store.read(|d| {
+        d.households_of(&me.account.id)
+            .into_iter()
+            .map(|(h, r)| (h.id.clone(), r))
+            .collect::<Vec<_>>()
+    }) {
+        dirs.push(household_dir(&overlay, &h).join("vl/fw"));
+    }
+    Some(dirs)
+}
+
 async fn api_wake(
     State(app): State<Arc<AppState>>,
-    _me: Signed,
+    me: Signed,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Json<WakeView> {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let address = wake::server_address(app.advertise.as_deref(), host, peer.ip());
-    let overlay = app.tree.overlay.clone();
-    let lapin = match overlay {
-        Some(overlay) => tokio::task::spawn_blocking(move || wake::newest_lapin(&overlay))
+    let lapin = match lapin_dirs(&app, &me) {
+        Some(dirs) => tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
             .await
             .ok()
             .flatten()
@@ -885,11 +900,11 @@ async fn api_wake(
 }
 
 /// The newest lapin as the rabbit's update page takes it: a `.sim`.
-async fn api_wake_sim(State(app): State<Arc<AppState>>, _me: Signed) -> Result<Response, ApiError> {
-    let Some(overlay) = app.tree.overlay.clone() else {
+async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Response, ApiError> {
+    let Some(dirs) = lapin_dirs(&app, &me) else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
-    let found = tokio::task::spawn_blocking(move || wake::newest_lapin(&overlay))
+    let found = tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
         .await
         .ok()
         .flatten();
