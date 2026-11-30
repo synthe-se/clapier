@@ -4,7 +4,14 @@
 //! dialect, `clapier-journal` remembers requests, `clapier-pages` renders
 //! for humans. This crate only wires them together.
 
+pub mod access;
+pub mod accounts;
+pub mod claim;
 pub mod firmware;
+pub mod households;
+pub mod leave;
+pub mod mail;
+pub mod passkeys;
 pub mod wake;
 
 use std::{
@@ -17,11 +24,12 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, Path, State},
-    http::{Method, StatusCode, Uri, header},
+    extract::{ConnectInfo, Path, Query, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use clapier_accounts::{Id, audit::Audit, limits::Limiter, store::Store};
 use clapier_fleet::Fleet;
 use clapier_journal::{Hit, Journal};
 use clapier_pages as pages;
@@ -29,8 +37,70 @@ use clapier_vl::ContentTree;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::info;
 
+use access::Signed;
+
 /// Number of requests kept for the status page.
 const HISTORY: usize = 200;
+
+/// Who may open an account here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Registration {
+    /// Anybody may open an account (with a household of their own).
+    Open,
+    /// Only through an invitation: into a household, or to the clapier.
+    Invite,
+}
+
+/// How a clapier is run. One program: at home, the defaults; hosted for
+/// many households, `--hosted` and a public origin.
+#[derive(Clone)]
+pub struct Config {
+    pub base: Option<PathBuf>,
+    pub overlay: Option<PathBuf>,
+    pub rabbit: Option<IpAddr>,
+    pub garenne: Option<PathBuf>,
+    pub advertise: Option<String>,
+    /// Where accounts are kept; `None` keeps them in memory (tests).
+    pub state: Option<PathBuf>,
+    /// Many households over the internet, behind an HTTPS proxy.
+    pub hosted: bool,
+    /// `https://clapier.example`: the relying party of passkeys, the
+    /// origin of every link sent by mail, the only origin trusted.
+    pub public_origin: Option<String>,
+    /// Passwords as a way in (a plain-HTTP home clapier cannot have
+    /// passkeys); off by default when hosted.
+    pub passwords: bool,
+    pub registration: Registration,
+    /// Every account gives an address (hosted).
+    pub email_required: bool,
+    /// What a household may keep (sounds, firmware images), in bytes.
+    pub quota: Option<u64>,
+    /// The rabbits' control port (UDP); tests move it.
+    pub ctl_port: u16,
+    pub mailer: Option<Arc<dyn mail::Mailer>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base: None,
+            overlay: None,
+            rabbit: None,
+            garenne: None,
+            advertise: None,
+            state: None,
+            hosted: false,
+            public_origin: None,
+            passwords: true,
+            registration: Registration::Invite,
+            email_required: false,
+            quota: None,
+            ctl_port: 9998,
+            mailer: None,
+        }
+    }
+}
 
 pub struct AppState {
     pub tree: ContentTree,
@@ -43,6 +113,23 @@ pub struct AppState {
     /// checked: `IP[:PORT]/vl`); unset, the web app's setup page works
     /// it out from the browser's own way here.
     pub advertise: Option<String>,
+    pub store: Store,
+    pub audit: Audit,
+    pub limits: Limiter,
+    pub hosted: bool,
+    pub public_origin: Option<String>,
+    pub passwords: bool,
+    pub registration: Registration,
+    pub email_required: bool,
+    pub quota: Option<u64>,
+    pub ctl_port: u16,
+    pub passkeys: Option<passkeys::Passkeys>,
+    pub mailer: Option<Arc<dyn mail::Mailer>>,
+    /// Asked of the first visitor of a hosted clapier (printed at start).
+    pub setup_code: Option<String>,
+    pub claims: claim::Claims,
+    /// Argon2 takes 19 MiB a hash: two at a time at most.
+    pub hashing: tokio::sync::Semaphore,
     started: Instant,
     journal: Journal,
 }
@@ -58,6 +145,7 @@ impl AppState {
     }
 
     /// The same, with the address new rabbits are given (`--advertise`).
+    /// Accounts in memory: for tests and tools.
     pub fn with_advertise(
         base: Option<PathBuf>,
         overlay: Option<PathBuf>,
@@ -65,15 +153,111 @@ impl AppState {
         garenne: Option<PathBuf>,
         advertise: Option<String>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            tree: ContentTree { base, overlay },
+        Self::start(Config {
+            base,
+            overlay,
             rabbit,
-            fleet: Fleet::new(),
             garenne,
             advertise,
+            ..Config::default()
+        })
+        .expect("a burrow in memory always starts")
+    }
+
+    /// The burrow as configured, its accounts opened (and brought up to
+    /// date) from the state folder.
+    pub fn start(config: Config) -> anyhow::Result<Arc<Self>> {
+        let (store, audit) = match &config.state {
+            Some(dir) => {
+                let store = Store::open(dir)?;
+                let audit = Audit::at(dir.join("audit.jsonl"));
+                if let Err(e) = audit.prune() {
+                    tracing::warn!("audit trail not pruned: {e}");
+                }
+                (store, audit)
+            }
+            None => (Store::memory(), Audit::memory()),
+        };
+        store.write(|d| Ok(d.prune())).ok();
+        let passkeys = match &config.public_origin {
+            Some(origin) => match passkeys::Passkeys::new(origin) {
+                Ok(p) => Some(p),
+                Err(why) => {
+                    tracing::warn!("passkeys off: {why}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let empty = store.read(|d| d.accounts.is_empty());
+        let setup_code = (config.hosted && empty).then(|| {
+            let raw = clapier_accounts::secret::hex(&clapier_accounts::secret::random::<5>());
+            format!("{}-{}", &raw[..5], &raw[5..])
+        });
+        Ok(Arc::new(Self {
+            tree: ContentTree {
+                base: config.base,
+                overlay: config.overlay,
+            },
+            rabbit: config.rabbit,
+            fleet: Fleet::new(),
+            garenne: config.garenne,
+            advertise: config.advertise,
+            store,
+            audit,
+            limits: Limiter::new(),
+            hosted: config.hosted,
+            public_origin: config
+                .public_origin
+                .map(|o| o.trim_end_matches('/').to_string()),
+            passwords: config.passwords,
+            registration: config.registration,
+            email_required: config.email_required,
+            quota: config.quota,
+            ctl_port: config.ctl_port,
+            passkeys,
+            mailer: config.mailer,
+            setup_code,
+            claims: claim::Claims::default(),
+            hashing: tokio::sync::Semaphore::new(2),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
-        })
+        }))
+    }
+
+    /// Cookies a browser only sends back over HTTPS.
+    pub fn secure_cookies(&self) -> bool {
+        self.public_origin
+            .as_deref()
+            .is_some_and(|o| o.starts_with("https://"))
+    }
+
+    /// Mail can be sent, with links that lead somewhere.
+    pub fn mail_ready(&self) -> bool {
+        self.mailer.is_some() && self.public_origin.is_some()
+    }
+
+    /// Records a line of the audit trail; a trail that will not take it
+    /// is said in the log, never a reason to refuse.
+    pub fn audit(&self, entry: clapier_accounts::audit::Entry) {
+        if let Err(e) = self.audit.record(entry) {
+            tracing::warn!("audit trail not written: {e}");
+        }
+    }
+
+    /// Sends a message in the background: what asked for it is answered
+    /// at once, and a mail server that fails is said in the log only
+    /// (never the message nor its link).
+    pub fn send_mail(&self, message: mail::Message) {
+        let Some(mailer) = self.mailer.clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            match mailer.send(&message).await {
+                Ok(()) => info!("mail sent: {}", message.subject),
+                Err(e) => tracing::warn!("mail not sent ({}): {e}", message.subject),
+            }
+        });
     }
 
     /// The adoption: install garenne as `bc.jsp` in the rabbit's burrow.
@@ -135,11 +319,13 @@ pub struct EarsRequest {
 
 async fn api_ears(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Json(req): Json<EarsRequest>,
 ) -> Result<StatusCode, ApiError> {
     if !mac_ok(&req.mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
+    me.rabbit(&app, &req.mac)?;
     if req.up.is_some_and(|up| up.iter().any(|&p| p > 16)) {
         return Err(Refusal::Ears.into());
     }
@@ -228,14 +414,43 @@ pub async fn poll_statuses(app: Arc<AppState>, every: Duration) {
 
 /// One command over the rabbit's UDP control port, reply awaited.
 pub async fn ctl_send(ip: IpAddr, cmd: &str) -> anyhow::Result<String> {
-    let sock = tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await?;
+    ctl_send_to(ip, 9998, cmd).await
+}
+
+/// The same, on another port (a stand-in rabbit in a test).
+pub async fn ctl_send_to(ip: IpAddr, port: u16, cmd: &str) -> anyhow::Result<String> {
+    let bind: IpAddr = if ip.is_loopback() {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        IpAddr::from([0, 0, 0, 0])
+    };
+    let sock = tokio::net::UdpSocket::bind((bind, 0)).await?;
     // Broadcast targets are legal here, like the Python tool allowed.
     socket2::SockRef::from(&sock).set_broadcast(true)?;
-    sock.send_to(format!("grn1 {cmd}").as_bytes(), (ip, 9998))
+    sock.send_to(format!("grn1 {cmd}").as_bytes(), (ip, port))
         .await?;
     let mut buf = [0u8; 2048];
     let (n, _) = tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await??;
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// **The one way an order reaches a rabbit.** Every gesture, the claim's
+/// colours included, goes through here: today a datagram to the control
+/// port at the address the fleet last saw the rabbit at (a home LAN);
+/// tomorrow the connection the rabbit opens itself, which the transport
+/// work puts behind this same signature. The caller has already decided
+/// the person may (or, for a claim, that the rabbit is nobody's).
+pub async fn order(app: &AppState, mac: &str, cmd: &str) -> Result<String, ApiError> {
+    let ip = app
+        .fleet
+        .snapshot()
+        .into_iter()
+        .find(|r| r.mac.as_deref() == Some(mac))
+        .map(|r| r.ip)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "rabbit_away"))?;
+    ctl_send_to(ip, app.ctl_port, cmd)
+        .await
+        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "no_reply"))
 }
 
 /// Why the gate refused a command. The web app words each one itself
@@ -525,6 +740,9 @@ pub async fn listen_pulses(app: Arc<AppState>, port: u16) {
         let line = String::from_utf8_lossy(&buf[..n]);
         if let Some(pulse) = clapier_fleet::parse_pulse(&line) {
             app.fleet.pulse(src.ip(), pulse, Instant::now());
+        } else if line.trim() == "button: click" {
+            // a press on a rabbit's head: perhaps the proof a claim waits for
+            claim::button_pressed(&app, src.ip()).await;
         }
     }
 }
@@ -537,6 +755,13 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/", get(web_shell))
         // the setup page has an address of its own, to be linked to
         .route("/wake", get(web_shell))
+        // the person's own pages, and the doors a link opens (the token
+        // rides in the address's fragment: never sent here, never logged)
+        .route("/account", get(web_shell))
+        .route("/household", get(web_shell))
+        .route("/join", get(web_shell))
+        .route("/verify", get(web_shell))
+        .route("/recover", get(web_shell))
         .route("/sw.js", get(service_worker))
         .route("/health", get(|| async { "ok" }))
         .route("/api/status", get(api_status))
@@ -549,13 +774,19 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/firmware", post(api_firmware))
         .route(
             "/api/firmware/{name}",
-            axum::routing::put(api_firmware_upload),
+            axum::routing::put(api_firmware_upload).delete(api_firmware_delete),
         )
         .route(
             "/api/sound/{name}",
             axum::routing::put(api_sound_upload)
+                .delete(api_sound_delete)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * SOUND_MAX)),
         )
+        .route("/api/rabbits/{mac}/release", post(leave::api_release))
+        .merge(accounts::routes())
+        .merge(households::routes())
+        .merge(claim::routes())
+        .merge(leave::routes())
         .route("/assets/{*path}", get(web_asset))
         .route("/_clapier", get(|| async { Redirect::permanent("/") }))
         .route("/_clapier/", get(|| async { Redirect::permanent("/") }))
@@ -629,6 +860,7 @@ pub struct WakeView {
 
 async fn api_wake(
     State(app): State<Arc<AppState>>,
+    _me: Signed,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Json<WakeView> {
@@ -653,7 +885,7 @@ async fn api_wake(
 }
 
 /// The newest lapin as the rabbit's update page takes it: a `.sim`.
-async fn api_wake_sim(State(app): State<Arc<AppState>>) -> Result<Response, ApiError> {
+async fn api_wake_sim(State(app): State<Arc<AppState>>, _me: Signed) -> Result<Response, ApiError> {
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -687,8 +919,9 @@ async fn web_asset(Path(path): Path<String>) -> Response {
     }
 }
 
-/// Every .chor the overlay can serve, as the /vl paths the rabbits ask.
-async fn chor_library(app: &AppState) -> Vec<String> {
+/// Every .chor the overlay can serve to `macs`, as the /vl paths the
+/// rabbits ask: the tribe's, and each of these rabbits' own.
+async fn chor_library(app: &AppState, macs: &[String]) -> Vec<String> {
     async fn collect(dir: PathBuf, prefix: &str, out: &mut Vec<String>) {
         if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
@@ -707,15 +940,13 @@ async fn chor_library(app: &AppState) -> Vec<String> {
             &mut out,
         )
         .await;
-        for rabbit in app.fleet.snapshot() {
-            if let Some(mac) = rabbit.mac {
-                collect(
-                    overlay.join("rabbits").join(&mac).join("vl/chor"),
-                    "/vl/chor",
-                    &mut out,
-                )
-                .await;
-            }
+        for mac in macs {
+            collect(
+                overlay.join("rabbits").join(mac).join("vl/chor"),
+                "/vl/chor",
+                &mut out,
+            )
+            .await;
         }
     }
     out.sort();
@@ -732,12 +963,40 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str) -> Self {
+    pub fn new(status: StatusCode, code: &'static str) -> Self {
         Self {
             status,
             code,
             detail: None,
         }
+    }
+}
+
+impl From<clapier_accounts::store::Fail> for ApiError {
+    fn from(fail: clapier_accounts::store::Fail) -> Self {
+        match fail {
+            clapier_accounts::store::Fail::Refused(code) => {
+                Self::new(StatusCode::UNPROCESSABLE_ENTITY, code)
+            }
+            clapier_accounts::store::Fail::Disk => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "state_failed")
+            }
+        }
+    }
+}
+
+/// A refusal from the model (a vetted name, a password too short).
+impl From<&'static str> for ApiError {
+    fn from(code: &'static str) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code)
+    }
+}
+
+/// A limit reached: said with how long to wait.
+pub fn too_many(wait: Duration) -> ApiError {
+    ApiError {
+        detail: Some(wait.as_secs().max(1).to_string()),
+        ..ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many")
     }
 }
 
@@ -771,37 +1030,37 @@ pub struct Reply {
     bytes: Option<usize>,
 }
 
-/// An IP the fleet knows, or a refusal: the pilot never aims the radio
-/// at an address it was handed.
-fn known_rabbit(app: &AppState, ip: &str) -> Result<IpAddr, ApiError> {
-    let ip: IpAddr = ip
-        .parse()
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "bad_ip"))?;
-    if !app.fleet.snapshot().iter().any(|r| r.ip == ip) {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown_rabbit"));
+/// A rabbit named in a request: a MAC of the right shape, owned by one
+/// of the person's households. The radio is never aimed at an address.
+fn my_rabbit(
+    app: &AppState,
+    me: &Signed,
+    mac: &str,
+) -> Result<clapier_accounts::Ownership, ApiError> {
+    if !mac_ok(mac) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    Ok(ip)
+    me.rabbit(app, mac)
 }
 
 #[derive(serde::Deserialize)]
 pub struct CtlRequest {
-    ip: String,
+    mac: String,
     cmd: String,
 }
 
 async fn api_ctl(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Json(req): Json<CtlRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    let ip = known_rabbit(&app, &req.ip)?;
+    my_rabbit(&app, &me, &req.mac)?;
     let cmd = vet_ctl(&req.cmd)?;
-    match ctl_send(ip, &cmd).await {
-        Ok(reply) => Ok(Json(Reply {
-            reply: Some(reply),
-            bytes: None,
-        })),
-        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "no_reply")),
-    }
+    let reply = order(&app, &req.mac, &cmd).await?;
+    Ok(Json(Reply {
+        reply: Some(reply),
+        bytes: None,
+    }))
 }
 
 impl From<firmware::Rejected> for ApiError {
@@ -812,7 +1071,7 @@ impl From<firmware::Rejected> for ApiError {
 
 #[derive(serde::Deserialize)]
 pub struct FirmwareRequest {
-    ip: String,
+    mac: String,
     /// An image's file name, as the status lists it.
     name: String,
     /// `false` has the rabbit fetch and verify, and write nothing.
@@ -823,41 +1082,120 @@ pub struct FirmwareRequest {
 /// it must find are computed from the file as it is served right now.
 async fn api_firmware(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Json(req): Json<FirmwareRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    let ip = known_rabbit(&app, &req.ip)?;
+    let owned = my_rabbit(&app, &me, &req.mac)?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
     let name = firmware::listed_name(&req.name).ok_or(firmware::Rejected::Name)?;
-    let bin = tokio::fs::read(firmware::dir(&overlay).join(name))
-        .await
-        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?;
+    // the image as this rabbit will fetch it: its household's, else the tribe's
+    let own = household_dir(&overlay, &owned.household)
+        .join("vl/fw")
+        .join(name);
+    let bin = match tokio::fs::read(&own).await {
+        Ok(bin) => bin,
+        Err(_) => tokio::fs::read(firmware::dir(&overlay).join(name))
+            .await
+            .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?,
+    };
     firmware::check(&bin)?;
     let verb = if req.flash { "fw" } else { "fwcheck" };
     let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &bin)))?;
-    match ctl_send(ip, &cmd).await {
-        Ok(reply) => Ok(Json(Reply {
-            reply: Some(reply),
-            bytes: Some(bin.len()),
-        })),
-        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "no_reply")),
+    let reply = order(&app, &req.mac, &cmd).await?;
+    if req.flash {
+        app.audit(
+            clapier_accounts::audit::Entry::new("rabbit.flashed")
+                .account(&me.account.id)
+                .household(&owned.household)
+                .rabbit(&req.mac)
+                .ip(me.ip),
+        );
     }
+    Ok(Json(Reply {
+        reply: Some(reply),
+        bytes: Some(bin.len()),
+    }))
+}
+
+/// A household's own files: its sounds and firmware images, served to
+/// its rabbits only (`clapier_vl::respond_for`).
+pub fn household_dir(overlay: &std::path::Path, household: &Id) -> PathBuf {
+    overlay.join("households").join(household.as_str())
+}
+
+/// Which household an upload goes to: one the person belongs to.
+#[derive(serde::Deserialize)]
+pub struct ForHousehold {
+    household: String,
+}
+
+fn upload_target(app: &AppState, me: &Signed, q: &ForHousehold) -> Result<(PathBuf, Id), ApiError> {
+    let household = Id::parse(&q.household)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_household"))?;
+    me.role_in(app, &household)?;
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+    };
+    Ok((household_dir(&overlay, &household), household))
+}
+
+/// The bytes a household keeps, in the folders quotas count.
+async fn household_bytes(dir: &std::path::Path) -> u64 {
+    let mut total = 0;
+    for sub in ["vl/sound", "vl/fw"] {
+        if let Ok(mut entries) = tokio::fs::read_dir(dir.join(sub)).await {
+            while let Ok(Some(e)) = entries.next_entry().await {
+                if let Ok(meta) = e.metadata().await
+                    && meta.is_file()
+                {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Refuses an upload that would take a household past its quota (on a
+/// hosted clapier), counting what it would replace as freed.
+async fn within_quota(
+    app: &AppState,
+    dir: &std::path::Path,
+    replaced: &std::path::Path,
+    adding: usize,
+) -> Result<(), ApiError> {
+    let Some(quota) = app.quota else {
+        return Ok(());
+    };
+    let freed = tokio::fs::metadata(replaced)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if household_bytes(dir).await - freed + adding as u64 > quota {
+        return Err(ApiError {
+            detail: Some(quota.to_string()),
+            ..ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "quota")
+        });
+    }
+    Ok(())
 }
 
 /// Keeps an uploaded firmware (a `.sim`, or a raw image) where the
 /// rabbits can fetch it. Nothing that is not a firmware is kept.
 async fn api_firmware_upload(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Path(name): Path<String>,
+    Query(q): Query<ForHousehold>,
     body: axum::body::Bytes,
 ) -> Result<Json<Reply>, ApiError> {
-    let Some(overlay) = app.tree.overlay.clone() else {
-        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
-    };
+    let (home, _) = upload_target(&app, &me, &q)?;
     let name = firmware::file_name(&name)?;
     let bin = firmware::image(&body)?;
-    let dir = firmware::dir(&overlay);
+    let dir = home.join("vl/fw");
+    within_quota(&app, &home, &dir.join(&name), bin.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {
         tokio::fs::create_dir_all(&dir).await?;
@@ -908,13 +1246,13 @@ fn looks_like_mp3(bytes: &[u8]) -> bool {
 /// Keeps an uploaded MP3 where every rabbit can stream it.
 async fn api_sound_upload(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Path(name): Path<String>,
+    Query(q): Query<ForHousehold>,
     body: axum::body::Bytes,
 ) -> Result<Json<Reply>, ApiError> {
     let unprocessable = |code| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code);
-    let Some(overlay) = app.tree.overlay.clone() else {
-        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
-    };
+    let (home, _) = upload_target(&app, &me, &q)?;
     let name = sound_name(&name).ok_or_else(|| unprocessable("sound_name"))?;
     if body.len() > SOUND_MAX {
         return Err(unprocessable("sound_size"));
@@ -922,7 +1260,8 @@ async fn api_sound_upload(
     if !looks_like_mp3(&body) {
         return Err(unprocessable("sound_shape"));
     }
-    let dir = overlay.join("common/vl/sound");
+    let dir = home.join("vl/sound");
+    within_quota(&app, &home, &dir.join(&name), body.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {
         tokio::fs::create_dir_all(&dir).await?;
@@ -945,20 +1284,58 @@ async fn api_sound_upload(
     }
 }
 
-/// Every .mp3 the overlay can serve, as the /vl paths the rabbits ask:
-/// the tribe's, then each rabbit's own.
-async fn sound_library(app: &AppState) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(overlay) = &app.tree.overlay else {
-        return out;
-    };
-    let mut roots = vec![overlay.join("common/vl")];
-    for rabbit in app.fleet.snapshot() {
-        if let Some(mac) = rabbit.mac {
-            roots.push(overlay.join("rabbits").join(mac).join("vl"));
+/// Removes one of a household's sounds.
+async fn api_sound_delete(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+    Path(name): Path<String>,
+    Query(q): Query<ForHousehold>,
+) -> Result<StatusCode, ApiError> {
+    let (home, _) = upload_target(&app, &me, &q)?;
+    let name = sound_name(&name)
+        .ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "sound_name"))?;
+    remove_kept(&home.join("vl/sound").join(name)).await
+}
+
+/// Removes one of a household's firmware images.
+async fn api_firmware_delete(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+    Path(name): Path<String>,
+    Query(q): Query<ForHousehold>,
+) -> Result<StatusCode, ApiError> {
+    let (home, _) = upload_target(&app, &me, &q)?;
+    let name = firmware::listed_name(&name).ok_or(firmware::Rejected::Name)?;
+    remove_kept(&home.join("vl/fw").join(name)).await
+}
+
+async fn remove_kept(path: &std::path::Path) -> Result<StatusCode, ApiError> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(ApiError::new(StatusCode::NOT_FOUND, "file_missing"))
         }
+        Err(_) => Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "remove_failed",
+        )),
     }
-    for root in roots {
+}
+
+/// A file one may play or flash, and whose it is: `None` the tribe's
+/// (the operator's, shared by every household here), else a household's.
+#[derive(serde::Serialize, Clone)]
+pub struct Shelf<T> {
+    #[serde(flatten)]
+    item: T,
+    household: Option<Id>,
+}
+
+/// Every .mp3 the overlay can serve under `root`, as the /vl paths the
+/// rabbits ask.
+async fn sound_library(root: PathBuf) -> Vec<String> {
+    let mut out = Vec::new();
+    for root in [root] {
         // a small tree, walked a few levels deep and no further
         let mut dirs = vec![(root, String::from("/vl"), 0u8)];
         while let Some((dir, prefix, depth)) = dirs.pop() {
@@ -989,13 +1366,10 @@ async fn sound_library(app: &AppState) -> Vec<String> {
     out
 }
 
-/// Every image the overlay holds, by file name.
-async fn firmware_library(app: &AppState) -> Vec<FirmwareView> {
+/// Every image a folder holds, by file name.
+async fn firmware_library(dir: PathBuf) -> Vec<FirmwareView> {
     let mut out = Vec::new();
-    let Some(overlay) = &app.tree.overlay else {
-        return out;
-    };
-    if let Ok(mut entries) = tokio::fs::read_dir(firmware::dir(overlay)).await {
+    if let Ok(mut entries) = tokio::fs::read_dir(dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().into_owned();
             if firmware::listed_name(&name).is_none() {
@@ -1013,7 +1387,7 @@ async fn firmware_library(app: &AppState) -> Vec<FirmwareView> {
     out
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Clone)]
 pub struct FirmwareView {
     name: String,
     bytes: u64,
@@ -1022,18 +1396,15 @@ pub struct FirmwareView {
 #[derive(serde::Deserialize)]
 pub struct DanceRequest {
     mac: String,
-    ip: String,
     cdl: String,
 }
 
 async fn api_dance(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Json(req): Json<DanceRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    if !mac_ok(&req.mac) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
-    }
-    let ip = known_rabbit(&app, &req.ip)?;
+    my_rabbit(&app, &me, &req.mac)?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -1057,7 +1428,7 @@ async fn api_dance(
         ));
     }
     // Installed either way; a silent rabbit is said, not failed.
-    let reply = ctl_send(ip, "chor /vl/chor/pilot.chor").await.ok();
+    let reply = order(&app, &req.mac, "chor /vl/chor/pilot.chor").await.ok();
     Ok(Json(Reply {
         reply,
         bytes: Some(bytes.len()),
@@ -1072,11 +1443,10 @@ pub struct NameRequest {
 
 async fn api_name(
     State(app): State<Arc<AppState>>,
+    me: Signed,
     Json(req): Json<NameRequest>,
 ) -> Result<StatusCode, ApiError> {
-    if !mac_ok(&req.mac) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
-    }
+    my_rabbit(&app, &me, &req.mac)?;
     let name = vet_name(&req.name)
         .map_err(|code| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code))?;
     let Some(overlay) = app.tree.overlay.clone() else {
@@ -1106,11 +1476,20 @@ async fn api_name(
 async fn serve_content(
     State(app): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     method: Method,
     uri: Uri,
 ) -> Response {
-    let mut resp = clapier_vl::respond(&app.tree, &method, &uri).await;
-    if let Some(mac) = clapier_vl::rabbit_id(&uri) {
+    let peer = access::client_ip(&app, peer.ip(), &headers);
+    let mac = clapier_vl::rabbit_id(&uri);
+    // a rabbit owned is served its household's files too, and only it
+    let household = mac
+        .as_deref()
+        .and_then(|mac| app.store.read(|d| d.household_of(mac).cloned()));
+    let respond =
+        |tree| clapier_vl::respond_for(tree, &method, &uri, household.as_ref().map(Id::as_str));
+    let mut resp = respond(&app.tree).await;
+    if let Some(mac) = mac.clone() {
         let boot = uri.path().ends_with("bc.jsp");
         // A rabbit asking for its bytecode and finding an empty burrow
         // gets garenne installed on the spot, then served normally.
@@ -1119,18 +1498,25 @@ async fn serve_content(
             && resp.status() == axum::http::StatusCode::NOT_FOUND
             && app.adopt(&mac)
         {
-            resp = clapier_vl::respond(&app.tree, &method, &uri).await;
+            resp = respond(&app.tree).await;
         }
-        app.fleet.seen_http(&mac, peer.ip(), boot, Instant::now());
+        app.fleet.seen_http(&mac, peer, boot, Instant::now());
     }
-    record(&app, peer.ip(), method.clone(), &uri, &resp);
+    record(&app, peer, method.clone(), &uri, &resp, mac);
     if method == Method::HEAD {
         *resp.body_mut() = Body::empty();
     }
     resp
 }
 
-fn record(app: &AppState, peer: IpAddr, method: Method, uri: &Uri, resp: &Response) {
+fn record(
+    app: &AppState,
+    peer: IpAddr,
+    method: Method,
+    uri: &Uri,
+    resp: &Response,
+    mac: Option<String>,
+) {
     // Browser reflexes are not traffic worth remembering.
     if uri.path() == "/favicon.ico" {
         return;
@@ -1155,25 +1541,37 @@ fn record(app: &AppState, peer: IpAddr, method: Method, uri: &Uri, resp: &Respon
         uri: uri.to_string(),
         status,
         bytes,
+        mac,
     });
 }
 
 /// Everything the web app shows, in one answer: it asks every few
-/// seconds while it is looked at.
+/// seconds while it is looked at. All of it is the person's: their
+/// households' rabbits, their sounds and images (and the tribe's, shared
+/// by the operator), the requests their rabbits made.
 #[derive(serde::Serialize)]
 pub struct StatusView {
     version: &'static str,
     uptime_s: u64,
-    serving: String,
-    /// The `--rabbit` IP, and how long ago it last asked anything.
+    /// Where the burrow serves from, on disk: for the one running it.
+    serving: Option<String>,
+    /// The `--rabbit` IP, and how long ago it last asked anything (for
+    /// the one running it).
     tagged: Option<Tagged>,
     rabbits: Vec<RabbitView>,
+    /// Rabbits nobody owns, seen near this browser: to claim.
+    nearby: Vec<claim::Nearby>,
     chors: Vec<String>,
     /// The firmware images a rabbit can be handed.
-    firmwares: Vec<FirmwareView>,
+    firmwares: Vec<Shelf<FirmwareView>>,
     /// The MP3s a rabbit can stream, as /vl paths.
-    sounds: Vec<String>,
+    sounds: Vec<Shelf<SoundView>>,
     journal: Vec<HitView>,
+}
+
+#[derive(serde::Serialize, Clone)]
+pub struct SoundView {
+    path: String,
 }
 
 #[derive(serde::Serialize)]
@@ -1186,10 +1584,13 @@ pub struct Tagged {
 /// it has not said yet.
 #[derive(serde::Serialize)]
 pub struct RabbitView {
-    mac: Option<String>,
+    mac: String,
+    /// The household it belongs to.
+    household: Id,
     /// What the person called it; `None` until named.
     name: Option<String>,
-    ip: String,
+    /// Where it was last heard; `None` when not since clapier started.
+    ip: Option<String>,
     version: Option<String>,
     boot_s: Option<u64>,
     pulse_s: Option<u64>,
@@ -1218,15 +1619,27 @@ pub struct HitView {
     uri: String,
     status: u16,
     bytes: usize,
-    /// The peer is a rabbit of the fleet (or the `--rabbit` one).
+    /// Signed by one of the person's rabbits (else a request no rabbit
+    /// signed, shown to the one running the clapier).
     rabbit: bool,
 }
 
-async fn api_status(State(app): State<Arc<AppState>>) -> Json<StatusView> {
+async fn api_status(State(app): State<Arc<AppState>>, me: Signed) -> Json<StatusView> {
+    let admin = me.account.admin;
+    let (mine, households): (Vec<clapier_accounts::Ownership>, Vec<Id>) = app.store.read(|d| {
+        (
+            d.rabbits_of(&me.account.id).into_iter().cloned().collect(),
+            d.households_of(&me.account.id)
+                .into_iter()
+                .map(|(h, _)| h.id.clone())
+                .collect(),
+        )
+    });
+    let macs: Vec<String> = mine.iter().map(|o| o.mac.clone()).collect();
     let journal = app.journal.snapshot();
     let fleet = app.fleet.snapshot();
     let age = |at: Option<Instant>| at.map(|at| at.elapsed().as_secs());
-    let tagged = app.rabbit.map(|ip| Tagged {
+    let tagged = app.rabbit.filter(|_| admin).map(|ip| Tagged {
         ip: ip.to_string(),
         seen_s: journal
             .iter()
@@ -1234,10 +1647,13 @@ async fn api_status(State(app): State<Arc<AppState>>) -> Json<StatusView> {
             .find(|h| h.peer == ip)
             .map(|h| h.at.elapsed().as_secs()),
     });
-    let is_rabbit = |peer: IpAddr| Some(peer) == app.rabbit || fleet.iter().any(|r| r.ip == peer);
     let journal = journal
         .iter()
         .rev()
+        .filter(|hit| match &hit.mac {
+            Some(mac) => macs.contains(mac),
+            None => admin,
+        })
         .map(|hit| HitView {
             ago_ms: u64::try_from(hit.at.elapsed().as_millis()).unwrap_or(u64::MAX),
             peer: hit.peer.to_string(),
@@ -1245,32 +1661,39 @@ async fn api_status(State(app): State<Arc<AppState>>) -> Json<StatusView> {
             uri: hit.uri.clone(),
             status: hit.status.as_u16(),
             bytes: hit.bytes,
-            rabbit: is_rabbit(hit.peer),
+            rabbit: hit.mac.is_some(),
         })
         .collect();
-    let rabbits = fleet
+    let rabbits = mine
         .iter()
-        .map(|r| {
-            let status = r.status.as_ref();
+        .map(|o| {
+            let r = fleet
+                .iter()
+                .find(|r| r.mac.as_deref() == Some(o.mac.as_str()));
+            let status = r.and_then(|r| r.status.as_ref());
+            let pulse = r.and_then(|r| r.pulse.as_ref());
             RabbitView {
-                mac: r.mac.clone(),
-                name: match (&app.tree.overlay, &r.mac) {
-                    (Some(overlay), Some(mac)) => read_name(overlay, mac),
-                    _ => None,
-                },
-                ip: r.ip.to_string(),
-                version: r.pulse.as_ref().map(|p| p.version.clone()),
-                boot_s: age(r.last_boot),
-                pulse_s: age(r.last_pulse),
-                status_s: age(r.last_status),
-                uptime_s: r.pulse.as_ref().map(|p| p.uptime_s),
-                link: r.pulse.as_ref().map(|p| p.link),
+                mac: o.mac.clone(),
+                household: o.household.clone(),
+                name: app
+                    .tree
+                    .overlay
+                    .as_deref()
+                    .and_then(|overlay| read_name(overlay, &o.mac)),
+                ip: r.map(|r| r.ip.to_string()),
+                version: pulse.map(|p| p.version.clone()),
+                boot_s: age(r.and_then(|r| r.last_boot)),
+                pulse_s: age(r.and_then(|r| r.last_pulse)),
+                status_s: age(r.and_then(|r| r.last_status)),
+                uptime_s: pulse.map(|p| p.uptime_s),
+                link: pulse.map(|p| p.link),
                 rssi: status.and_then(|s| s.rssi),
                 ears: status.and_then(|s| s.ears.clone()),
-                ears_up: match (&app.tree.overlay, &r.mac) {
-                    (Some(overlay), Some(mac)) => read_ears_up(overlay, mac),
-                    _ => None,
-                },
+                ears_up: app
+                    .tree
+                    .overlay
+                    .as_deref()
+                    .and_then(|overlay| read_ears_up(overlay, &o.mac)),
                 audio: status.and_then(|s| s.audio.clone()),
                 choreo: status.and_then(|s| s.choreo.clone()),
                 reassoc: status.and_then(|s| s.reassoc),
@@ -1280,23 +1703,47 @@ async fn api_status(State(app): State<Arc<AppState>>) -> Json<StatusView> {
             }
         })
         .collect();
-    let serving = match (&app.tree.base, &app.tree.overlay) {
+    let serving = admin.then(|| match (&app.tree.base, &app.tree.overlay) {
         (Some(base), Some(overlay)) => {
             format!("{} + overlay {}", base.display(), overlay.display())
         }
         (Some(base), None) => base.display().to_string(),
         (None, Some(overlay)) => format!("overlay {}", overlay.display()),
         (None, None) => "nothing (empty tree)".to_string(),
-    };
+    });
+    let mut firmwares = Vec::new();
+    let mut sounds = Vec::new();
+    if let Some(overlay) = app.tree.overlay.clone() {
+        let shelves = std::iter::once((overlay.join("common/vl"), None)).chain(
+            households
+                .iter()
+                .map(|h| (household_dir(&overlay, h).join("vl"), Some(h.clone()))),
+        );
+        for (root, household) in shelves {
+            for item in firmware_library(root.join("fw")).await {
+                firmwares.push(Shelf {
+                    item,
+                    household: household.clone(),
+                });
+            }
+            for path in sound_library(root).await {
+                sounds.push(Shelf {
+                    item: SoundView { path },
+                    household: household.clone(),
+                });
+            }
+        }
+    }
     Json(StatusView {
         version: env!("CARGO_PKG_VERSION"),
         uptime_s: app.started.elapsed().as_secs(),
         serving,
         tagged,
         rabbits,
-        chors: chor_library(&app).await,
-        firmwares: firmware_library(&app).await,
-        sounds: sound_library(&app).await,
+        nearby: claim::nearby(&app, me.ip),
+        chors: chor_library(&app, &macs).await,
+        firmwares,
+        sounds,
         journal,
     })
 }

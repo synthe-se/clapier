@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 
 use clapier::AppState;
 
+mod common;
+
 async fn spawn_server(root: std::path::PathBuf) -> SocketAddr {
     spawn_server_with_overlay(Some(root), None).await
 }
@@ -147,29 +149,21 @@ async fn overlay_routes_the_tribe() {
     }
 }
 
-/// A boot fetch carrying `m=` must land the rabbit in the fleet table.
+/// A boot fetch carrying `m=` must land the rabbit in the fleet table
+/// (and, before the first account, become that account's).
 #[tokio::test]
 async fn fleet_remembers_the_boot_fetch() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let vl = dir.path().join("vl");
-    std::fs::create_dir(&vl).expect("mkdir vl");
-    std::fs::write(vl.join("bc.jsp"), b"BC").expect("write bc.jsp");
-
-    let addr = spawn_server(dir.path().to_path_buf()).await;
-    tokio::task::spawn_blocking(move || {
-        raw_request(
-            addr,
-            b"GET /vl/bc.jsp?v=0.0.0.13&m=00:19:db:9c:28:15&h=4 HTTP/1.0\r\n\r\n",
-        )
-    })
-    .await
-    .expect("join");
-    let status =
-        tokio::task::spawn_blocking(move || raw_request(addr, b"GET /api/status HTTP/1.0\r\n\r\n"))
-            .await
-            .expect("join");
-
-    let json = String::from_utf8_lossy(&status);
+    let b = common::burrow(|_| {}).await;
+    common::send(
+        b.addr,
+        "GET",
+        "/vl/bc.jsp?v=0.0.0.13&m=00:19:db:9c:28:15&h=4",
+        &[],
+        b"",
+    )
+    .await;
+    let lea = common::set_up(&b, "Léa").await;
+    let json = lea.get(&b, "/api/status").await.text();
     assert!(json.contains("\"mac\":\"0019db9c2815\""), "status: {json}");
     assert!(json.contains("\"boot_s\":0"), "status: {json}");
 }
@@ -247,7 +241,7 @@ async fn the_web_app_stands_and_the_pilot_guards() {
     .expect("join");
     assert!(missing.starts_with(b"HTTP/1.0 404"));
 
-    let body = r#"{"ip":"192.168.1.99","cmd":"reboot"}"#;
+    let body = r#"{"mac":"0019db9c2815","cmd":"reboot"}"#;
     let request = format!(
         "POST /api/ctl HTTP/1.0\r\ncontent-type: application/json\r\n\
 content-length: {}\r\n\r\n{body}",
@@ -257,9 +251,9 @@ content-length: {}\r\n\r\n{body}",
         .await
         .expect("join");
     let text = String::from_utf8_lossy(&refused);
-    assert!(text.starts_with("HTTP/1.0 404"), "response: {text}");
+    assert!(text.starts_with("HTTP/1.0 401"), "response: {text}");
     assert!(
-        text.contains(r#"{"code":"unknown_rabbit"}"#),
+        text.contains(r#"{"code":"signed_out"}"#),
         "response: {text}"
     );
 }
@@ -268,40 +262,23 @@ content-length: {}\r\n\r\n{body}",
 /// the status says it.
 #[tokio::test]
 async fn a_rabbit_keeps_its_name() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let overlay = dir.path().join("overlay");
-    std::fs::create_dir(&overlay).expect("mkdir overlay");
-    let addr = spawn_server_with_overlay(None, Some(overlay.clone())).await;
-    tokio::task::spawn_blocking(move || {
-        raw_request(addr, b"GET /vl/bc.jsp?m=00:19:db:9c:28:15 HTTP/1.0\r\n\r\n")
-    })
-    .await
-    .expect("join");
-
-    let body = r#"{"mac":"0019db9c2815","name":" Garen "}"#;
-    let request = format!(
-        "POST /api/name HTTP/1.0\r\ncontent-type: application/json\r\n\
-content-length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    let named = tokio::task::spawn_blocking(move || raw_request(addr, request.as_bytes()))
-        .await
-        .expect("join");
-    assert!(
-        named.starts_with(b"HTTP/1.0 204"),
-        "{}",
-        String::from_utf8_lossy(&named)
-    );
+    let b = common::burrow(|_| {}).await;
+    common::rabbit_calls(&b, "00:19:db:9c:28:15").await;
+    let lea = common::set_up(&b, "Léa").await;
+    let named = lea
+        .call(
+            &b,
+            "POST",
+            "/api/name",
+            serde_json::json!({ "mac": "0019db9c2815", "name": " Garen " }),
+        )
+        .await;
+    assert_eq!(named.status, 204, "{}", named.text());
     assert_eq!(
-        std::fs::read_to_string(overlay.join("rabbits/0019db9c2815/name")).expect("name"),
+        std::fs::read_to_string(b.overlay().join("rabbits/0019db9c2815/name")).expect("name"),
         "Garen\n"
     );
-
-    let status =
-        tokio::task::spawn_blocking(move || raw_request(addr, b"GET /api/status HTTP/1.0\r\n\r\n"))
-            .await
-            .expect("join");
-    let json = String::from_utf8_lossy(&status);
+    let json = lea.get(&b, "/api/status").await.text();
     assert!(json.contains(r#""name":"Garen""#), "status: {json}");
 }
 
@@ -395,32 +372,18 @@ async fn adoption_stays_off_without_garenne_or_mac() {
     assert!(!overlay.join("rabbits").exists(), "no burrow should appear");
 }
 
-fn body_of(response: &[u8]) -> &[u8] {
-    let end = response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .expect("end of headers");
-    &response[end + 4..]
-}
-
 /// The "Wake a rabbit" page has its own address, may reach a rabbit in
 /// setup mode and nothing else, and carries lapin and the address the
-/// rabbit will find this clapier at.
+/// rabbit will find this clapier at - to someone signed in.
 #[tokio::test]
 async fn the_wake_page_carries_lapin_and_the_address() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let overlay = dir.path().join("overlay");
-    std::fs::create_dir(&overlay).expect("mkdir overlay");
-    let addr = spawn_server_with_overlay(None, Some(overlay.clone())).await;
-    let get = move |request: &'static str| {
-        tokio::task::spawn_blocking(move || raw_request(addr, request.as_bytes()))
-    };
-
-    let page = get("GET /wake HTTP/1.0\r\n\r\n").await.expect("join");
-    let text = String::from_utf8_lossy(&page).to_ascii_lowercase();
-    assert!(text.starts_with("http/1.0 200"), "{text}");
-    assert!(text.contains("<!doctype html>"), "{text}");
-    let csp = text
+    let b = common::burrow(|_| {}).await;
+    let overlay = b.overlay();
+    let page = common::send(b.addr, "GET", "/wake", &[], b"").await;
+    assert_eq!(page.status, 200);
+    assert!(page.text().to_ascii_lowercase().contains("<!doctype html>"));
+    let head = page.head.to_ascii_lowercase();
+    let csp = head
         .lines()
         .find_map(|l| l.strip_prefix("content-security-policy: "))
         .expect("a policy");
@@ -435,11 +398,30 @@ async fn the_wake_page_carries_lapin_and_the_address() {
     // that address and nothing broader
     assert_eq!(csp.matches("http").count(), 2, "{csp}");
 
+    // signed out, nothing
+    assert_eq!(
+        common::send(b.addr, "GET", "/api/wake", &[], b"")
+            .await
+            .status,
+        401
+    );
+    let lea = common::set_up(&b, "Léa").await;
+    let with_host = |host: &str| {
+        vec![
+            ("cookie", format!("clapier={}", lea.cookie.clone().unwrap())),
+            ("host", host.to_string()),
+        ]
+    };
     // no lapin yet: said, and the address the browser used is the one
-    let wake = get("GET /api/wake HTTP/1.0\r\nhost: 192.168.1.10:8080\r\n\r\n")
-        .await
-        .expect("join");
-    let json = String::from_utf8_lossy(body_of(&wake)).into_owned();
+    let json = common::send(
+        b.addr,
+        "GET",
+        "/api/wake",
+        &with_host("192.168.1.10:8080"),
+        b"",
+    )
+    .await
+    .text();
     assert!(json.contains(r#""lapin":null"#), "{json}");
     assert!(
         json.contains(r#""server":"192.168.1.10:8080/vl""#),
@@ -448,11 +430,9 @@ async fn the_wake_page_carries_lapin_and_the_address() {
     assert!(json.contains(r#""server_from":"host""#), "{json}");
     assert!(json.contains(r#""overlay":true"#), "{json}");
     assert!(json.contains(r#""adoption":false"#), "{json}");
-    let none = get("GET /api/wake/lapin.sim HTTP/1.0\r\n\r\n")
-        .await
-        .expect("join");
-    assert!(none.starts_with(b"HTTP/1.0 404"));
-    assert!(String::from_utf8_lossy(&none).contains(r#"{"code":"no_lapin"}"#));
+    let none = lea.get(&b, "/api/wake/lapin.sim").await;
+    assert_eq!(none.status, 404);
+    assert_eq!(none.code(), "no_lapin");
 
     // a lapin among the images: named, and handed over as a .sim
     let mut bin = vec![0u8; clapier::firmware::LAPIN_CORE_LEN + 0x2000];
@@ -466,10 +446,9 @@ async fn the_wake_page_carries_lapin_and_the_address() {
     std::fs::create_dir_all(&fw).expect("mkdir fw");
     std::fs::write(fw.join("lapin-0.1.bin"), &bin).expect("write lapin");
 
-    let wake = get("GET /api/wake HTTP/1.0\r\nhost: 192.168.1.10\r\n\r\n")
+    let json = common::send(b.addr, "GET", "/api/wake", &with_host("192.168.1.10"), b"")
         .await
-        .expect("join");
-    let json = String::from_utf8_lossy(body_of(&wake)).into_owned();
+        .text();
     assert!(
         json.contains(&format!(
             r#""lapin":{{"name":"lapin-0.1.bin","version":"0.1","bytes":{}}}"#,
@@ -478,43 +457,33 @@ async fn the_wake_page_carries_lapin_and_the_address() {
         "{json}"
     );
     assert!(json.contains(r#""server":"192.168.1.10/vl""#), "{json}");
-    let sim = get("GET /api/wake/lapin.sim HTTP/1.0\r\n\r\n")
-        .await
-        .expect("join");
-    let head = String::from_utf8_lossy(&sim[..200]).to_ascii_lowercase();
-    assert!(head.starts_with("http/1.0 200"), "{head}");
-    assert!(head.contains("filename=\"lapin-0.1.sim\""), "{head}");
-    let body = body_of(&sim);
-    assert!(body.starts_with(b"-violet-") && body.ends_with(b"-violet-"));
-    assert_eq!(clapier::firmware::image(body), Ok(bin));
+    let sim = lea.get(&b, "/api/wake/lapin.sim").await;
+    assert_eq!(sim.status, 200);
+    assert!(
+        sim.head
+            .to_ascii_lowercase()
+            .contains("filename=\"lapin-0.1.sim\"")
+    );
+    assert!(sim.body.starts_with(b"-violet-") && sim.body.ends_with(b"-violet-"));
+    assert_eq!(clapier::firmware::image(&sim.body), Ok(bin));
 }
 
 /// The address given with --advertise wins over anything guessed.
 #[tokio::test]
 async fn an_advertised_address_is_the_one_given() {
-    let app = AppState::with_advertise(None, None, None, None, Some("10.0.0.2:8080/vl".into()));
-    let router = clapier::router(app);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let addr = listener.local_addr().expect("addr");
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .expect("serve");
-    });
-    let wake = tokio::task::spawn_blocking(move || {
-        raw_request(
-            addr,
-            b"GET /api/wake HTTP/1.0\r\nhost: clapier.local\r\n\r\n",
-        )
+    let b = common::burrow(|c| {
+        c.overlay = None;
+        c.advertise = Some("10.0.0.2:8080/vl".into());
     })
-    .await
-    .expect("join");
-    let json = String::from_utf8_lossy(body_of(&wake)).into_owned();
+    .await;
+    let lea = common::set_up(&b, "Léa").await;
+    let h = [
+        ("cookie", format!("clapier={}", lea.cookie.clone().unwrap())),
+        ("host", "clapier.local".to_string()),
+    ];
+    let json = common::send(b.addr, "GET", "/api/wake", &h, b"")
+        .await
+        .text();
     assert!(json.contains(r#""server":"10.0.0.2:8080/vl""#), "{json}");
     assert!(json.contains(r#""server_from":"flag""#), "{json}");
     assert!(json.contains(r#""overlay":false"#), "{json}");
