@@ -248,7 +248,7 @@ overlay/households/<id>/vl/   a household's sounds and images, for its rabbits o
 overlay/rabbits/<mac>/vl/     one rabbit's own: its bc.jsp, its choreographies
 overlay/rabbits/<mac>/name    what you called it
 overlay/rabbits/<mac>/ears-up where its ears stand when they are up
-overlay/state/                accounts, households, sessions, the audit trail (private)
+overlay/state/clapier.db      accounts, households, sessions, the audit trail (SQLite, private)
 ```
 
 A rabbit's own file wins over its household's, which wins over the
@@ -260,8 +260,10 @@ opens (`/join`, `/verify`, `/recover`), its JSON under `/api`, its files under
 ## Accounts, and a clapier for many households
 
 The same program serves a home and a host. At home, nothing to set: the
-first visitor makes the account. To back up, stop clapier and copy the
-overlay folder; lost every way in, run
+first visitor makes the account. Accounts live in
+`overlay/state/clapier.db` (SQLite); to back them up while clapier runs,
+`./clapier --overlay overlay --backup backup.db`, then copy the overlay's
+other folders; lost every way in, run
 `./clapier --overlay overlay --recovery-codes-for <name>` for new codes.
 
 Hosted for many households, behind an HTTPS proxy:
@@ -273,12 +275,14 @@ $ ./clapier --hosted --public-origin https://clapier.example \
 ```
 
 `--hosted` signs in with passkeys only (`--passwords on` keeps them),
-asks every account for an address (`--email optional`), keeps each
-household to 50 MB (`--quota-mb`), takes registrations by invitation
-(`--registration open` opens them), and asks the first visitor for the
-code clapier prints at start. Mail (address checks, recovery links,
-notices, invitations) goes through the operator's own JMAP server, a
-Stalwart API key as its token; without one, nothing that needs mail is
+asks every account for an address and has it proven before the account
+claims a rabbit or keeps a file (`--email optional`), keeps each
+household to 50 MB (`--quota-mb`), takes registrations from anybody when
+it sends mail (`--registration invite` closes them), forgets accounts
+whose address is never proven after two days, and asks the first visitor
+for the code clapier prints at start. Mail (address checks, recovery
+links, notices, invitations) goes through the operator's own JMAP server,
+a Stalwart API key as its token; without one, nothing that needs mail is
 offered. How it works: [docs/accounts.md](docs/accounts.md); what is
 kept and for how long: [docs/privacy.md](docs/privacy.md).
 

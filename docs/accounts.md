@@ -44,36 +44,79 @@ by the other, and nothing in the model shares anything without it.
 
 ## Where it is kept
 
-Everything above lives in **one JSON document**, `state/clapier.json`
-inside the overlay (or `--state DIR`), with the audit trail beside it in
-`state/audit.jsonl`. The folder is created `0700`, the files `0600`.
+Everything above lives in **one SQLite database**, `state/clapier.db`
+inside the overlay (or `--state DIR`), the audit trail included. The
+folder is created `0700`, the database `0600`. The server reaches it
+through [sqlx](https://github.com/launchbadge/sqlx) on its own tokio
+runtime, with SQLite built in from its sources (no system library to
+match, the same on every target).
 
-Each change is made under one lock on a copy of the state, written to a
-temporary file, flushed to the disk and renamed over the old one; only then
-is the change answered and kept in memory. A crash leaves the old state or
-the new, never half of one; a change the disk refuses changes nothing.
+```
+accounts        id, login (unique whatever its case), handle, password hash,
+                locale, email, email_verified, created, admin
+passkeys        id, account →, cred_id (unique), name, added, used, key (JSON)
+recovery_codes  account →, digest
+households      id, name, created
+members         household →, account →, role (owner|member), since
+rabbits         mac, household →, claimed, claimed_by →, key_id, key_secret, key_issued
+invitations     id, digest, household → (or none: to the clapier), by_account →, expires
+sessions        id, digest, account →, kind (full|recovery), created, seen, ip, agent
+tokens          digest, account →, purpose (verify|recover), address, expires
+audit           at, action, account, household, rabbit, ip   (no foreign keys)
+```
 
-The document carries its `version`. At start, an older one is brought up to
-date step by step (`clapier-accounts/src/store.rs`, `migrate`) after a copy
-of it is kept as `clapier.json.v<N>`; a newer one (someone ran an older
-clapier on a newer state) stops the server rather than being misread.
+Every arrow is a foreign key with `ON DELETE CASCADE` (or `SET NULL`
+for who claimed a rabbit): deleting an account or a household takes what
+hangs from it in the same statement. Secrets are digests, as before; a
+rabbit's key is kept whole, as the server checks HMACs with it.
 
-**Why a file, not an embedded database.** The data is small (an account is
-a few kilobytes; a thousand households fit in a few megabytes), every write
-is a person's gesture, not a stream, and the file is something a person can
-open, read, back up and inspect for what is kept about them. SQLite would
-bring a C library into a program whose release is cross-built for six
-targets without a C toolchain on most of them, and redb would bring a
-format nobody can read without code. The store is behind one type
-(`Store::read`, `Store::write`); should a hosted clapier outgrow rewriting a
-few megabytes per change, a database fits behind the same calls.
+- **One transaction per operation.** A change begins an immediate
+  transaction (`Store::write`, the write lock taken at once, so two
+  writers queue rather than fail half-way), runs its rules on `Db`, and is
+  kept only by `Db::commit`; a refusal, an error or an early return drops
+  it, which rolls it back. A look (`Store::read`) is one deferred
+  transaction: a consistent view that never waits for a writer.
+- **WAL**, a **busy timeout** of five seconds, **foreign keys on**.
+- **`synchronous = FULL`.** A commit waits for the disk. Changes are a
+  person's gestures, a few a minute at most, and the common home is a
+  Raspberry Pi on an SD card that gets unplugged: `NORMAL` keeps the
+  database whole after a power cut but may lose its last commits, a claim
+  among them.
+- **The rabbits' keys are also kept in memory** (`Store::rabbit_key`),
+  reloaded at each committed claim or release: the lines read them on
+  every call a rabbit makes, without a query or a wait.
+- **Migrations** are the numbered files of
+  `crates/clapier-accounts/migrations/`, built into the program and
+  applied in order at start. A released one is never edited; a change is
+  a new file. A database migrated by a newer clapier (a step this one does
+  not know) stops the server rather than being misread. The tests open an
+  empty file, a database left at each earlier step, and a newer one.
+- **A check at start**: `PRAGMA integrity_check` and
+  `PRAGMA foreign_key_check`; a database that fails either is not served
+  (restore a backup, below).
+- **Queries are checked at compile time** against the schema
+  (`sqlx::query!`), from the offline data committed in `.sqlx/`: building
+  (CI, the release) needs no database and no network. After changing a
+  query or adding a migration, `just sqlx` (sqlx-cli) checks them against
+  a fresh database and writes `.sqlx/` anew.
+- **The JSON state of the first accounts** (`state/clapier.json` and
+  `state/audit.jsonl`, from before this database) is imported once into
+  an empty database at start, then set aside as `*.imported`, never
+  deleted: remove them yourself once the clapier runs well.
 
-**Backing up.** Copy the overlay folder: it holds the rabbits' burrows, the
-households' files and `state/`. The state file is replaced atomically, so a
-copy taken while clapier runs is a consistent one; the overlay's other
-files may be mid-upload, so the safe way is `systemctl stop clapier` (or
-`rc-service clapier stop`), copy, start. To restore, put the folder back
-and start clapier: an older state is migrated, a newer one refused.
+**Backing up.** Not by copying `clapier.db` while clapier runs (a WAL
+database is more than one file, and a copy may catch it mid-commit):
+
+```console
+$ ./clapier --overlay overlay --backup /backups/clapier-2026-12-01.db
+```
+
+writes a whole, consistent copy (`VACUUM INTO`), whether clapier runs or
+not. Keep it with a copy of the overlay's other folders (`rabbits/`,
+`households/`, `common/`). To restore: stop clapier, put the copy in
+place as `state/clapier.db` (and remove `clapier.db-wal` and
+`clapier.db-shm` beside it), start clapier: it checks the copy, and
+migrates it if it is older.
 
 ## Getting in
 
@@ -121,8 +164,22 @@ the page was given. JSON bodies add a fourth wall: no form can send them.
 
 **Limits** (in memory, per sliding window): sign-in 20 tries per address
 and 5 failures per login every 15 minutes; registration 5 per address and
-60 in all per hour; recovery links 5 per address and 3 per e-mail address
-per hour; claims as below.
+60 in all per hour (counted whether they succeed or not); recovery links 5
+per address and 3 per e-mail address per hour; claims as below.
+
+**Open doors.** A hosted clapier that sends mail takes registrations from
+anybody by default (`--registration invite` closes them; without mail it
+is by invitation, as nothing could prove an address). What keeps that
+safe, each tested in `crates/clapier/tests/doors.rs`:
+- every account gives an address, and proves it (the link sent to it)
+  before it may claim a rabbit, keep a sound or an image, or invite
+  anyone (`email_unverified` until then; the one running the clapier is
+  not asked);
+- the registration limits above, per address and in all;
+- a household keeps 50 MB at most (`--quota-mb`);
+- an account whose address is never proven is deleted two days after it
+  was made, with its household and files, by the hourly chores: an open
+  door keeps nothing of those who only passed by.
 
 **The first account.** A clapier without accounts asks its first visitor
 for one. At home that visitor must come from a local address (a home
@@ -244,12 +301,13 @@ rabbit's line when it holds one, its control port on a private network,
 and nothing else (`crates/clapier/src/orders.rs`).
 
 The rabbit's key:
-- **created** when the rabbit is claimed (`Data::claim`, `RabbitKey::issue`),
+- **created** when the rabbit is claimed (`Db::claim`, `RabbitKey::issue`),
   destroyed when it is let go or its household is deleted;
-- **stored** in `state/clapier.json`, whole (an HMAC check needs the key
+- **stored** in the `rabbits` table of `state/clapier.db`, whole (an HMAC check needs the key
   itself), under `rabbits[].key`: `{ id, secret, issued }`;
-- **looked up** with `Data::rabbit_key(mac)` or, from the key's public id,
-  `Data::rabbit_by_key(id)`, under `app.store.read(|d| …)`.
+- **looked up** with `Store::rabbit_key(mac)` (in memory, no query) or,
+  in a transaction, `Db::rabbit_key(mac)` and, from the key's public id,
+  `Db::rabbit_by_key(id)`.
 
 The lines consume it (`terrier::StoreKeyring`): handed to the rabbit
 after its claim, proved at every call, its ticket on every fetch. A
