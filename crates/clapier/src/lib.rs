@@ -274,6 +274,21 @@ impl AppState {
             }
             Err(e) => tracing::warn!("housekeeping failed: {e:?}"),
         }
+        // the database's own routine: space back, statistics, the log emptied
+        match self.store.maintain().await {
+            Ok(m) => info!(
+                "accounts database: {} page(s) freed, {} free left, {} KiB, log {}",
+                m.freed_pages,
+                m.free_pages,
+                m.size_bytes / 1024,
+                if m.checkpointed {
+                    "emptied"
+                } else {
+                    "busy, next time"
+                }
+            ),
+            Err(e) => tracing::warn!("accounts database maintenance failed: {e:?}"),
+        }
     }
 
     /// Sends a message in the background: what asked for it is answered

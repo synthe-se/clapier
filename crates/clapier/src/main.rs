@@ -134,6 +134,11 @@ struct Args {
     /// must not exist yet), while clapier runs or not, then exits
     #[arg(long, value_name = "PATH")]
     backup: Option<PathBuf>,
+
+    /// Prints how the accounts' database is doing (its size, free pages,
+    /// write-ahead log, settings, last maintenance), then exits
+    #[arg(long)]
+    db_status: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -286,6 +291,20 @@ async fn main() -> Result<()> {
         .or(args.hosted.then_some(50))
         .map(|mb| mb * 1024 * 1024);
 
+    if (args.db_status || args.backup.is_some()) && !state.join("clapier.db").exists() {
+        anyhow::bail!("no accounts database in {} yet", state.display());
+    }
+    if let Some(to) = args.backup.as_ref().filter(|to| to.exists()) {
+        anyhow::bail!("{} exists: a backup goes to a new file", to.display());
+    }
+    if args.db_status {
+        let store = clapier_accounts::store::Store::open(&state).await?;
+        let health = store.health().await.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        store.close().await;
+        println!("{health}");
+        return Ok(());
+    }
+
     if let Some(to) = &args.backup {
         let store = clapier_accounts::store::Store::open(&state).await?;
         store
@@ -294,7 +313,7 @@ async fn main() -> Result<()> {
             .map_err(|e| anyhow::anyhow!("backup to {}: {e:?}", to.display()))?;
         store.close().await;
         println!(
-            "{} written: a whole copy of {}",
+            "{} written and checked: a whole copy of {}",
             to.display(),
             state.join("clapier.db").display()
         );
@@ -357,6 +376,10 @@ async fn main() -> Result<()> {
     .await?;
     tokio::spawn(clapier::terrier::follow(app.clone()));
     let hub = app.terrier.hub.clone();
+    match app.store.health().await {
+        Ok(health) => info!("{health}"),
+        Err(e) => warn!("accounts database: no health to say ({e:?})"),
+    }
     info!(
         "accounts in {}: {}{}{}",
         state.display(),
@@ -404,7 +427,7 @@ async fn main() -> Result<()> {
             std::time::Duration::from_secs(args.poll_secs),
         ));
     }
-    let router = clapier::router(app);
+    let router = clapier::router(app.clone());
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("cannot bind {}", args.bind))?;
@@ -437,6 +460,8 @@ async fn main() -> Result<()> {
         hub.bye_all("clapier is restarting").await;
     })
     .await?;
+    // the planner's statistics kept, the log folded in and emptied
+    app.store.close().await;
     info!("clapier shut down");
     Ok(())
 }

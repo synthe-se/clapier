@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO maintenance (at, freed_pages, free_pages, size_bytes, checkpointed) VALUES (?1, ?2, ?3, ?4, ?5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "4ba4dfe6dc66a050ce424e32874eb0ddcd6e5cb89d6865a2ad8bcf43adac1b79"
+}

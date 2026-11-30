@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT max(version) AS \"v: i64\" FROM _sqlx_migrations",
+  "describe": {
+    "columns": [
+      {
+        "name": "v: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "c001756d5ada7dcf171563ef329a20a61c02dcce22fbb0a71a0eb9654c58c676"
+}

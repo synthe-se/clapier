@@ -34,7 +34,9 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteAutoVacuum, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 use crate::audit::Entry;
@@ -119,8 +121,133 @@ impl From<sqlx::migrate::MigrateError> for OpenError {
 }
 
 /// The rabbits' keys, by MAC, as the last commit left them: what the
-/// lines read on every call a rabbit makes, without a query.
-type Keys = Arc<RwLock<HashMap<String, RabbitKey>>>;
+/// lines read on every call a rabbit makes, without a query. `None` while
+/// they could not be read again after a change: then no key is served at
+/// all (a released rabbit's key must not outlive its release), and they
+/// are read again every second until they are.
+#[derive(Default)]
+struct KeyMap {
+    map: RwLock<Option<HashMap<String, RabbitKey>>>,
+    /// Reloads to fail on purpose (tests of the stale map).
+    failures: std::sync::atomic::AtomicU32,
+}
+
+type Keys = Arc<KeyMap>;
+
+impl KeyMap {
+    async fn reload(&self, pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        use std::sync::atomic::Ordering;
+        if self
+            .failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(sqlx::Error::PoolTimedOut);
+        }
+        let fresh = load_keys(pool).await?;
+        *self.map.write().expect("keys") = Some(fresh);
+        Ok(())
+    }
+
+    /// After a committed change to the rabbits: read them again, three
+    /// tries; failing that, serve none and keep trying in the background.
+    async fn refresh(self: &Arc<Self>, pool: &SqlitePool) {
+        for attempt in 1..=3u64 {
+            if self.reload(pool).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50 * attempt)).await;
+        }
+        *self.map.write().expect("keys") = None;
+        eprintln!(
+            "clapier state: the rabbits' keys could not be read again; none served until they are"
+        );
+        let (me, pool) = (self.clone(), pool.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if me.reload(&pool).await.is_ok() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// How the database is doing: what the log says at start and
+/// `clapier --db-status` prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Health {
+    pub path: Option<PathBuf>,
+    pub size_bytes: u64,
+    pub page_size: u64,
+    pub free_pages: u64,
+    /// The write-ahead log's size on disk, before the next checkpoint.
+    pub wal_bytes: u64,
+    /// 2: incremental, as every clapier database should be.
+    pub auto_vacuum: i64,
+    /// 1: deleted content overwritten.
+    pub secure_delete: i64,
+    pub schema: i64,
+    pub last_maintenance: Option<Maintenance>,
+}
+
+/// One run of the chores on the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Maintenance {
+    pub at: Unix,
+    /// Pages handed back to the file system.
+    pub freed_pages: u64,
+    /// Free pages left inside the file afterwards.
+    pub free_pages: u64,
+    pub size_bytes: u64,
+    /// The write-ahead log was folded into the database and emptied.
+    pub checkpointed: bool,
+}
+
+impl std::fmt::Display for Health {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let place = self
+            .path
+            .as_ref()
+            .map_or_else(|| "in memory".to_string(), |p| p.display().to_string());
+        write!(
+            f,
+            "accounts database {place}: {} KiB, {} free page(s) of {} B, write-ahead log {} KiB, schema {}, auto_vacuum {}, secure_delete {}",
+            self.size_bytes / 1024,
+            self.free_pages,
+            self.page_size,
+            self.wal_bytes / 1024,
+            self.schema,
+            match self.auto_vacuum {
+                2 => "incremental",
+                1 => "full",
+                _ => "none",
+            },
+            if self.secure_delete == 1 { "on" } else { "off" },
+        )?;
+        match &self.last_maintenance {
+            Some(m) => write!(
+                f,
+                "; last maintenance {}s ago: {} page(s) freed, {} free left, log {}",
+                crate::now().saturating_sub(m.at),
+                m.freed_pages,
+                m.free_pages,
+                if m.checkpointed {
+                    "emptied"
+                } else {
+                    "busy, left for next time"
+                },
+            ),
+            None => write!(f, "; no maintenance yet"),
+        }
+    }
+}
+
+/// Steps of `PRAGMA incremental_vacuum(256)` per chore: each step hands
+/// back 256 pages (1 MiB at 4 KiB) in one short write, the lock released
+/// between steps; at most 64 MiB an hour.
+const VACUUM_STEPS: usize = 64;
 
 pub struct Store {
     pool: SqlitePool,
@@ -148,14 +275,32 @@ async fn load_keys(pool: &SqlitePool) -> Result<HashMap<String, RabbitKey>, sqlx
 }
 
 /// The connection settings every connection gets.
+///
+/// - `secure_delete = ON`: what is deleted is overwritten with zeros, on
+///   its page and on pages that go to the free list. `FAST` would skip the
+///   overwrite whenever it costs an extra write, which is exactly when a
+///   whole page of deleted rows (an account's) goes free. The cost is the
+///   extra writes of a deletion, here a few pages per account deleted.
+/// - `auto_vacuum = INCREMENTAL`, set before the first table of a new
+///   database (migration 3 converts an older one): free pages are handed
+///   back to the file system by the chores, a few at a time.
+/// - `wal_autocheckpoint = 256` pages (1 MiB): the log is folded into the
+///   database that often, so deleted rows' old images do not linger in it;
+///   writes are a person's gestures, so a checkpoint per MiB costs nothing.
+/// - `journal_size_limit = 1 MiB`: the log file is cut back to that after a
+///   checkpoint instead of keeping its largest size forever.
 fn options(path: &Path) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
+        .auto_vacuum(SqliteAutoVacuum::Incremental)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Full)
         .foreign_keys(true)
         .busy_timeout(Duration::from_secs(5))
+        .pragma("secure_delete", "ON")
+        .pragma("wal_autocheckpoint", "256")
+        .pragma("journal_size_limit", "1048576")
 }
 
 /// The database's own checks: whole, and no row pointing nowhere.
@@ -183,17 +328,20 @@ impl Store {
     pub async fn memory() -> Self {
         let options = SqliteConnectOptions::from_str("sqlite::memory:")
             .expect("memory url")
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .pragma("secure_delete", "ON");
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await
             .expect("sqlite in memory");
         MIGRATOR.run(&pool).await.expect("schema");
+        let keys = Keys::default();
+        *keys.map.write().expect("keys") = Some(HashMap::new());
         Self {
             pool,
             path: None,
-            keys: Keys::default(),
+            keys,
         }
     }
 
@@ -220,7 +368,7 @@ impl Store {
             keys: Keys::default(),
         };
         store.import_json(dir).await?;
-        *store.keys.write().expect("keys") = load_keys(&store.pool).await?;
+        store.keys.reload(&store.pool).await?;
         Ok(store)
     }
 
@@ -248,19 +396,163 @@ impl Store {
     }
 
     /// A rabbit's key, from memory: no query, no waiting. Current as of
-    /// the last committed claim or release.
+    /// the last committed claim or release; none at all while the keys
+    /// could not be read again after one.
     pub fn rabbit_key(&self, mac: &str) -> Option<RabbitKey> {
-        self.keys.read().expect("keys").get(mac).cloned()
+        self.keys
+            .map
+            .read()
+            .expect("keys")
+            .as_ref()?
+            .get(mac)
+            .cloned()
+    }
+
+    /// Makes the next `n` reloads of the keys fail (tests).
+    #[doc(hidden)]
+    pub fn fail_key_reloads(&self, n: u32) {
+        self.keys
+            .failures
+            .store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// A consistent copy of the database at `to`, taken while it runs
-    /// (`VACUUM INTO`): what a backup is. `to` must not exist.
+    /// (`VACUUM INTO`): what a backup is. `to` must not exist. The copy is
+    /// then opened and checked whole (`integrity_check`): a backup that
+    /// would not restore is refused, and removed.
     pub async fn backup(&self, to: &Path) -> Result<(), Fail> {
-        let to = to.to_string_lossy().into_owned();
-        sqlx::query!("VACUUM INTO ?1", to)
+        let target = to.to_string_lossy().into_owned();
+        sqlx::query!("VACUUM INTO ?1", target)
             .execute(&self.pool)
             .await?;
+        let copy = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(to)
+                    .read_only(true)
+                    .create_if_missing(false),
+            )
+            .await?;
+        let verdict: Result<String, _> = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&copy)
+            .await;
+        copy.close().await;
+        if !matches!(verdict.as_deref(), Ok("ok")) {
+            let _ = std::fs::remove_file(to);
+            return Err(Fail::Refused("backup_damaged"));
+        }
         Ok(())
+    }
+
+    async fn pragma_int(&self, sql: &'static str) -> Result<i64, Fail> {
+        Ok(sqlx::query_scalar(sql).fetch_one(&self.pool).await?)
+    }
+
+    /// The database's size, free pages, log, settings and last maintenance.
+    pub async fn health(&self) -> Result<Health, Fail> {
+        let page_size = self.pragma_int("PRAGMA page_size").await?;
+        let pages = self.pragma_int("PRAGMA page_count").await?;
+        let free = self.pragma_int("PRAGMA freelist_count").await?;
+        let auto_vacuum = self.pragma_int("PRAGMA auto_vacuum").await?;
+        let secure_delete = self.pragma_int("PRAGMA secure_delete").await?;
+        let schema =
+            sqlx::query_scalar!(r#"SELECT max(version) AS "v: i64" FROM _sqlx_migrations"#)
+                .fetch_one(&self.pool)
+                .await?
+                .unwrap_or(0);
+        let last = sqlx::query!(
+            "SELECT at, freed_pages, free_pages, size_bytes, checkpointed FROM maintenance ORDER BY at DESC, id DESC LIMIT 1"
+        )
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|m| Maintenance {
+            at: unix(m.at),
+            freed_pages: unix(m.freed_pages),
+            free_pages: unix(m.free_pages),
+            size_bytes: unix(m.size_bytes),
+            checkpointed: m.checkpointed != 0,
+        });
+        let wal_bytes = self
+            .path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p.with_extension("db-wal")).ok())
+            .map_or(0, |m| m.len());
+        Ok(Health {
+            path: self.path.clone(),
+            size_bytes: unix(page_size * pages),
+            page_size: unix(page_size),
+            free_pages: unix(free),
+            wal_bytes,
+            auto_vacuum,
+            secure_delete,
+            schema,
+            last_maintenance: last,
+        })
+    }
+
+    /// The chores a healthy SQLite wants, run hourly and safe to run any
+    /// time: free pages handed back a few at a time (never holding the
+    /// write lock for more than one short step), the query planner's
+    /// statistics kept current (`PRAGMA optimize`), the write-ahead log
+    /// folded in and emptied (`wal_checkpoint(TRUNCATE)`: deleted rows'
+    /// old images leave it), and what was done remembered.
+    pub async fn maintain(&self) -> Result<Maintenance, Fail> {
+        let before = self.pragma_int("PRAGMA freelist_count").await?;
+        for _ in 0..VACUUM_STEPS {
+            if self.pragma_int("PRAGMA freelist_count").await? == 0 {
+                break;
+            }
+            sqlx::query("PRAGMA incremental_vacuum(256)")
+                .execute(&self.pool)
+                .await?;
+            // others' writes go between two steps
+            tokio::task::yield_now().await;
+        }
+        sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
+        let checkpointed = self.checkpoint().await?;
+        let free = self.pragma_int("PRAGMA freelist_count").await?;
+        let size = self.pragma_int("PRAGMA page_count").await?
+            * self.pragma_int("PRAGMA page_size").await?;
+        let done = Maintenance {
+            at: now(),
+            freed_pages: unix((before - free).max(0)),
+            free_pages: unix(free),
+            size_bytes: unix(size),
+            checkpointed,
+        };
+        let (at, freed, left, bytes, horizon) = (
+            sql(done.at),
+            sql(done.freed_pages),
+            sql(done.free_pages),
+            sql(done.size_bytes),
+            sql(done.at.saturating_sub(90 * 24 * 3600)),
+        );
+        let mut d = self.write().await?;
+        sqlx::query!(
+            "INSERT INTO maintenance (at, freed_pages, free_pages, size_bytes, checkpointed) VALUES (?1, ?2, ?3, ?4, ?5)",
+            at,
+            freed,
+            left,
+            bytes,
+            checkpointed
+        )
+        .execute(&mut *d.tx)
+        .await?;
+        sqlx::query!("DELETE FROM maintenance WHERE at < ?1", horizon)
+            .execute(&mut *d.tx)
+            .await?;
+        d.commit().await?;
+        Ok(done)
+    }
+
+    /// Folds the write-ahead log into the database and empties its file.
+    /// False when a reader kept it from finishing (it will next time).
+    pub async fn checkpoint(&self) -> Result<bool, Fail> {
+        let (busy, _, _): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(busy == 0)
     }
 
     /// One line of the audit trail, in a transaction of its own.
@@ -270,8 +562,12 @@ impl Store {
         d.commit().await
     }
 
-    /// Closes the pool (a tool that exits).
+    /// Closes the database cleanly (a server that stops, a tool that
+    /// exits): the planner's statistics kept, the log folded in and
+    /// emptied, then the connections closed.
     pub async fn close(&self) {
+        let _ = sqlx::query("PRAGMA optimize").execute(&self.pool).await;
+        let _ = self.checkpoint().await;
         self.pool.close().await;
     }
 
@@ -420,7 +716,7 @@ impl Db {
         if self.rabbits_changed
             && let Some((keys, pool)) = self.keys
         {
-            *keys.write().expect("keys") = load_keys(&pool).await?;
+            keys.refresh(&pool).await;
         }
         Ok(())
     }

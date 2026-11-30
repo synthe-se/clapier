@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT at, freed_pages, free_pages, size_bytes, checkpointed FROM maintenance ORDER BY at DESC, id DESC LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "name": "at",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "maintenance",
+            "name": "at"
+          }
+        }
+      },
+      {
+        "name": "freed_pages",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "maintenance",
+            "name": "freed_pages"
+          }
+        }
+      },
+      {
+        "name": "free_pages",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "maintenance",
+            "name": "free_pages"
+          }
+        }
+      },
+      {
+        "name": "size_bytes",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "maintenance",
+            "name": "size_bytes"
+          }
+        }
+      },
+      {
+        "name": "checkpointed",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "maintenance",
+            "name": "checkpointed"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "b8f242cba944a14d714d004587b74986f36f8e196a7b478f941155d9f39b991c"
+}

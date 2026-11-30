@@ -7,6 +7,14 @@ use clapier_accounts::store::{Db, MIGRATOR, OpenError, Store};
 use clapier_accounts::{Id, Purpose, Role, SessionKind, audit::Entry, legacy, secret};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
+/// The same tests on both stores: in memory (one connection), and on a
+/// file with the production pool (WAL, four connections).
+async fn both() -> Vec<(Store, Option<tempfile::TempDir>)> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = Store::open(dir.path()).await.unwrap();
+    vec![(Store::memory().await, None), (file, Some(dir))]
+}
+
 async fn two_households(d: &mut Db) -> (Id, Id, Id, Id) {
     let lea = d.create_account("Léa").await.unwrap();
     let tom = d.create_account("Tom").await.unwrap();
@@ -17,234 +25,243 @@ async fn two_households(d: &mut Db) -> (Id, Id, Id, Id) {
 
 #[tokio::test]
 async fn logins_are_unique_whatever_their_case() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let first = d.create_account(" Léa ").await.unwrap();
-    assert!(
-        d.account(&first).await.unwrap().unwrap().admin,
-        "the first account runs the clapier"
-    );
-    assert_eq!(
-        d.create_account("LÉA").await.unwrap_err(),
-        "login_taken".into()
-    );
-    let second = d.create_account("Tom").await.unwrap();
-    assert!(!d.account(&second).await.unwrap().unwrap().admin);
-    assert_eq!(d.by_login("tom").await.unwrap().unwrap().id, second);
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let first = d.create_account(" Léa ").await.unwrap();
+        assert!(
+            d.account(&first).await.unwrap().unwrap().admin,
+            "the first account runs the clapier"
+        );
+        assert_eq!(
+            d.create_account("LÉA").await.unwrap_err(),
+            "login_taken".into()
+        );
+        let second = d.create_account("Tom").await.unwrap();
+        assert!(!d.account(&second).await.unwrap().unwrap().admin);
+        assert_eq!(d.by_login("tom").await.unwrap().unwrap().id, second);
+    }
 }
 
 #[tokio::test]
 async fn a_rabbit_is_seen_by_its_household_only() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let (lea, tom, h1, _) = two_households(&mut d).await;
-    d.claim("0019db000001", &h1, Some(&lea)).await.unwrap();
-    assert!(d.rabbit_for(&lea, "0019db000001").await.unwrap().is_some());
-    assert!(d.rabbit_for(&tom, "0019db000001").await.unwrap().is_none());
-    assert!(d.rabbits_of(&tom).await.unwrap().is_empty());
-    assert_eq!(
-        d.claim("0019db000001", &h1, Some(&lea)).await.unwrap_err(),
-        "claim_taken".into()
-    );
-    let (token, _) = d.invite(Some(&h1), &lea).await.unwrap();
-    d.accept(&token, &tom, "Tom").await.unwrap();
-    assert!(d.rabbit_for(&tom, "0019db000001").await.unwrap().is_some());
-    assert!(
-        d.invitation(&token).await.unwrap().is_none(),
-        "an invitation is used once"
-    );
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let (lea, tom, h1, _) = two_households(&mut d).await;
+        d.claim("0019db000001", &h1, Some(&lea)).await.unwrap();
+        assert!(d.rabbit_for(&lea, "0019db000001").await.unwrap().is_some());
+        assert!(d.rabbit_for(&tom, "0019db000001").await.unwrap().is_none());
+        assert!(d.rabbits_of(&tom).await.unwrap().is_empty());
+        assert_eq!(
+            d.claim("0019db000001", &h1, Some(&lea)).await.unwrap_err(),
+            "claim_taken".into()
+        );
+        let (token, _) = d.invite(Some(&h1), &lea).await.unwrap();
+        d.accept(&token, &tom, "Tom").await.unwrap();
+        assert!(d.rabbit_for(&tom, "0019db000001").await.unwrap().is_some());
+        assert!(
+            d.invitation(&token).await.unwrap().is_none(),
+            "an invitation is used once"
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_rabbit_let_go_loses_its_key() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let (lea, _, h1, h2) = two_households(&mut d).await;
-    let key = d.claim("0019db000001", &h1, Some(&lea)).await.unwrap().key;
-    assert_eq!(key.secret.len(), 64);
-    assert_eq!(
-        d.rabbit_by_key(&key.id).await.unwrap().unwrap().mac,
-        "0019db000001"
-    );
-    d.release("0019db000001").await.unwrap();
-    assert!(d.rabbit_key("0019db000001").await.unwrap().is_none());
-    let again = d.claim("0019db000001", &h2, None).await.unwrap().key;
-    assert_ne!(again.secret, key.secret, "a new owner, a new key");
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let (lea, _, h1, h2) = two_households(&mut d).await;
+        let key = d.claim("0019db000001", &h1, Some(&lea)).await.unwrap().key;
+        assert_eq!(key.secret.len(), 64);
+        assert_eq!(
+            d.rabbit_by_key(&key.id).await.unwrap().unwrap().mac,
+            "0019db000001"
+        );
+        d.release("0019db000001").await.unwrap();
+        assert!(d.rabbit_key("0019db000001").await.unwrap().is_none());
+        let again = d.claim("0019db000001", &h2, None).await.unwrap().key;
+        assert_ne!(again.secret, key.secret, "a new owner, a new key");
+    }
 }
 
 #[tokio::test]
 async fn a_household_keeps_an_owner() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let (lea, tom, h1, _) = two_households(&mut d).await;
-    let (token, _) = d.invite(Some(&h1), &lea).await.unwrap();
-    d.accept(&token, &tom, "Tom").await.unwrap();
-    assert_eq!(
-        d.set_role(&h1, &lea, Role::Member).await.unwrap_err(),
-        "last_owner".into()
-    );
-    assert_eq!(d.leave(&h1, &lea).await.unwrap_err(), "last_owner".into());
-    assert_eq!(
-        d.delete_account(&lea).await.unwrap_err(),
-        "household_has_members".into()
-    );
-    d.set_role(&h1, &tom, Role::Owner).await.unwrap();
-    d.leave(&h1, &lea).await.unwrap();
-    assert_eq!(d.role(&tom, &h1).await.unwrap(), Some(Role::Owner));
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let (lea, tom, h1, _) = two_households(&mut d).await;
+        let (token, _) = d.invite(Some(&h1), &lea).await.unwrap();
+        d.accept(&token, &tom, "Tom").await.unwrap();
+        assert_eq!(
+            d.set_role(&h1, &lea, Role::Member).await.unwrap_err(),
+            "last_owner".into()
+        );
+        assert_eq!(d.leave(&h1, &lea).await.unwrap_err(), "last_owner".into());
+        assert_eq!(
+            d.delete_account(&lea).await.unwrap_err(),
+            "household_has_members".into()
+        );
+        d.set_role(&h1, &tom, Role::Owner).await.unwrap();
+        d.leave(&h1, &lea).await.unwrap();
+        assert_eq!(d.role(&tom, &h1).await.unwrap(), Some(Role::Owner));
+    }
 }
 
 #[tokio::test]
 async fn deleting_an_account_takes_what_only_it_held() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let (lea, tom, h1, h2) = two_households(&mut d).await;
-    d.claim("0019db000001", &h1, Some(&lea)).await.unwrap();
-    d.claim("0019db000002", &h2, Some(&tom)).await.unwrap();
-    d.open_session(&lea, SessionKind::Full, None, None)
-        .await
-        .unwrap();
-    d.issue_token(&lea, Purpose::Recover).await.unwrap();
-    d.audit(&Entry::new("signin.ok").account(&lea).ip("192.0.2.1"))
-        .await
-        .unwrap();
-    let removed = d.delete_account(&lea).await.unwrap();
-    assert_eq!(removed.households, vec![h1]);
-    assert_eq!(removed.rabbits, vec!["0019db000001".to_string()]);
-    assert!(d.account(&lea).await.unwrap().is_none());
-    assert_eq!(d.live_sessions(&lea).await.unwrap(), 0);
-    assert!(
-        d.ownership("0019db000002").await.unwrap().is_some(),
-        "Tom's rabbit stays his"
-    );
-    let trail = d.audit_entries(None).await.unwrap();
-    assert_eq!(
-        (trail[0].account.clone(), trail[0].ip.clone()),
-        (None, None),
-        "the line stays, not who"
-    );
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let (lea, tom, h1, h2) = two_households(&mut d).await;
+        d.claim("0019db000001", &h1, Some(&lea)).await.unwrap();
+        d.claim("0019db000002", &h2, Some(&tom)).await.unwrap();
+        d.open_session(&lea, SessionKind::Full, None, None)
+            .await
+            .unwrap();
+        d.issue_token(&lea, Purpose::Recover).await.unwrap();
+        d.audit(&Entry::new("signin.ok").account(&lea).ip("192.0.2.1"))
+            .await
+            .unwrap();
+        let removed = d.delete_account(&lea).await.unwrap();
+        assert_eq!(removed.households, vec![h1]);
+        assert_eq!(removed.rabbits, vec!["0019db000001".to_string()]);
+        assert!(d.account(&lea).await.unwrap().is_none());
+        assert_eq!(d.live_sessions(&lea).await.unwrap(), 0);
+        assert!(
+            d.ownership("0019db000002").await.unwrap().is_some(),
+            "Tom's rabbit stays his"
+        );
+        let trail = d.audit_entries(None).await.unwrap();
+        assert_eq!(
+            (trail[0].account.clone(), trail[0].ip.clone()),
+            (None, None),
+            "the line stays, not who"
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_change_refused_leaves_nothing() {
-    let store = Store::memory().await;
-    {
-        let mut d = store.write().await.unwrap();
-        d.create_account("Léa").await.unwrap();
-        d.commit().await.unwrap();
+    for (store, _dir) in both().await {
+        {
+            let mut d = store.write().await.unwrap();
+            d.create_account("Léa").await.unwrap();
+            d.commit().await.unwrap();
+        }
+        {
+            let mut d = store.write().await.unwrap();
+            d.create_account("Tom").await.unwrap();
+            assert!(d.create_account("léa").await.is_err());
+            // dropped without commit: Tom goes with the refusal
+        }
+        let mut d = store.read().await.unwrap();
+        assert!(d.by_login("Tom").await.unwrap().is_none());
     }
-    {
-        let mut d = store.write().await.unwrap();
-        d.create_account("Tom").await.unwrap();
-        assert!(d.create_account("léa").await.is_err());
-        // dropped without commit: Tom goes with the refusal
-    }
-    let mut d = store.read().await.unwrap();
-    assert!(d.by_login("Tom").await.unwrap().is_none());
 }
 
 #[tokio::test]
 async fn sessions_links_and_codes() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let (lea, _, _, _) = two_households(&mut d).await;
-    let (token, s) = d
-        .open_session(&lea, SessionKind::Full, None, None)
-        .await
-        .unwrap();
-    assert_eq!(d.session(&token).await.unwrap().unwrap().account, lea);
-    assert!(d.session("not a token").await.unwrap().is_none());
-    let (other, _) = d
-        .open_session(&lea, SessionKind::Full, None, None)
-        .await
-        .unwrap();
-    d.close_sessions(&lea, Some(&s.id)).await.unwrap();
-    assert!(d.session(&token).await.unwrap().is_some());
-    assert!(d.session(&other).await.unwrap().is_none());
-
-    let first = d.issue_token(&lea, Purpose::Recover).await.unwrap();
-    let second = d.issue_token(&lea, Purpose::Recover).await.unwrap();
-    assert!(
-        d.take_token(&first).await.unwrap().is_none(),
-        "the newest link only"
-    );
-    assert_eq!(d.take_token(&second).await.unwrap().unwrap().account, lea);
-    assert!(d.take_token(&second).await.unwrap().is_none(), "used once");
-
-    let (shown, kept) = secret::recovery_codes();
-    d.set_recovery(&lea, &kept).await.unwrap();
-    assert!(d.take_recovery_code(&lea, &shown[0]).await.unwrap());
-    assert!(
-        !d.take_recovery_code(&lea, &shown[0]).await.unwrap(),
-        "a code serves once"
-    );
-    assert!(
-        d.take_recovery_code(&lea, &shown[1].to_uppercase())
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let (lea, _, _, _) = two_households(&mut d).await;
+        let (token, s) = d
+            .open_session(&lea, SessionKind::Full, None, None)
             .await
-            .unwrap()
-    );
+            .unwrap();
+        assert_eq!(d.session(&token).await.unwrap().unwrap().account, lea);
+        assert!(d.session("not a token").await.unwrap().is_none());
+        let (other, _) = d
+            .open_session(&lea, SessionKind::Full, None, None)
+            .await
+            .unwrap();
+        d.close_sessions(&lea, Some(&s.id)).await.unwrap();
+        assert!(d.session(&token).await.unwrap().is_some());
+        assert!(d.session(&other).await.unwrap().is_none());
+
+        let first = d.issue_token(&lea, Purpose::Recover).await.unwrap();
+        let second = d.issue_token(&lea, Purpose::Recover).await.unwrap();
+        assert!(
+            d.take_token(&first).await.unwrap().is_none(),
+            "the newest link only"
+        );
+        assert_eq!(d.take_token(&second).await.unwrap().unwrap().account, lea);
+        assert!(d.take_token(&second).await.unwrap().is_none(), "used once");
+
+        let (shown, kept) = secret::recovery_codes();
+        d.set_recovery(&lea, &kept).await.unwrap();
+        assert!(d.take_recovery_code(&lea, &shown[0]).await.unwrap());
+        assert!(
+            !d.take_recovery_code(&lea, &shown[0]).await.unwrap(),
+            "a code serves once"
+        );
+        assert!(
+            d.take_recovery_code(&lea, &shown[1].to_uppercase())
+                .await
+                .unwrap()
+        );
+    }
 }
 
 #[tokio::test]
 async fn a_verified_address_opens_one_account() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let (lea, tom, _, _) = two_households(&mut d).await;
-    d.set_email(&lea, Some("lea@example.org")).await.unwrap();
-    assert!(
-        d.by_email("lea@example.org").await.unwrap().is_none(),
-        "not before it is verified"
-    );
-    d.verify_email(&lea, "lea@example.org").await.unwrap();
-    assert_eq!(
-        d.by_email("LEA@example.org").await.unwrap().unwrap().id,
-        lea
-    );
-    d.set_email(&tom, Some("Lea@Example.org")).await.unwrap();
-    assert_eq!(
-        d.verify_email(&tom, "Lea@Example.org").await.unwrap_err(),
-        "email_taken".into()
-    );
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let (lea, tom, _, _) = two_households(&mut d).await;
+        d.set_email(&lea, Some("lea@example.org")).await.unwrap();
+        assert!(
+            d.by_email("lea@example.org").await.unwrap().is_none(),
+            "not before it is verified"
+        );
+        d.verify_email(&lea, "lea@example.org").await.unwrap();
+        assert_eq!(
+            d.by_email("LEA@example.org").await.unwrap().unwrap().id,
+            lea
+        );
+        d.set_email(&tom, Some("Lea@Example.org")).await.unwrap();
+        assert_eq!(
+            d.verify_email(&tom, "Lea@Example.org").await.unwrap_err(),
+            "email_taken".into()
+        );
+    }
 }
 
 #[tokio::test]
 async fn an_address_never_verified_is_forgotten_after_two_days() {
-    let store = Store::memory().await;
-    let mut d = store.write().await.unwrap();
-    let admin = d.create_account("Admin").await.unwrap();
-    let late = d.create_account("Late").await.unwrap();
-    let fresh = d.create_account("Fresh").await.unwrap();
-    let good = d.create_account("Good").await.unwrap();
-    for id in [&admin, &late, &fresh, &good] {
-        d.set_email(id, Some(&format!("{id}@example.org")))
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        let admin = d.create_account("Admin").await.unwrap();
+        let late = d.create_account("Late").await.unwrap();
+        let fresh = d.create_account("Fresh").await.unwrap();
+        let good = d.create_account("Good").await.unwrap();
+        for id in [&admin, &late, &fresh, &good] {
+            d.set_email(id, Some(&format!("{id}@example.org")))
+                .await
+                .unwrap();
+        }
+        d.verify_email(&good, &format!("{good}@example.org"))
             .await
             .unwrap();
-    }
-    d.verify_email(&good, &format!("{good}@example.org"))
-        .await
-        .unwrap();
-    d.create_household("Late", &late).await.unwrap();
-    d.commit().await.unwrap();
-    // three days ago
-    let old = clapier_accounts::now() as i64 - 3 * 24 * 3600;
-    for id in [&admin, &late, &good] {
-        let id = id.to_string();
-        let mut d = store.write().await.unwrap();
-        d.backdate(&id, old).await;
+        d.create_household("Late", &late).await.unwrap();
         d.commit().await.unwrap();
+        // three days ago
+        let old = clapier_accounts::now() as i64 - 3 * 24 * 3600;
+        for id in [&admin, &late, &good] {
+            let id = id.to_string();
+            let mut d = store.write().await.unwrap();
+            d.backdate(&id, old).await;
+            d.commit().await.unwrap();
+        }
+        let mut d = store.write().await.unwrap();
+        let removed = d.purge_unverified().await.unwrap();
+        assert_eq!(removed.households.len(), 1, "its household went with it");
+        assert!(d.account(&late).await.unwrap().is_none());
+        assert!(
+            d.account(&fresh).await.unwrap().is_some(),
+            "two days to verify"
+        );
+        assert!(d.account(&good).await.unwrap().is_some());
+        assert!(
+            d.account(&admin).await.unwrap().is_some(),
+            "the first account is never purged"
+        );
     }
-    let mut d = store.write().await.unwrap();
-    let removed = d.purge_unverified().await.unwrap();
-    assert_eq!(removed.households.len(), 1, "its household went with it");
-    assert!(d.account(&late).await.unwrap().is_none());
-    assert!(
-        d.account(&fresh).await.unwrap().is_some(),
-        "two days to verify"
-    );
-    assert!(d.account(&good).await.unwrap().is_some());
-    assert!(
-        d.account(&admin).await.unwrap().is_some(),
-        "the first account is never purged"
-    );
 }
 
 /// A pool on a file, without the store's migrations.
@@ -260,10 +277,15 @@ async fn raw(path: &std::path::Path) -> sqlx::SqlitePool {
         .unwrap()
 }
 
+/// What the database says of itself.
+async fn pragma(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
 #[tokio::test]
 async fn from_an_empty_file_and_from_each_earlier_version() {
     let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    assert_eq!(versions, [1, 2], "a new migration gets its test here");
+    assert_eq!(versions, [1, 2, 3, 4], "a new migration gets its test here");
     // from nothing at all
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -273,6 +295,8 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.audit(&Entry::new("account.setup")).await.unwrap();
         d.commit().await.unwrap();
     }
+    let h = store.health().await.unwrap();
+    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (4, 2, 1));
     store.close().await;
     #[cfg(unix)]
     {
@@ -281,34 +305,208 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         assert_eq!(mode(dir.path()), 0o700);
         assert_eq!(mode(&dir.path().join("clapier.db")), 0o600);
     }
-    // from version 1: the accounts, without the audit table
-    let dir = tempfile::tempdir().unwrap();
-    let pool = raw(&dir.path().join("clapier.db")).await;
-    MIGRATOR.run_to(1, &pool).await.unwrap();
-    sqlx::query("INSERT INTO accounts (id, login, login_key, created, handle) VALUES ('0123456789abcdef', 'Léa', 'léa', 1, 'h')")
+    // from each earlier step, as databases of before were made: without
+    // incremental auto_vacuum, with a row to keep
+    for at in 1..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = raw(&dir.path().join("clapier.db")).await;
+        MIGRATOR.run_to(at, &pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO accounts (id, login, login_key, created, handle) VALUES ('0123456789abcdef', 'Léa', 'léa', 1, 'h')",
+        )
         .execute(&pool)
         .await
         .unwrap();
-    assert!(
-        sqlx::query("SELECT 1 FROM audit")
-            .execute(&pool)
-            .await
-            .is_err()
-    );
+        if at < 3 {
+            assert_eq!(
+                pragma(&pool, "PRAGMA auto_vacuum").await,
+                0,
+                "made without it"
+            );
+        }
+        pool.close().await;
+        let store = Store::open(dir.path()).await.unwrap();
+        let mut d = store.write().await.unwrap();
+        assert_eq!(
+            d.by_login("léa").await.unwrap().unwrap().login,
+            "Léa",
+            "kept from step {at}"
+        );
+        d.audit(&Entry::new("after")).await.unwrap();
+        d.commit().await.unwrap();
+        let h = store.health().await.unwrap();
+        assert_eq!((h.schema, h.auto_vacuum), (4, 2), "from step {at}");
+        assert!(
+            store.maintain().await.is_ok(),
+            "the maintenance table is there"
+        );
+        store.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_vacuum_step_survives_an_interruption() {
+    // a database of round two, whose server stopped after the VACUUM of
+    // step 3 but before the step was recorded: it runs again, harmlessly
+    let dir = tempfile::tempdir().unwrap();
+    let pool = raw(&dir.path().join("clapier.db")).await;
+    MIGRATOR.run_to(2, &pool).await.unwrap();
+    sqlx::query("PRAGMA auto_vacuum = INCREMENTAL")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("VACUUM").execute(&pool).await.unwrap();
+    assert_eq!(pragma(&pool, "PRAGMA auto_vacuum").await, 2);
+    let recorded: i64 = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recorded, 2, "the step is not recorded");
     pool.close().await;
     let store = Store::open(dir.path()).await.unwrap();
+    let h = store.health().await.unwrap();
+    assert_eq!((h.schema, h.auto_vacuum), (4, 2));
+}
+
+/// Many accounts, each with something to weigh, then all deleted.
+async fn fill_then_empty(store: &Store, n: usize) {
+    let mut ids = Vec::new();
+    {
+        let mut d = store.write().await.unwrap();
+        for i in 0..n {
+            let id = d.create_account(&format!("person{i:04}")).await.unwrap();
+            d.set_password(&id, Some(&"x".repeat(2000))).await.unwrap();
+            let (_, kept) = secret::recovery_codes();
+            d.set_recovery(&id, &kept).await.unwrap();
+            ids.push(id);
+        }
+        d.commit().await.unwrap();
+    }
     let mut d = store.write().await.unwrap();
-    assert_eq!(
-        d.by_login("léa").await.unwrap().unwrap().login,
-        "Léa",
-        "kept across the migration"
+    for id in &ids {
+        d.delete_account(id).await.unwrap();
+    }
+    d.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn space_comes_back_after_deletions_and_a_chore() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    store.maintain().await.unwrap();
+    fill_then_empty(&store, 400).await;
+    let before = store.health().await.unwrap();
+    assert!(
+        before.free_pages > 100,
+        "deleted rows leave free pages: {before}"
     );
-    d.audit(&Entry::new("after")).await.unwrap();
-    assert_eq!(
-        d.audit_entries(None).await.unwrap().len(),
-        1,
-        "the audit table is there"
+    let done = store.maintain().await.unwrap();
+    let after = store.health().await.unwrap();
+    assert!(done.freed_pages > 100, "{done:?}");
+    assert!(after.free_pages < before.free_pages, "{after}");
+    assert!(
+        after.size_bytes < before.size_bytes,
+        "the file shrinks: {before} / {after}"
     );
+    assert!(done.checkpointed, "nothing kept the log from emptying");
+    // emptied, then only the chore's own line written to it
+    assert!(
+        after.wal_bytes < 64 * 1024,
+        "the log file is cut back: {after}"
+    );
+    assert_eq!(after.last_maintenance.as_ref(), Some(&done), "remembered");
+    let line = after.to_string();
+    assert!(
+        line.contains("incremental") && line.contains("secure_delete on"),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_secret_is_gone_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    const MARK: &str = "$argon2id$v=19$m=19456,t=2,p=1$TRACE-OF-LEA-PASSWORD-HASH";
+    let (lea, key) = {
+        let mut d = store.write().await.unwrap();
+        let lea = d.create_account("Léa").await.unwrap();
+        d.set_password(&lea, Some(MARK)).await.unwrap();
+        let home = d.create_household("Léa", &lea).await.unwrap();
+        let key = d
+            .claim("0019db000001", &home, Some(&lea))
+            .await
+            .unwrap()
+            .key
+            .secret;
+        d.commit().await.unwrap();
+        (lea, key)
+    };
+    store.checkpoint().await.unwrap();
+    let raw = |dir: &std::path::Path| {
+        let mut all = std::fs::read(dir.join("clapier.db")).unwrap();
+        all.extend(std::fs::read(dir.join("clapier.db-wal")).unwrap_or_default());
+        all
+    };
+    let has = |bytes: &[u8], what: &str| bytes.windows(what.len()).any(|w| w == what.as_bytes());
+    let bytes = raw(dir.path());
+    assert!(
+        has(&bytes, MARK) && has(&bytes, &key),
+        "the secrets are in the file before"
+    );
+    {
+        let mut d = store.write().await.unwrap();
+        d.delete_account(&lea).await.unwrap();
+        d.commit().await.unwrap();
+    }
+    store.checkpoint().await.unwrap();
+    let bytes = raw(dir.path());
+    assert!(!has(&bytes, MARK), "the password hash is overwritten");
+    assert!(!has(&bytes, &key), "the rabbit's key is overwritten");
+    assert!(store.rabbit_key("0019db000001").is_none());
+}
+
+#[tokio::test]
+async fn stale_keys_are_never_served() {
+    for (store, _dir) in both().await {
+        let home = {
+            let mut d = store.write().await.unwrap();
+            let lea = d.create_account("Léa").await.unwrap();
+            let home = d.create_household("Léa", &lea).await.unwrap();
+            d.claim("0019db000001", &home, Some(&lea)).await.unwrap();
+            d.commit().await.unwrap();
+            home
+        };
+        assert!(store.rabbit_key("0019db000001").is_some());
+        // the keys cannot be read again after a release: none is served,
+        // not the released one
+        store.fail_key_reloads(4);
+        {
+            let mut d = store.write().await.unwrap();
+            d.release("0019db000001").await.unwrap();
+            d.claim("0019db000002", &home, None).await.unwrap();
+            d.commit().await.unwrap();
+        }
+        assert!(
+            store.rabbit_key("0019db000001").is_none(),
+            "never the released key"
+        );
+        assert!(
+            store.rabbit_key("0019db000002").is_none(),
+            "nothing while stale"
+        );
+        // read again in the background, the map comes back
+        for _ in 0..40 {
+            if store.rabbit_key("0019db000002").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            store.rabbit_key("0019db000002").is_some(),
+            "back once readable"
+        );
+        assert!(store.rabbit_key("0019db000001").is_none());
+    }
 }
 
 #[tokio::test]
@@ -423,7 +621,7 @@ async fn the_json_state_of_before_is_imported_once() {
 }
 
 #[tokio::test]
-async fn a_backup_is_a_database_that_opens() {
+async fn a_backup_is_checked_and_opens() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
     let mut d = store.write().await.unwrap();
