@@ -320,8 +320,9 @@ pub fn vet_ctl(cmd: &str) -> Result<String, Refusal> {
     }
 }
 
-/// `ip[:port][/path]`, 40 characters at most: the config sector's
-/// server field, which garenne reads back without DNS.
+/// `host[:port][/path]`, 40 characters at most: the config sector's
+/// server field. The host is a dotted quad or a name (garenne 0.16
+/// resolves names, as the boot always did).
 fn server_url_ok(url: &str) -> bool {
     let (hostport, path) = match url.find('/') {
         Some(i) => url.split_at(i),
@@ -332,7 +333,7 @@ fn server_url_ok(url: &str) -> bool {
         None => (hostport, None),
     };
     url.len() <= 40
-        && host.parse::<std::net::Ipv4Addr>().is_ok()
+        && (host.parse::<std::net::Ipv4Addr>().is_ok() || wake::host_name_ok(host))
         && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p != 0))
         && path.chars().all(|c| c.is_ascii_graphic())
 }
@@ -371,8 +372,13 @@ mod tests {
             vet_ctl("server 192.168.1.103:80/vl/"),
             Ok("server 192.168.1.103:80/vl/".to_string())
         );
+        assert_eq!(
+            vet_ctl("server clapier.example.org/vl"),
+            Ok("server clapier.example.org/vl".to_string())
+        );
         for refused in [
-            "server r.nabaztag.com/vl",
+            "server clapier.local/vl",
+            "server 300.1.2.3/vl",
             "server 192.168.1.10:0/vl",
             "server 192.168.1.10:http/vl",
             "server 192.168.100.100:8080/a/very/long/path/vl/",
