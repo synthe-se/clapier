@@ -29,8 +29,11 @@ rabbit's brain), the rabbit remote, the firmware flasher and the
 choreography encoder. The release also carries **lapin**, the rabbit's
 firmware (`lapin-*.sim`). Nothing else to install.
 
-1. **Give the rabbit its firmware, once.** Whatever it runs today,
-   Violet's original firmware included:
+1. **Give the rabbit its firmware, once.** From an older firmware
+   (RedoXyde's nabgcc, uplg's) or from lapin itself; a rabbit that never
+   left Violet's own firmware has the same update page, but lapin has
+   not been tested from it yet
+   ([say so first](https://github.com/uplg/nabgcc/issues)):
    - unplug the rabbit, hold the button on its head, plug it back in,
      and let go when its lights turn blue;
    - join the Wi-Fi network it now makes, `NabaztagXX` (no password; on

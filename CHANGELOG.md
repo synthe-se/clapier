@@ -21,8 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The release carries lapin, the Rust firmware (`lapin-*.sim` for the
   rabbit's update page and the web app, `lapin-*.bin` for its rescue
   page), where it carried the C firmware. The README's install starts
-  from any rabbit, Violet's firmware included, through the rabbit's own
-  update page in a browser.
+  from a rabbit on an older firmware, through the rabbit's own update
+  page in a browser (from Violet's own firmware it is not tested yet).
 
 ### Changed
 
