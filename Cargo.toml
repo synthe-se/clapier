@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/clapier",
+    "crates/clapier-accounts",
     "crates/clapier-chor",
     "crates/clapier-flash",
     "crates/clapier-fleet",
@@ -20,28 +21,47 @@ repository = "https://github.com/synthe-se/clapier"
 
 [workspace.dependencies]
 anyhow = "1"
+# passwords: Argon2id, pure Rust (no C toolchain for the cross builds)
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
 axum = "0.8"
+blake2 = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
-getrandom = "0.4"
-hmac = "0.12"
-hyper = "1"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
+serde_json = "1"
+sha2 = "0.11"
+getrandom = "0.4"
 http = "1"
+http-body-util = "0.1"
+# outgoing mail goes through JMAP over HTTPS: hyper's client (axum already carries hyper),
+# rustls with ring, the system's trust roots
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 percent-encoding = "2"
 socket2 = "0.6"
 tempfile = "3"
+uuid = "1"
+# passkeys: kanidm's WebAuthn relying party, pure Rust (crypto-glue)
+webauthn-rs = { version = "0.6", features = ["conditional-ui"] }
+webauthn-rs-proto = "0.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "fs", "io-util", "time", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+clapier-accounts = { path = "crates/clapier-accounts" }
 clapier-chor = { path = "crates/clapier-chor" }
 clapier-fleet = { path = "crates/clapier-fleet" }
 clapier-journal = { path = "crates/clapier-journal" }
 clapier-pages = { path = "crates/clapier-pages" }
 clapier-terrier = { path = "crates/clapier-terrier" }
 clapier-vl = { path = "crates/clapier-vl" }
+
+# Argon2 is slow by design; unoptimised it makes the tests crawl
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = true

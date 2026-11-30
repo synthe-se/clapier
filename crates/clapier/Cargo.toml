@@ -12,22 +12,32 @@ repository.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+clapier-accounts.workspace = true
 clapier-chor.workspace = true
 clapier-fleet.workspace = true
 clapier-journal.workspace = true
 clapier-pages.workspace = true
 clapier-terrier.workspace = true
 clapier-vl.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
+webauthn-rs.workspace = true
+webauthn-rs-proto.workspace = true
 
 [dev-dependencies]
+# the tests' software authenticator: a P-256 key that signs like a passkey
+p256 = { version = "0.14", features = ["ecdsa"] }
+sha2 = "0.11"
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]

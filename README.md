@@ -37,7 +37,11 @@ Nothing else to install.
    address in numbers (`http://192.168.1.10/wake`): the page then knows
    the address your rabbit will need. Or open `http://<server>/` and
    press **Wake a rabbit**.
-3. **Follow the page.** Six steps, one thing to do in each:
+3. **Make your account.** The first visitor of a new clapier makes its
+   first account (from the home network): a name, and a password over
+   plain HTTP, or a passkey where the page is HTTPS. Keep the ten recovery
+   codes it shows. Rabbits that already called this clapier become yours.
+4. **Follow the page.** Six steps, one thing to do in each:
    - it takes lapin into the page, while your phone is still at home;
    - you put the rabbit in setup mode: unplug it, hold the button on its
      head, plug it back in, let go when its lights turn blue;
@@ -48,10 +52,12 @@ Nothing else to install.
    - you give it your Wi-Fi's name and password; the page fills in the
      server's address for it;
    - back on your Wi-Fi, the page waits for the rabbit to call clapier,
-     and lets you name it and ask it for a sign.
+     has you read the colours its lights show to make it yours, then lets
+     you name it and ask it for a sign.
 
 The first time the rabbit calls, clapier adopts it: `garenne.bin` lands
-in `overlay/rabbits/<mac>/`. It fetches its brain again at every start:
+in `overlay/rabbits/<mac>/`. It is nobody's until someone near it proves
+having it at hand (its colours, or a press on its head). It fetches its brain again at every start:
 a bad `bc.jsp` costs unplugging it once, never a dead rabbit.
 
 Good to know:
@@ -91,8 +97,11 @@ Without the page, or from a computer:
 
 ## The web app
 
-One screen, in French or English, light or dark, from a phone to a wide
-display. Each rabbit is a tile: its name, whether it is awake, its
+In French or English, light or dark, from a phone to a wide display. Each
+person sees their own rabbits only, and those of the households they were
+invited into; the menu leads to their household (members, invitations) and
+their account (passkeys, password, address, recovery codes, devices, a
+download of everything kept for them, leaving). Each rabbit is a tile: its name, whether it is awake, its
 address, the garenne it runs and the firmware build under it, then what
 it last said about itself (uptime, Wi-Fi, ears, sound, dance). Beside
 it, the journal: what the rabbits asked the burrow for, newest first.
@@ -104,7 +113,8 @@ it, the journal: what the rabbits asked the burrow for, newest first.
 | **Colour and ears** | Eight colours for its belly. Ears on two sliders, with a rabbit that shows where they will stand before anything is sent, and three poses one tap away. |
 | **Sound** | Every MP3 of the burrow, a volume in percent, and an MP3 dropped from the browser (4 MB at most). |
 | **Firmware** | Drop a `.sim`, have the rabbit check it, flash it. |
-| **Wake a rabbit** | At `/wake`: lapin into a new rabbit from a phone, then your Wi-Fi and this burrow's address, step by step. |
+| **Wake a rabbit** | At `/wake`: lapin into a new rabbit from a phone, then your Wi-Fi and this burrow's address, step by step; at the end it is yours. |
+| **Let it go** | An owner gives a rabbit up: its name and settings go, it keeps working, and whoever has it at hand can make it theirs. |
 
 **Ears that agree on "up".** No two ears have their encoder's zero at
 the same place, so position 0 can mean one ear up and the other folded.
@@ -186,13 +196,14 @@ answer, button press and log line coming up
 road an order takes: the line when the rabbit holds one, the control
 port when it lives on the same network, never anything else.
 
-At home there is nothing to set: a rabbit on garenne 0.16 calls, gets
-a key at its first call (kept in `overlay/rabbits/<mac>/terrier.key`
-and in its settings), and proves it at every call after. A rabbit on
-an older garenne is reached exactly as before. A clapier on the
-internet runs `--pairing claim` (keys are given only to rabbits whose
-owner claimed them, not to whoever calls first in their name) and,
-behind a reverse proxy that passes `Upgrade`, `--behind-proxy`.
+A rabbit's key comes from its claim: once a household claims it (by
+its colours, or by a press on its head, which now works over the line
+too, wherever the rabbit sits), clapier hands the rabbit its key over
+the line that proved it, and the rabbit proves it at every call after.
+At home, a rabbit already owned that calls without its key is given it
+at once; a hosted clapier (`--hosted`) gives keys only after a claim.
+A rabbit on an older garenne is reached exactly as before, on its
+network.
 
 The line proves who is calling; it hides nothing: the rabbit cannot do
 TLS. [What that means](docs/terrier.md#keys-what-is-proved-and-what-is-not).
@@ -221,6 +232,7 @@ the web app sends the same verbs through clapier's gate.
 | `fwcheck`, `fw` `/vl/… LEN ADLER32` | verify a firmware image; verify and flash it |
 | `status` | its status page, line by line |
 | `terrier`, `unpair` | its line home; forget its key, the next call starts without one |
+| `claim NONCE` | blink and wait for a press on its head; answer with a proof under its key |
 | `listen` | not a verb: follow the rabbits' log broadcasts |
 
 The rabbit also answers on its own: `http://<rabbit>/status` is its
@@ -231,17 +243,44 @@ state, line by line.
 ```
 overlay/common/vl/            what every rabbit may ask for
 overlay/common/vl/fw/         firmware images (raw, as the rabbits fetch them)
-overlay/common/vl/sound/      MP3s added from the web app
+overlay/common/vl/sound/      MP3s every household here may play (the operator's)
+overlay/households/<id>/vl/   a household's sounds and images, for its rabbits only
 overlay/rabbits/<mac>/vl/     one rabbit's own: its bc.jsp, its choreographies
 overlay/rabbits/<mac>/name    what you called it
 overlay/rabbits/<mac>/ears-up where its ears stand when they are up
-overlay/rabbits/<mac>/terrier.key the key its line proves (docs/terrier.md)
+overlay/state/                accounts, households, sessions, the audit trail (private)
 ```
 
-A rabbit's own file wins over the tribe's, which wins over the base
-tree (`--root`, the original Violet tree if you serve one). The web
-app answers at `/` and `/wake`, its JSON under `/api`, its files under
+A rabbit's own file wins over its household's, which wins over the
+tribe's, which wins over the base tree (`--root`, the original Violet tree if you serve one). The web
+app answers at `/`, `/wake`, `/account`, `/household` and the pages a link
+opens (`/join`, `/verify`, `/recover`), its JSON under `/api`, its files under
 `/assets`; `/health` answers `ok`.
+
+## Accounts, and a clapier for many households
+
+The same program serves a home and a host. At home, nothing to set: the
+first visitor makes the account. To back up, stop clapier and copy the
+overlay folder; lost every way in, run
+`./clapier --overlay overlay --recovery-codes-for <name>` for new codes.
+
+Hosted for many households, behind an HTTPS proxy:
+
+```console
+$ ./clapier --hosted --public-origin https://clapier.example \
+    --jmap-url https://mail.example.org --jmap-from clapier@example.org \
+    --jmap-token-file /etc/clapier/jmap-token --overlay /srv/clapier
+```
+
+`--hosted` signs in with passkeys only (`--passwords on` keeps them),
+asks every account for an address (`--email optional`), keeps each
+household to 50 MB (`--quota-mb`), takes registrations by invitation
+(`--registration open` opens them), and asks the first visitor for the
+code clapier prints at start. Mail (address checks, recovery links,
+notices, invitations) goes through the operator's own JMAP server, a
+Stalwart API key as its token; without one, nothing that needs mail is
+offered. How it works: [docs/accounts.md](docs/accounts.md); what is
+kept and for how long: [docs/privacy.md](docs/privacy.md).
 
 ## From source
 
@@ -269,6 +308,7 @@ crates/clapier         the server: CLI, router, JSON API, fleet listener, the ra
 crates/clapier-vl      the file service in the rabbit's 2006 HTTP dialect
 crates/clapier-pages   the embedded web app, directory listings
 crates/clapier-fleet   the fleet register, learned from the wire
+crates/clapier-accounts  accounts, households, the rabbits they own, their storage
 crates/clapier-terrier the line a rabbit opens home, the server's half
 crates/clapier-*       journal, choreography encoder, firmware flasher
 web/                   the web app: Svelte 5, Bits UI, Paraglide (fr, en)

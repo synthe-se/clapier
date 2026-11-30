@@ -12,7 +12,7 @@
 //!   frame can be neither replayed (its number is in the header),
 //!   moved, nor reflected.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::frame::{HEADER, TAG};
@@ -53,6 +53,16 @@ impl Key {
     pub fn from_hex(s: &str) -> Option<Key> {
         let b = unhex(s.trim())?;
         Some(Key(b.try_into().ok()?))
+    }
+
+    /// What the rabbit adds to its HTTP fetches (`&t=`) to be served its
+    /// household's files: 16 bytes of `HMAC-SHA256(K, "terrier ticket")`,
+    /// in hex. Unguessable without the key; not secret from whoever
+    /// watches the wire (nothing is).
+    pub fn ticket(&self) -> String {
+        let mut m = HmacSha256::new_from_slice(&self.0).expect("any key length");
+        m.update(b"terrier ticket");
+        hex(&m.finalize().into_bytes()[..16])
     }
 
     /// The session key of one call.
@@ -154,6 +164,7 @@ mod tests {
         assert!(!s.verify(Dir::FromRabbit, &header, b"color 7c5cff", &tag));
         assert!(!s.verify(Dir::FromServer, &header, b"color 7c5cfe", &tag));
         assert_eq!(key().id(), "630dcd29");
+        assert_eq!(key().ticket(), "cba22a738eb2f362f32a5d7ae16a2865");
     }
 
     #[test]

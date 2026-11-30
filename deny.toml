@@ -15,6 +15,9 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
+    # webauthn-rs (kanidm), the passkeys' relying party: file-level copyleft, used
+    # unmodified as a library, which MPL-2.0 allows in an MIT program
+    "MPL-2.0",
 ]
 
 [bans]

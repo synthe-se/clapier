@@ -2,7 +2,8 @@
 	// "Wake a rabbit": six numbered steps, one action and one status line each, from a rabbit on
 	// any firmware to a rabbit at home in this burrow. The phone leaves the home Wi-Fi for the
 	// rabbit's halfway through: everything the steps need is taken into the page first, and the
-	// flow survives a reload (wake.svelte.ts).
+	// flow survives a reload (wake.svelte.ts). At the end, the rabbit it brought in becomes the
+	// person's once they prove it is at hand (Claim.svelte), then gets a name.
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '#lib/api.ts';
 	import { bytes, duration } from '#lib/i18n.svelte.ts';
@@ -10,9 +11,11 @@
 	import { live } from '#lib/live.svelte.ts';
 	import { keepOffline } from '#lib/offline.ts';
 	import { route } from '#lib/route.svelte.ts';
+	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
 	import { newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
+	import Claim from './Claim.svelte';
 	import Icon from './Icon.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
 
@@ -104,7 +107,9 @@
 		adding = true;
 		notLapin = false;
 		try {
-			await api.keepFirmware(file);
+			const household = who.households.find((h) => h.role === 'owner')?.id ?? who.households[0]?.id;
+			if (!household) throw new Error('no household');
+			await api.keepFirmware(file, household);
 			await wake.refresh();
 			notLapin = !wake.info?.lapin;
 		} catch (e) {
@@ -115,7 +120,8 @@
 		}
 	}
 
-	const begin = () => wake.go({ type: 'begin', known: (live.status?.rabbits ?? []).flatMap((r) => (r.mac ? [r.mac] : [])) });
+	// the rabbits known when the flow begins: the person's, and those waiting nearby
+	const begin = () => wake.go({ type: 'begin', known: [...(live.status?.rabbits ?? []), ...(live.status?.nearby ?? [])].map((r) => r.mac) });
 	const ready = $derived(wake.carry === 'ready' && serverOk(s.server) && !editing);
 
 	// ── steps 3 to 5 by forms sent from a new tab, for browsers that keep the page from the rabbit ──
@@ -186,10 +192,12 @@
 	});
 	$effect(() => {
 		if (s.step !== 'welcome' || s.rabbit || !live.status) return;
-		const mac = newcomer(live.status.rabbits, s.known, s.sentAt, Date.now());
+		const mac = newcomer([...live.status.rabbits, ...live.status.nearby], s.known, s.sentAt, Date.now());
 		if (mac) wake.go({ type: 'met', mac });
 	});
 	const met = $derived(s.rabbit ? live.status?.rabbits.find((r) => r.mac === s.rabbit) : undefined);
+	// the rabbit met, still nobody's: it is claimed here first
+	const unclaimed = $derived(s.rabbit && !met ? live.status?.nearby.find((r) => r.mac === s.rabbit) : undefined);
 	const metAwake = $derived(!!met && met.pulse_s !== null && met.pulse_s <= AWAKE_S);
 	const waited = $derived(s.sentAt ? Math.max(0, (now - s.sentAt) / 1000) : 0);
 	const home = $derived(!!live.status && !live.lost);
@@ -210,7 +218,7 @@
 		e.preventDefault();
 		if (!met?.mac || !name.trim()) return;
 		void gesture('name', async () => {
-			await api.name(met.mac!, name);
+			await api.name(met.mac, name);
 			await live.refresh();
 			return m.name_saved({ name: name.trim() });
 		});
@@ -218,7 +226,7 @@
 	const sign = (cmd: string) =>
 		met &&
 		gesture(cmd, async () => {
-			const r = await api.ctl(met.ip, cmd);
+			const r = await api.ctl(met.mac, cmd);
 			return r.reply === null ? m.reply_silent({ name: metName }) : m.reply_said({ name: metName, reply: r.reply });
 		});
 	function openBurrow(e: MouseEvent) {
@@ -548,7 +556,7 @@
 								<div class="glyph" class:awake={metAwake}><RabbitAvatar ears={null} awake={metAwake} size={72} /></div>
 								<div>
 									<p class="met-title">{met.name ? m.wake_welcome_met_named({ name: met.name }) : m.wake_welcome_met()}</p>
-									<p class="hint">{m.wake_welcome_met_body({ ip: met.ip })} <span class="mono">{formatMac(met.mac ?? '')}</span></p>
+									<p class="hint">{met.ip ? m.wake_welcome_met_body({ ip: met.ip }) : ''} <span class="mono">{formatMac(met.mac)}</span></p>
 								</div>
 							</div>
 							{#if !met.name}
@@ -574,6 +582,16 @@
 								<button class="btn ghost" onclick={() => wake.again()}>{m.wake_welcome_another()}</button>
 								<a class="btn primary big" href="/" onclick={openBurrow}>{m.wake_welcome_open()}</a>
 							</div>
+						{:else if unclaimed}
+							<div class="met">
+								<div class="glyph"><RabbitAvatar ears={null} awake={unclaimed.pulse_s !== null} size={72} /></div>
+								<div>
+									<p class="met-title">{m.wake_welcome_met()}</p>
+									<p class="hint"><span class="mono">{formatMac(unclaimed.mac)}</span></p>
+								</div>
+							</div>
+							<h3 class="label">{m.wake_welcome_claim()}</h3>
+							<Claim mac={unclaimed.mac} button={unclaimed.button} onclaimed={() => {}} />
 						{:else}
 							<p>{m.wake_welcome_back()}</p>
 							<p class="status" role="status">

@@ -24,71 +24,83 @@ use crate::AppState;
 /// radio may be retransmitting.
 pub const LINE_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// A rabbit as the API names it: by its MAC when known, and where it
-/// was last heard.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rabbit {
-    pub mac: Option<String>,
-    pub ip: IpAddr,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum NoReply {
-    /// No line, and no LAN road to its address.
+    /// No line, and no LAN road to its address; or an owned rabbit, on a
+    /// line its key did not open, asked more than a claim asks.
     Unreachable,
     /// The road is there; the answer did not come.
     Silent,
 }
 
-/// An address a LAN road may be taken to: private, link-local,
-/// loopback (a rabbit beside the server, a test), never public.
+/// A claim by the button waits for a person to press the rabbit's head.
+pub const CLAIM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What a claim asks: lights, the press, a salute, a ping. All an owned
+/// rabbit takes on a line its key did not open (docs/terrier.md).
+pub fn claim_verb(verb: &str) -> bool {
+    verb.starts_with("led ") || verb.starts_with("claim ") || verb == "dance" || verb == "ping"
+}
+
+/// An address a LAN road may be taken to: a network of one's own,
+/// never a public address.
 pub fn on_lan(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
-    }
+    crate::access::is_local(ip)
+}
+
+fn last_seen(app: &AppState, mac: &str) -> Option<IpAddr> {
+    app.fleet
+        .snapshot()
+        .into_iter()
+        .find(|r| r.mac.as_deref() == Some(mac))
+        .map(|r| r.ip)
+}
+
+async fn by_lan(app: &AppState, ip: IpAddr, verb: &str) -> Result<String, NoReply> {
+    crate::ctl_send_to(ip, app.ctl_port, verb)
+        .await
+        .map_err(|_| NoReply::Silent)
 }
 
 /// A verb to a rabbit, its reply awaited.
-pub async fn send(app: &AppState, rabbit: &Rabbit, verb: &str) -> Result<String, NoReply> {
-    if let Some(mac) = &rabbit.mac
-        && app.terrier.hub.is_up(mac)
-    {
-        return match app.terrier.hub.order(mac, verb, LINE_TIMEOUT).await {
+pub async fn send(app: &AppState, mac: &str, verb: &str) -> Result<String, NoReply> {
+    let lan = last_seen(app, mac).filter(|ip| on_lan(*ip));
+    if let Some(line) = app.terrier.hub.line(mac) {
+        if !line.keyed && !claim_verb(verb) && app.store.read(|d| d.rabbit_key(mac).is_some()) {
+            return Err(NoReply::Unreachable);
+        }
+        let within = if verb.starts_with("claim ") {
+            CLAIM_TIMEOUT
+        } else {
+            LINE_TIMEOUT
+        };
+        return match app.terrier.hub.order(mac, verb, within).await {
             Ok(reply) => Ok(reply),
             // the line closed under the order: the LAN may still do
-            Err(OrderError::Gone | OrderError::NoLine) if on_lan(rabbit.ip) => {
-                crate::ctl_send(rabbit.ip, verb)
-                    .await
-                    .map_err(|_| NoReply::Silent)
-            }
+            Err(OrderError::Gone | OrderError::NoLine) => match lan {
+                Some(ip) => by_lan(app, ip, verb).await,
+                None => Err(NoReply::Silent),
+            },
             Err(_) => Err(NoReply::Silent),
         };
     }
-    if on_lan(rabbit.ip) {
-        return crate::ctl_send(rabbit.ip, verb)
-            .await
-            .map_err(|_| NoReply::Silent);
+    match lan {
+        Some(ip) => by_lan(app, ip, verb).await,
+        None => Err(NoReply::Unreachable),
     }
-    Err(NoReply::Unreachable)
 }
 
 /// The rabbit's status page, line by line: over its line when it has
 /// one (the `status` verb), else from its HTTP port on the LAN.
-pub async fn status(app: &AppState, rabbit: &Rabbit) -> Option<String> {
-    if let Some(mac) = &rabbit.mac
-        && app.terrier.hub.is_up(mac)
-    {
-        return app
-            .terrier
-            .hub
-            .order(mac, "status", LINE_TIMEOUT)
+pub async fn status(app: &AppState, mac: &str, ip: IpAddr) -> Option<String> {
+    if app.terrier.hub.is_up(mac) {
+        return send(app, mac, "status")
             .await
             .ok()
             .filter(|s| !s.starts_with("err "));
     }
-    if on_lan(rabbit.ip) {
-        return crate::fetch_status(rabbit.ip).await.ok();
+    if on_lan(ip) {
+        return crate::fetch_status(ip).await.ok();
     }
     None
 }

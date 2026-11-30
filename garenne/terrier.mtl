@@ -33,6 +33,8 @@
 // server once, kept in the settings sector, and tied to the server's
 // name: a rabbit that moves house starts without one.
 
+proto claim_pressed_since 1;;
+
 const TER_PATH = "/vl/terrier";;
 const TER_PROTO = "terrier/1";;
 const TER_VERSION = 1;;
@@ -54,6 +56,11 @@ const TER_KEY = 9;;
 
 const TER_AUTH_OPEN = 0;;
 const TER_AUTH_KEYED = 1;;
+// Ours, not the wire's: the rabbit holds a key, the server does not (it
+// was let go, or claimed elsewhere). It takes a claim and nothing else.
+const TER_AUTH_RESTRICTED = 2;;
+const TER_CLAIM_MS = 45000;;          // a claim waits this long for a press
+const TER_REKEY_MS = 120000;;         // after a press, a new key is taken this long
 
 // The line's states.
 const TER_IDLE = 0;;   // no server to call
@@ -107,6 +114,11 @@ var _ter_tokens = 10;;
 var _ter_tokens_ms = 0;;
 var _ter_hook = nil;;         // test seam: fun [bytes] I, in place of tcp_write
 var _ter_slot_hook = nil;;    // test seam: fun [slot] I, in place of the flash write
+var claim_nonce = nil;;
+var claim_seq = nil;;          // the order awaiting the press, on the line
+var _claim_until = 0;;
+var _claim_pressed_ms = nil;;
+var _claim_phase = 0;;
 var stat_ter_dials = 0;;
 var stat_ter_ups = 0;;
 var stat_ter_orders = 0;;
@@ -161,6 +173,10 @@ fun ter_session_key key_prep mac nr ns =
 // rabbit spends its hashes on these alone.
 fun ter_must_verify type =
     (type == TER_WELCOME) || (type == TER_ORDER) || (type == TER_KEY);;
+
+// What the rabbit's fetches carry (&t=) to be served its household's
+// files: 16 bytes of HMAC-SHA256(K, "terrier ticket"), in hex.
+fun ter_ticket key_prep = hex_str (strsub (hmac_with key_prep "terrier ticket") 0 16);;
 
 // What names a key without showing it: 4 bytes of its hash, in hex.
 fun ter_kid key = if key == nil then "0" else hex_str (strsub (sha256 key) 0 4);;
@@ -312,7 +328,13 @@ fun _ter_open auth =
     _ter_send_ex TER_HELLO 1 (strcat "garenne " GARENNE_VERSION) 1;
     _ter_send TER_PING 0 _ter_pulse_body;
     log_send (strcatlist "terrier: up to " :: clapier_host_header ::
-        (if auth then ", keyed" else ", open") :: nil);
+        (if auth == TER_AUTH_KEYED then ", keyed"
+         else if auth == TER_AUTH_RESTRICTED then ", restricted: it does not know our key"
+         else ", open") :: nil);
+    // The ticket its fetches carry, from the key: two blocks, once.
+    if (auth == TER_AUTH_KEYED) && (fetch_ticket == nil) then
+        (set fetch_ticket = ter_ticket _ter_key_prep; 0)
+    else 0;
     0;;
 
 // The first frame: the server's nonce, the keepalive it wants, and
@@ -346,9 +368,8 @@ fun _ter_welcome flags hdr body tag =
                 )
             )
         )
-        else if _ter_key != nil then
-            (set _ter_retry_ms = TER_STRANGER_MS;
-             _ter_fail "the server does not know our key (unpair on the LAN to start over)")
+        // let go, or claimed elsewhere: a claim is all we take from it
+        else if _ter_key != nil then _ter_open TER_AUTH_RESTRICTED
         else if (flags & TER_F_TAGGED) != 0 then _ter_fail "a tagged welcome on an open line"
         else _ter_open 0
     );;
@@ -370,20 +391,36 @@ fun _ter_slot_write slot =
 // server then closes the line, and the next call is keyed.
 fun _ter_take_key seq body =
     if (strlen body) != 32 then _ter_send TER_ANSWER seq "err key: 32 bytes"
-    else if (_ter_key != nil) && (_ter_auth != TER_AUTH_KEYED) then
-        _ter_send TER_ANSWER seq "err key: only over a keyed line"
+    else if (_ter_key != nil) && (_ter_auth != TER_AUTH_KEYED)
+        && !((_ter_auth == TER_AUTH_RESTRICTED) && (claim_pressed_since TER_REKEY_MS)) then
+        _ter_send TER_ANSWER seq "err key: only over a keyed line, or after a press on my head"
     else
     (
         _ter_slot_write (ter_slot_make (ter_server_mark CLAPIER_HOST CLAPIER_PORT) body);
         set _ter_key = body;
         set _ter_key_prep = nil;
+        set fetch_ticket = nil;
         _ter_send TER_ANSWER seq (strcat "ok key " (ter_kid body));
         log_send (strcat "terrier: key kept, " (ter_kid body))
     );;
 
+// What a claim asks, all a restricted line may (and what a server
+// that lost our key needs to claim us again).
+fun ter_claim_verb v =
+    (((strlen v) > 4) && (!vstrcmp v 0 "led " 0 4))
+        || (((strlen v) > 6) && (!vstrcmp v 0 "claim " 0 6))
+        || (!strcmp v "ping") || (!strcmp v "dance");;
+
+// A claim answers when the head is pressed (claim_end), not now.
 fun _ter_order seq body =
     set stat_ter_orders = stat_ter_orders + 1;
-    _ter_send TER_ANSWER seq (ctl_exec body);;
+    if (_ter_auth == TER_AUTH_RESTRICTED) && !(ter_claim_verb body) then
+        _ter_send TER_ANSWER seq "err restricted: this server does not know my key, claim me again"
+    else if ((strlen body) > 6) && (!vstrcmp body 0 "claim " 0 6) then
+        let ctl_exec body -> r in
+        if !vstrcmp r 0 "ok" 0 2 then (set claim_seq = seq; 0)
+        else _ter_send TER_ANSWER seq r
+    else _ter_send TER_ANSWER seq (ctl_exec body);;
 
 fun _ter_frame type flags seq ref hdr body tag =
     set _ter_last_rx_ms = time_ms;
@@ -588,6 +625,7 @@ fun terrier_unpair =
     if _ter_key != nil then _ter_slot_write (strcat (_ter_zeros 32) (_ter_zeros 8)) else 0;
     set _ter_key = nil;
     set _ter_key_prep = nil;
+    set fetch_ticket = nil;
     if _ter_state == TER_UP then set _ter_reopen = 1 else 0;
     0;;
 
@@ -599,3 +637,70 @@ fun terrier_init =
     set log_mirror = #_ter_log;
     task_start_ex "terrier" TER_TICK_MS #_ter_task;
     0;;
+
+// ---- claim: proof of presence, over the line -------------------------
+//
+// `claim NONCE`: the body lights blink, the rabbit waits for a press on
+// its head (TER_CLAIM_MS), then answers "claim pressed", followed, when
+// it holds a key, by 16 bytes of HMAC-SHA256(K, "claim" | MAC | NONCE)
+// in hex: the press came from the rabbit holding that key, wherever it
+// sits. Over the line the answer waits for the press; on the LAN's port
+// the verb answers at once and the outcome goes to the log channel.
+
+
+fun claim_pressed_since ms =
+    (_claim_pressed_ms != nil) && ((time_ms - _claim_pressed_ms) < ms);;
+
+fun _claim_lights c =
+    led LED_BODY_LEFT c; led LED_BODY_MIDDLE c; led LED_BODY_RIGHT c;
+    0;;
+
+fun _claim_end reply =
+    set claim_nonce = nil;
+    _claim_lights RGB_BLACK;
+    log_send (strcat "claim: " reply);
+    if claim_seq != nil then
+        let claim_seq -> seq in
+        (set claim_seq = nil; _ter_send TER_ANSWER seq reply; 0)
+    else 0;;
+
+fun _claim_task task =
+    if claim_nonce == nil then TaskStop
+    else if (time_ms - _claim_until) >= 0 then (_claim_end "err claim: no press"; TaskStop)
+    else
+    (
+        set _claim_phase = 1 - _claim_phase;
+        _claim_lights (if _claim_phase then 0xffffff else 0x7c5cff);
+        TaskRun
+    );;
+
+fun claim_start nonce =
+    if ((strlen nonce) == 0) || ((strlen nonce) > 64) then "err claim NONCE, 64 characters at most"
+    else
+    (
+        if claim_nonce == nil then (task_start_ex "claim" 300 #_claim_task; 0) else 0;
+        if claim_seq != nil then
+            // a newer claim replaces the one that waited
+            let claim_seq -> seq in (set claim_seq = nil; _ter_send TER_ANSWER seq "err claim: replaced"; 0)
+        else 0;
+        set claim_nonce = nonce;
+        set _claim_until = time_ms + TER_CLAIM_MS;
+        "ok claim waiting for a press"
+    );;
+
+// A click of the head: the press a claim waits for, if one does.
+fun claim_press =
+    if claim_nonce == nil then 0
+    else
+    (
+        set _claim_pressed_ms = time_ms;
+        _claim_end (if _ter_key == nil then "claim pressed"
+            else
+            (
+                if _ter_key_prep == nil then set _ter_key_prep = hmac_prep _ter_key else nil;
+                strcat "claim pressed "
+                    (hex_str (strsub (hmac_with _ter_key_prep
+                        (strcatlist "claim" :: net_mac :: claim_nonce :: nil)) 0 16))
+            ));
+        1
+    );;

@@ -15,7 +15,7 @@ use tokio::time::{Duration, sleep_until, timeout};
 
 use crate::auth::{Dir, Key, Session, nonce};
 use crate::frame::{self, Auth, FLAG_TAGGED, Frame, Header, Kind, MAX_BODY, MAX_FRAME, Welcome};
-use crate::hub::{Admission, Command, Event, LineView, Mode, OrderError, Pairing};
+use crate::hub::{Admission, Command, Event, LineView, Mode, OrderError};
 
 const VERSION: u8 = 1;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -133,7 +133,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
     let ns = nonce();
     let session = match &adm.mode {
         Mode::Keyed(k) => Some(k.session(&adm.call.mac_bytes, &adm.call.nonce, &ns)),
-        Mode::Open => None,
+        Mode::Open { .. } => None,
+    };
+    let (offer, stale) = match &adm.mode {
+        Mode::Open { offer, stale } => (offer.clone(), *stale),
+        Mode::Keyed(_) => (None, false),
     };
     let mut wire = Wire {
         stream,
@@ -172,9 +176,19 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
         peer: adm.peer,
         since: Instant::now(),
         keyed,
+        stale_key: stale,
         version: adm.call.version.clone(),
     };
-    let (id, mut commands) = hub.register(view);
+    let Some((id, mut commands)) = hub.register(view) else {
+        let _ = wire
+            .send(
+                Kind::Bye,
+                0,
+                &frame::bye_body(600, "this rabbit's line is held by its key"),
+            )
+            .await;
+        return;
+    };
     tracing::info!(
         "🐰 {mac} line up from {} ({}, garenne {})",
         adm.peer,
@@ -184,8 +198,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
 
     // An unkeyed rabbit, a server that trusts first contact: its key.
     let mut offered: Option<(u16, Key)> = None;
-    if !keyed && hub.config.pairing == Pairing::FirstContact {
-        let k = Key::generate();
+    if let Some(k) = offer {
         match wire.send(Kind::Key, 0, &k.0).await {
             Ok(seq) => offered = Some((seq, k)),
             Err(_) => {

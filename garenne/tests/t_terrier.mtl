@@ -209,10 +209,67 @@ fun _t_ter_keyed =
     _ter_data nil (strcat T_TER_101 T_TER_WELCOME_KEYED);
     t_int "an unproven server is left" _ter_state TER_WAIT;
     t_true "and called again much later" ((_ter_next_ms - time_ms) >= (TER_STRANGER_MS - 1000));
-    // A server that does not know our key at all.
+    // A server that does not know our key at all (it let us go, or
+    // we were claimed elsewhere): a line restricted to a claim.
     _t_ter_dialed T_TER_KEY (_t_rep "\$11" 8);
     _ter_data nil (strcat T_TER_101 _t_ter_welcome_open);
-    t_int "a keyed rabbit refuses an open line" _ter_state TER_WAIT;
+    t_int "a keyed rabbit takes an open line, restricted" _ter_auth TER_AUTH_RESTRICTED;
+    set leds_breath_color = 0;
+    _ter_data nil (_t_ter_frame TER_ORDER 2 0 "color 102030");
+    let _t_ter_last -> [_ _ _ _ _ body] in
+        _t_contains "a restricted line refuses an order" body "err restricted";
+    t_int "and does not carry it out" leds_breath_color 0;
+    _ter_data nil (_t_ter_frame TER_ORDER 3 0 "led 1 ff0000");
+    let _t_ter_last -> [_ _ _ _ _ body] in
+        t_eq "a claim's lights pass" body "ok led";
+    // A new key, before any press: refused. A claim, a press: proof
+    // under the old key, and the new key taken.
+    _ter_data nil (_t_ter_frame TER_KEY 4 0 (_t_rep "\$44" 32));
+    let _t_ter_last -> [_ _ _ _ _ body] in
+        _t_contains "no new key without a press" body "err key";
+    t_eq "the old key kept" _ter_key T_TER_KEY;
+    set _t_ter_out = nil;
+    _ter_data nil (_t_ter_frame TER_ORDER 5 0 "claim abc123");
+    t_true "a claim waits for the press" (_t_ter_out == nil);
+    claim_press;
+    let _t_ter_last -> [type _ _ _ ref body] in
+    (
+        t_int "the press answers the claim" ref 5;
+        t_eq "with its proof under the key" (ter_lower body)
+            "claim pressed a5aeee54218d00f9297a5f25a7f303d1"
+    );
+    set CLAPIER_HOST = "clapier.example.org";
+    _ter_data nil (_t_ter_frame TER_KEY 6 0 (_t_rep "\$44" 32));
+    t_eq "after a press, the new key" _ter_key (_t_rep "\$44" 32);
+    t_true "and no ticket from the old" (fetch_ticket == nil);
+    0;;
+
+// The claim on the LAN's port: answered at once, the press logged;
+// without a key, a plain press; no press, no claim.
+fun _t_ter_claim_lan =
+    set _ter_key = nil;
+    set claim_seq = nil;
+    _t_contains "claim on the port" (ctl_exec "claim n0nce") "ok claim waiting";
+    t_true "a claim waits" (claim_nonce != nil);
+    t_int "a press answers it" claim_press 1;
+    t_true "the claim is over" (claim_nonce == nil);
+    t_int "a press with no claim is nothing" claim_press 0;
+    _t_contains "a claim needs its nonce" (ctl_exec "claim ") "err";
+    t_true "a recent press" (claim_pressed_since 60000);
+    0;;
+
+// The fetch ticket: from the key, in every fetch.
+fun _t_ter_ticket =
+    t_eq "ticket golden" (ter_lower (ter_ticket (hmac_prep T_TER_KEY)))
+        "cba22a738eb2f362f32a5d7ae16a2865";
+    let net_mac -> km in
+    (
+        set fetch_ticket = nil;
+        t_eq "no ticket, the mac alone" rabbit_query "?m=0123456789ab";
+        set fetch_ticket = "cba22a73";
+        t_eq "with its ticket" rabbit_query "?m=0123456789ab&t=cba22a73";
+        set fetch_ticket = nil
+    );
     0;;
 
 // What a call that does not open says about the next one.
@@ -276,6 +333,8 @@ fun t_terrier =
         _t_ter_keyed;
         _t_ter_refused;
         _t_ter_events;
+        _t_ter_claim_lan;
+        _t_ter_ticket;
         set _ter_hook = nil;
         set _ter_slot_hook = nil;
         set _ter_state = TER_IDLE;

@@ -1,7 +1,7 @@
 <script lang="ts">
-	// The last requests the burrow answered, newest first: the rabbits' own (their bytecode, their
-	// sounds) marked, the rest of the LAN on demand. A list of short facts, not a wide table: it
-	// reads the same on a phone.
+	// The last requests the person's rabbits made (their bytecode, their sounds), newest first;
+	// for the one running the clapier, the requests no rabbit signed too, on demand. A list of
+	// short facts, not a wide table: it reads the same on a phone.
 	import { m } from '#lib/paraglide/messages.js';
 	import type { Hit } from '#lib/api.ts';
 	import { ago, bytes, num } from '#lib/i18n.svelte.ts';
@@ -9,8 +9,10 @@
 
 	interface Props {
 		hits: Hit[];
+		/** The requests no rabbit signed may be shown (to the one running the clapier). */
+		all?: boolean;
 	}
-	let { hits }: Props = $props();
+	let { hits, all: mayAll = false }: Props = $props();
 
 	const PAGE = 25;
 	let onlyRabbits = $state(true);
@@ -24,10 +26,12 @@
 
 <div class="group-head">
 	<h2 class="group-title" id="journal-title">{m.journal_title()}</h2>
-	<div class="segmented actions" role="group" aria-label={m.journal_filter()}>
-		<button class="btn" aria-pressed={onlyRabbits} onclick={() => (onlyRabbits = true)}>{m.journal_rabbits()}</button>
-		<button class="btn" aria-pressed={!onlyRabbits} onclick={() => (onlyRabbits = false)}>{m.journal_all()}</button>
-	</div>
+	{#if mayAll}
+		<div class="segmented actions" role="group" aria-label={m.journal_filter()}>
+			<button class="btn" aria-pressed={onlyRabbits} onclick={() => (onlyRabbits = true)}>{m.journal_rabbits()}</button>
+			<button class="btn" aria-pressed={!onlyRabbits} onclick={() => (onlyRabbits = false)}>{m.journal_all()}</button>
+		</div>
+	{/if}
 </div>
 
 {#if shown.length}

@@ -17,6 +17,13 @@ pub trait Keyring: Send + Sync + 'static {
     fn key(&self, mac: &str) -> Option<Key>;
     fn store(&self, mac: &str, key: &Key) -> io::Result<()>;
     fn forget(&self, mac: &str) -> io::Result<()>;
+    /// Whether the hub may make a key itself for a rabbit that has none
+    /// (`Pairing::FirstContact`). A keyring whose keys come from
+    /// elsewhere (the accounts' claims) says no: the hub then only hands
+    /// over the keys it holds.
+    fn mints(&self) -> bool {
+        true
+    }
 }
 
 /// `rabbits/<mac>/terrier.key` under a root (the overlay), one line of

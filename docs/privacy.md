@@ -1,0 +1,44 @@
+# What clapier keeps, where, and for how long
+
+An inventory of the personal data a clapier holds, for the person running
+it and for the people using it. "The state" is `state/clapier.json` in the
+overlay (or `--state`), readable by clapier's user only. Nothing is sent to
+any third party; mail goes only through the JMAP server the operator
+configured.
+
+| What | Where | How long | How it is removed |
+|---|---|---|---|
+| **Login** (a name the person chose) | the state | as long as the account | deleting the account |
+| **E-mail address** (optional at home; required hosted, with mail set up) and whether it is verified | the state | as long as the account, or until changed or removed | the account page (change, remove), deleting the account |
+| **Password**, as an Argon2id hash with its salt | the state | until changed, or the account deleted; removed when a recovery replaces it | the account page, deleting the account |
+| **Passkeys**: the public key, credential id, signature counter, backup flags, the name given to it, when added and last used | the state | until removed | the account page, a recovery (removes all), deleting the account |
+| **Recovery codes**, as digests | the state | until used, renewed, or the account deleted | using one, renewing them, deleting the account |
+| **Sessions**: a digest of the cookie's token, when opened and last used, the address and a short user agent it was opened from | the state | 30 days unused or a year at most (pruned at start); a recovery session 15 minutes | signing out, *sign out everywhere*, a new password, a recovery, deleting the account |
+| **Links sent by mail** (address check, recovery), as digests | the state | until used or expired: 24 hours (address), 30 minutes (recovery) | using it, a newer one of the same kind, deleting the account |
+| **Invitations**, as digests, who made them, when | the state | until used, withdrawn or expired (7 days) | using it, withdrawing it, the maker deleting their account |
+| **Households**: name, members and roles, since when | the state | as long as a member remains | its last member leaving or deleting their account |
+| **A rabbit's MAC address**, which household owns it, who claimed it, when, its key | the state | as long as the household owns it | letting it go, the household's deletion |
+| **A rabbit's name, ear setting, choreographies** | `overlay/rabbits/<mac>/` | as long as it is owned | letting it go, the household's deletion (its bytecode stays: the rabbit keeps working) |
+| **A household's sounds and firmware images** | `overlay/households/<id>/vl/` | until removed | removing a sound, the household's deletion |
+| **The journal**: the requests rabbits made (address, path, status, size, time) | memory only | the last 200 requests, or until clapier restarts | letting a rabbit go forgets its lines; a restart forgets all |
+| **The fleet**: which MAC was last seen at which IP, its state (uptime, Wi-Fi strength, ears) | memory only | until clapier restarts | a restart |
+| **The audit trail**: sign-ins (and failures), accounts made, passkeys added or removed, recovery used, rabbits claimed, flashed or let go, invitations, membership changes; with the account, the household, the rabbit's MAC and the IP address | `state/audit.jsonl` | a year (pruned at start) | deleting an account removes its id and the addresses from its lines; the action and its date stay |
+| **Rate limits**: addresses, logins and rabbits that tried recently | memory only | the window (15 minutes to an hour), or a restart | expiry, a restart |
+| **Server logs**: every request's address and path, mail subjects sent or failed (never a body, a link or a token) | wherever the operator sends clapier's output | the operator's choice | the operator's |
+
+What **leaves** the clapier: mail, when configured, through the operator's
+JMAP server, to the account's address (address check, recovery link,
+notices of a passkey added or the address changed) or to an address a
+household owner typed (an invitation). Nothing else.
+
+What a person can **take away**: *Download everything* on the account page
+gives a tar archive of their account (without secrets), every household
+they belong to (members, rabbits, names, ear settings, choreographies,
+sounds, firmware images), the journal lines of their rabbits still in
+memory, and the audit lines that name them.
+
+**Not done yet**: retention periods are fixed in the code, not settings;
+the server log is not filtered of addresses; an operator can read the
+state file (it is theirs to keep safe: hosted, encrypt the disk); a
+backup keeps what was deleted after it was made until the backup itself
+is deleted.

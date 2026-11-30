@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use clapier::AppState;
 use clapier_terrier::auth::{Dir, Key, Session, hex};
 use clapier_terrier::frame::{self, FLAG_TAGGED, Header, Kind};
-use clapier_terrier::{Config, Keyring, MemKeyring, Pairing};
+use clapier_terrier::{Config, Pairing};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -113,23 +113,31 @@ async fn main() {
         .nth(1)
         .and_then(|a| a.parse().ok())
         .unwrap_or(1000);
-    let ring = std::sync::Arc::new(MemKeyring::default());
-    let keys: Vec<Key> = (0..n).map(|_| Key::generate()).collect();
-    for (i, k) in keys.iter().enumerate() {
-        ring.store(&mac_of(i as u32).0, k).unwrap();
-    }
-    let terrier = clapier::terrier::Terrier::new(
-        Config {
+    let app = AppState::start(clapier::Config {
+        lines: Config {
             pairing: Pairing::Claim,
             // one address calls for all of them here
             max_per_address: n as usize + 10,
             calls_burst: n + 10,
             ..Config::default()
         },
-        ring,
-        false,
-    );
-    let app = AppState::with_terrier(None, None, None, None, None, terrier);
+        ..clapier::Config::default()
+    })
+    .unwrap();
+    // every rabbit claimed: each has its key, as a hosted burrow's do
+    let keys: Vec<Key> = app
+        .store
+        .write(|d| {
+            let owner = d.create_account("load")?;
+            let home = d.create_household("load", &owner);
+            let mut keys = Vec::new();
+            for i in 0..n {
+                let o = d.claim(&mac_of(i).0, &home, Some(&owner))?;
+                keys.push(Key::from_hex(&o.key.secret).expect("a key"));
+            }
+            Ok(keys)
+        })
+        .unwrap();
     tokio::spawn(clapier::terrier::follow(app.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

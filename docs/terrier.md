@@ -142,14 +142,16 @@ The rabbit cannot do TLS: nothing on the line is secret. What a key
 buys is authenticity: the server knows which rabbit is calling, and the
 rabbit knows it talks to the server that gave it its key.
 
-- **The key.** 32 random bytes from the server's operating system,
-  given to the rabbit once in a KEY frame, kept by the rabbit in its
+- **The key.** The accounts' rabbit key (`docs/accounts.md`): 32
+  random bytes issued when a household claims the rabbit
+  (`Data::claim`), destroyed when it is let go, kept in
+  `state/clapier.json`. clapier hands it to the rabbit in a KEY frame,
+  over the line that just proved the claim; the rabbit keeps it in its
   settings sector (offset 0xE00, 40 bytes: `TER1`, a mark of the
-  server's name and port, the key), kept by clapier in
-  `overlay/rabbits/<mac>/terrier.key` (mode 600) once the rabbit has
-  answered `ok key <id>`. The rabbit presents it by its id (`k`: 4
-  bytes of its SHA-256), never itself. Tied to the server's name: a
-  rabbit that moves house starts without one.
+  server's name and port, the key) and answers `ok key <id>`. It
+  presents it by its id (`k`: 4 bytes of its SHA-256), never itself.
+  Tied to the server's name: a rabbit that moves house starts without
+  one.
 - **Each call.** `Ks = HMAC-SHA256(K, "terrier1" ‖ MAC ‖ Nr ‖ Ns)`, the
   rabbit's nonce from its request, the server's from its WELCOME. The
   server tags its WELCOME under `Ks`, the rabbit its HELLO: each proves
@@ -167,23 +169,46 @@ rabbit knows it talks to the server that gave it its key.
   the rabbit draws from a generator each call reseeds. A keyed call
   costs about eleven blocks (1.5 s) once, nine (1.2 s) after; the rabbit
   makes none while it speaks.
-- **When keys are given.** `--pairing first-contact` (the default)
-  gives one to a rabbit that calls without one when clapier holds none
-  for it: trust on first contact, right at home where a stranger cannot
-  call first. `--pairing claim` gives none but through `Hub::issue_key`,
-  which the accounts will call for a rabbit a person proved is theirs.
-  `--pairing off` keeps every line open.
-- **Starting over.** `garenne-ctl unpair` (on the LAN, or over a keyed
-  line) has the rabbit forget its key; delete
-  `overlay/rabbits/<mac>/terrier.key` on the server side.
+- **When keys are given.** After a claim, on the line that proved it
+  (`claim` then `terrier::hand_key`). At home, also to an owned rabbit
+  that calls without its key (claimed while away, or taken over by the
+  first account): trust on first contact, right where a stranger cannot
+  call first. A hosted clapier (`--hosted`) gives keys after a claim
+  only.
+- **A rabbit nobody owns** has no key: its line is open, as the LAN's
+  control port always was. The accounts send it nothing but a claim's
+  lights and the `claim` verb; it pulses, says its presses and events,
+  and fetches the tribe's files.
+- **A rabbit with a key its clapier does not hold** (let go while
+  away, claimed again elsewhere): the server admits an open line, and
+  the rabbit takes on it only what a claim asks (`led`, `claim`,
+  `ping`, `dance`), and a new key only within two minutes of a press
+  on its head during a `claim`. clapier, on its side, sends an owned
+  rabbit on a line its key did not open nothing but those. Letting a
+  rabbit go first tells it, over its keyed line, to `unpair`.
+- **Proof of presence.** `claim NONCE`: the body lights blink, the
+  rabbit waits 45 s for a press on its head, then answers `claim
+  pressed`, followed when it holds a key by 16 bytes of
+  `HMAC-SHA256(K, "claim" ‖ MAC ‖ NONCE)`. A rabbit claimable has no key
+  on the server's side, so today the press stands on two things: it is
+  said by the line the rabbit opened, and the accounts require the
+  person near the rabbit (the same public address: the household's
+  router). Someone calling in the rabbit's name from elsewhere is not
+  near; someone on the same network is within the household's walls.
+- **Its files.** A rabbit with its key adds to every fetch the ticket
+  it gives (`&t=`, 16 bytes of `HMAC-SHA256(K, "terrier ticket")`).
+  From outside a home network, clapier serves a household's files only
+  to a fetch carrying the right ticket; on a home network, the MAC
+  still suffices, as before. The bytecode itself (`bc.jsp`, fetched by
+  the boot, which knows no key) and the tribe's files are anyone's.
 
 What an attacker can do, honestly:
 
 | Who | Can | Cannot |
 |---|---|---|
 | Anyone on the internet, off the path | call in a rabbit's name (its MAC is printed under it) | get a line in the name of a keyed rabbit, nor push it aside; inject into a line (the TCP sequence numbers are unguessable from afar); order a keyed rabbit |
-| Anyone, before a rabbit's first call, with `first-contact` on an internet clapier | call first and take the key for that MAC | (this is why a clapier on the internet runs `--pairing claim`) |
-| A passive observer on the path (the Wi-Fi, the ISP) | read everything: orders, statuses, events, the rabbit's MAC, its sounds' paths, and the key when it is handed over | forge a call or an order without having seen the key's handover |
+| Anyone, on the internet, knowing a rabbit's MAC | fetch the tribe's files and the rabbit's bytecode; hold an open line in the name of a rabbit nobody owns | claim it (they are not near the person); fetch its household's files (no ticket); take its key |
+| A passive observer on the path (the Wi-Fi, the ISP) | read everything: orders, statuses, events, the rabbit's MAC, its ticket, its sounds, and the key when it is handed over | forge a call or an order without having seen the key's handover |
 | An active attacker on the path | everything: the rabbit fetches its bytecode over plain HTTP at every start, so whoever can rewrite that fetch runs their own code on the rabbit; until then, drop or delay the line, and inject frames the rabbit does not check (pings, byes) | inject an order on a keyed line between two starts without the key |
 
 The last row is the real ceiling, and it is not the line's: it is the
@@ -205,18 +230,17 @@ boot's unauthenticated fetch of `bc.jsp`. Closing it takes the firmware.
   sector, clear of Violet's 226 bytes, lapin's identity card (0xF00)
   and its last word; lapin should not use it.
 
-## The seam for accounts
+## Where the accounts meet the lines
 
-`clapier_terrier::Keyring` is where keys live (`DirKeyring` today, in
-the overlay). With accounts: a `Keyring` backed by the accounts' store,
-`--pairing claim`, and the claim calling `Hub::issue_key(mac)` for the
-rabbit a person proved is theirs. Proving it must not rest on the MAC
-alone. A proposal: the claim shows a short code that the rabbit, asked
-over its line, also shows on its LEDs; the person confirms they match;
-a stranger calling in that MAC's name cannot light the real rabbit.
-
-`Hub::order(mac, verb)` is the one door to a rabbit; the server's API
-reaches it through `orders::send`, which takes the line when there is
-one, the LAN control port when the rabbit lives at a private address,
-and nothing else. Who may order which rabbit is the accounts' question,
-asked before that door.
+- `clapier::order(app, mac, cmd)` is the one door to a rabbit, called
+  after the accounts decided the person may: `orders::send` takes the
+  line when there is one, the LAN control port when the rabbit lives on
+  a private network, and nothing else.
+- `terrier::StoreKeyring` reads the rabbits' keys from the accounts'
+  store and never makes one; `Hub::give_key` hands one over a line.
+- `claim.rs`: a claim by the button sends `claim NONCE` over the line
+  and settles on the rabbit's answer, or on a press said as an event or
+  on the LAN's log channel; a settled claim hands the new key over.
+  `leave.rs`: a release first has the rabbit `unpair`.
+- `serve_content`: a household's files need the ticket from outside a
+  home network.

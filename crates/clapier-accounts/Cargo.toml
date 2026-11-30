@@ -1,0 +1,21 @@
+[package]
+name = "clapier-accounts"
+description = "Accounts, households and the rabbits they own: the burrow's model and its storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+argon2.workspace = true
+blake2.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+webauthn-rs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

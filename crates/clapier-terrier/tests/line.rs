@@ -10,7 +10,7 @@ use std::time::Duration;
 use clapier_terrier::auth::{Dir, Key, Session};
 use clapier_terrier::frame::{self, FLAG_TAGGED, Frame, Header, Kind};
 use clapier_terrier::{
-    Admission, Call, Config, Event, Hub, Keyring, MemKeyring, OrderError, Pairing, Refusal, line,
+    Admission, Call, Config, Event, Hub, Keyring, MemKeyring, OrderError, Pairing, line,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
@@ -456,30 +456,43 @@ async fn a_newer_line_takes_over_and_the_old_one_ends() {
 #[tokio::test]
 async fn admission_keeps_strangers_and_floods_out() {
     let (hub, _events, ring) = hub_with(Config {
-        calls_burst: 5,
+        calls_burst: 8,
         calls_every: Duration::from_secs(60),
         max_per_address: 3,
         max_lines: 4,
         ..Config::default()
     });
-    // The server holds a key: a call without it, or with another, is refused.
+    // The server holds a key. A call without it: an open line, the key
+    // offered (first contact, at home). With another key, or one the
+    // server lost: an open line where the rabbit takes only a claim.
     let k = Key::generate();
     ring.store(MAC, &k).unwrap();
-    assert_eq!(
-        hub.admit(call(None, [0; 8]), peer(10)).err(),
-        Some(Refusal::Key)
+    let a = hub.admit(call(None, [0; 8]), peer(10)).unwrap();
+    assert!(
+        matches!(&a.mode, clapier_terrier::hub::Mode::Open { offer: Some(o), stale: false } if *o == k)
     );
-    assert_eq!(
-        hub.admit(call(Some(&Key::generate()), [0; 8]), peer(11))
-            .err(),
-        Some(Refusal::Key)
-    );
-    // A rabbit with a key the server lost: refused too (it unpairs on the LAN).
+    drop(a);
+    let a = hub
+        .admit(call(Some(&Key::generate()), [0; 8]), peer(11))
+        .unwrap();
+    assert!(matches!(
+        a.mode,
+        clapier_terrier::hub::Mode::Open {
+            offer: None,
+            stale: true
+        }
+    ));
+    drop(a);
     ring.forget(MAC).unwrap();
-    assert_eq!(
-        hub.admit(call(Some(&k), [0; 8]), peer(12)).err(),
-        Some(Refusal::Key)
-    );
+    let a = hub.admit(call(Some(&k), [0; 8]), peer(12)).unwrap();
+    assert!(matches!(
+        a.mode,
+        clapier_terrier::hub::Mode::Open {
+            offer: None,
+            stale: true
+        }
+    ));
+    drop(a);
 
     // Three lines from one address, the fourth refused with a pause.
     let held: Vec<Admission> = (0..3)
@@ -533,4 +546,52 @@ async fn a_full_event_queue_drops_and_never_blocks_a_line() {
             > 0
     );
     drop(events.try_recv());
+}
+
+#[tokio::test]
+async fn an_open_call_cannot_push_a_keyed_line_aside() {
+    let (hub, mut events, ring) = hub_with(Config {
+        pairing: Pairing::Claim,
+        ..Config::default()
+    });
+    let (mut keyed, _task, _) = keyed_line(&hub, &ring, &mut events).await;
+    // someone calls in its name, without its key
+    let (mut stranger, task) = open(&hub, call(None, [5; 8]), peer(40));
+    stranger.welcome(None, [5; 8]).await;
+    stranger
+        .send(Kind::Hello, 1, b"garenne 0.16.0", false)
+        .await;
+    let bye = stranger.recv().await.unwrap();
+    assert_eq!(bye.header.kind, Kind::Bye as u8);
+    hung_up(&mut stranger, task).await;
+    assert!(hub.line(MAC).unwrap().keyed, "the keyed line still holds");
+    keyed.send(Kind::Ping, 0, b"", false).await;
+    assert_eq!(keyed.recv().await.unwrap().header.kind, Kind::Pong as u8);
+}
+
+#[tokio::test]
+async fn a_claim_hands_its_key_over_the_line_that_proved_it() {
+    let (hub, mut events, ring) = hub_with(Config {
+        pairing: Pairing::Claim,
+        ..Config::default()
+    });
+    let (mut r, _task) = open(&hub, call(None, [1; 8]), peer(41));
+    assert_eq!(r.welcome(None, [1; 8]).await, 0);
+    r.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    next_event(&mut events).await;
+    let k = Key::generate();
+    ring.store(MAC, &k).unwrap();
+    hub.give_key(MAC, k.clone()).unwrap();
+    let f = r.recv().await.unwrap();
+    assert_eq!(f.header.kind, Kind::Key as u8);
+    assert_eq!(f.body, k.0);
+    r.send(
+        Kind::Answer,
+        f.header.seq,
+        format!("ok key {}", k.id()).as_bytes(),
+        false,
+    )
+    .await;
+    assert!(matches!(next_event(&mut events).await, Event::Keyed { .. }));
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Bye as u8);
 }

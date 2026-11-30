@@ -103,3 +103,13 @@ fun ip_on_link ip =
 // subnet, the gateway beyond it. A clapier on the internet, or a
 // resolver at the ISP, is only reached through the gateway.
 fun ip_next_hop ip = if ip_on_link ip then ip else net_gateway;;
+
+// The ticket the rabbit's key gives it (terrier.mtl), nil without a key:
+// with it, clapier serves the rabbit its household's files wherever it
+// sits; without, only on a home network.
+var fetch_ticket = nil;;
+
+// What every fetch from clapier ends with: who asks, and its ticket.
+fun rabbit_query =
+    strcatlist "?m=" :: (mac_str net_mac) ::
+        (if fetch_ticket == nil then "" else strcat "&t=" fetch_ticket) :: nil;;

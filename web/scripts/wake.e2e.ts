@@ -11,6 +11,11 @@
 // would (bc.jsp with its MAC, a pulse, a control port that answers). The test checks what the
 // rabbit was sent, and what the page showed at each step (screenshots beside the script's
 // output directory, WAKE_SHOTS, if set).
+//
+// The person first makes the burrow's first account with a passkey (Chrome's virtual
+// authenticator stands in for the phone's), keeps their recovery codes, and at the last step
+// claims the rabbit by the colours its lights show (read from what the stand-in was told).
+// At the end they sign out and back in with the same passkey.
 
 import { mkdtempSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -45,7 +50,23 @@ mkdirSync(join(work, 'overlay'));
 
 // ── clapier, with lapin given at start ──
 const server = Bun.spawn(
-	[binary, '--bind', `127.0.0.1:${CLAPIER}`, '--overlay', join(work, 'overlay'), '--lapin', simPath, '--pulse-port', String(PULSE), '--poll-secs', '0', '--advertise', `192.168.1.10:${CLAPIER}`],
+	[
+		binary,
+		'--bind',
+		`127.0.0.1:${CLAPIER}`,
+		'--overlay',
+		join(work, 'overlay'),
+		'--lapin',
+		simPath,
+		'--pulse-port',
+		String(PULSE),
+		'--poll-secs',
+		'0',
+		'--advertise',
+		`192.168.1.10:${CLAPIER}`,
+		'--public-origin',
+		`http://localhost:${CLAPIER}`
+	],
 	{ cwd: work, stdout: 'ignore', stderr: 'ignore' }
 );
 
@@ -186,9 +207,29 @@ try {
 	await send('Page.setBypassCSP', { enabled: true });
 	await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
 	await send('Page.addScriptToEvaluateOnNewDocument', { source: `localStorage.setItem('clapier-locale', 'en')` });
-	await send('Page.navigate', { url: `http://127.0.0.1:${CLAPIER}/wake?rabbit=127.0.0.1:${RABBIT}` });
+	// the phone's passkeys: a platform authenticator that verifies its user
+	await send('WebAuthn.enable');
+	await send('WebAuthn.addVirtualAuthenticator', {
+		options: { protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true }
+	});
+	await send('Page.navigate', { url: `http://localhost:${CLAPIER}/wake?rabbit=127.0.0.1:${RABBIT}` });
+	const page = () => js<string>(`document.querySelector('main')?.innerText ?? ''`);
+	const press = (label: string) =>
+		js<boolean>(`(() => { const b = [...document.querySelectorAll('main button, main a')].find(b => b.innerText.trim().includes(${JSON.stringify(label)})); if (!b || b.disabled) return false; b.click(); return true; })()`);
 
 	console.log('wake e2e');
+	// a burrow without accounts: its first, with a passkey
+	await waitFor(async () => js<boolean>(`!!document.getElementById('door-login')`), 10_000, 'the first-launch door');
+	expect((await page()).includes('Welcome to your clapier'), 'the first visitor is asked for the first account');
+	await shot('door');
+	await js(`(() => { const el = document.getElementById('door-login'); el.value = 'Léa'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+	expect(await press('Create with a passkey'), 'create the account with a passkey');
+	await waitFor(async () => (await page()).includes('Your recovery codes'), 10_000, 'recovery codes');
+	const codes = await js<number>(`document.querySelectorAll('.codes li').length`);
+	expect(codes === 10, 'ten recovery codes, shown once');
+	await shot('codes');
+	await js(`document.querySelector('.check input').click()`);
+	expect(await press('Continue'), 'the codes are kept');
 	await waitFor(async () => (await text()).includes('is in this page'), 10_000, 'lapin carried');
 	const first = await text();
 	expect(/lapin 0\.\d+ is in this page/.test(first), 'step 1 names the lapin it carries');
@@ -240,8 +281,28 @@ try {
 		expect(q?.get('a') === `192.168.1.10:${CLAPIER}/vl`, 'the server, filled in by the page');
 		expect(q?.get('z') === '1', 'save and start (z=1)');
 		await shot('waiting');
-		await waitFor(async () => (await text()).includes('is home'), 30_000, 'the new rabbit met');
-		expect(true, 'step 6 meets the rabbit this flow brought in');
+		await waitFor(async () => (await text()).includes('Make it yours'), 30_000, 'the new rabbit met');
+		expect(true, 'step 6 meets the rabbit this flow brought in, nobody’s yet');
+		await shot('claim');
+		// the person reads its lights: what the stand-in was told, left to right as one faces it
+		const NAMES: Record<string, string> = { ff0000: 'Red', '00ff00': 'Green', '0000ff': 'Blue', ffcc00: 'Yellow', ff00ff: 'Pink', ffffff: 'White' };
+		const lights = () =>
+			['3', '2', '1'].map((n) => {
+				const line = [...ctlHeard].reverse().find((l) => l.startsWith(`grn1 led ${n} `) && !l.endsWith('000000'))!;
+				return NAMES[line.split(' ').pop()!];
+			});
+		const pick = (names: string[]) =>
+			js(`(() => { const sets = [...document.querySelectorAll('.step.now fieldset.place')]; ${JSON.stringify(names)}.forEach((n, i) => [...sets[i].querySelectorAll('label')].find(l => l.innerText.trim() === n).querySelector('input').click()); })()`);
+		expect(await click('Read its colours'), 'step 6: claim it by its colours');
+		await waitFor(async () => (await text()).includes('Its colours, 1 of 2'), 8000, 'first round');
+		await shot('colours');
+		await pick(lights());
+		expect(await click('Next'), 'the first three colours');
+		await waitFor(async () => (await text()).includes('Its colours, 2 of 2'), 8000, 'second round');
+		await pick(lights());
+		expect(await click('These are its colours'), 'the last three colours');
+		await waitFor(async () => (await text()).includes('Ask it for a sign'), 10_000, 'claimed');
+		expect(ctlHeard.some((c) => c === 'grn1 led 1 000000'), 'the lights went out');
 		await js(`(() => { const el = document.getElementById('wake-name'); el.value = 'Garen'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 		expect(await click('Keep'), 'step 6: name it');
 		await waitFor(async () => (await text()).includes('Garen is home'), 8000, 'named');
@@ -249,12 +310,25 @@ try {
 		await waitFor(async () => ctlHeard.some((c) => c.includes('dance')), 8000, 'salute sent');
 		expect(true, 'the rabbit was asked to salute');
 		await shot('welcome');
+
+		// out, and back in with the same passkey
+		await send('Page.navigate', { url: `http://localhost:${CLAPIER}/` });
+		await waitFor(async () => (await page()).includes('Garen'), 10_000, 'the burrow shows Garen');
+		expect(true, 'the burrow, signed in, shows the rabbit as hers');
+		await js(`fetch('/api/session', { method: 'DELETE' })`);
+		await send('Page.reload');
+		await waitFor(async () => (await page()).includes('Into the clapier'), 10_000, 'signed out');
+		await shot('signin');
+		expect(await press('Sign in with a passkey'), 'sign in with the passkey');
+		await waitFor(async () => (await page()).includes('Garen'), 10_000, 'back in');
+		expect(true, 'the same passkey lets her back in');
 		ok = true;
 	}
 	ws.close();
 } catch (e) {
 	console.error(String(e instanceof Error ? e.message : e));
 	console.error('rabbit saw:', log.join(' | '));
+	console.error('its control port heard:', ctlHeard.join(' | '));
 } finally {
 	browser.kill();
 	server.kill();

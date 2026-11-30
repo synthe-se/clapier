@@ -61,28 +61,120 @@ struct Args {
     #[arg(long, value_parser = clapier::wake::parse_advertise)]
     advertise: Option<String>,
 
-    /// When a rabbit's line gets a key (docs/terrier.md): first-contact
-    /// gives one to a rabbit that calls without one (right at home);
-    /// claim leaves it to whoever proves the rabbit is theirs (a server
-    /// on the internet); off keeps every line open
-    #[arg(long, value_enum, default_value_t = Pairing::FirstContact)]
-    pairing: Pairing,
-
-    /// Rabbits' lines held at most; beyond, calls are asked to wait
+    /// Rabbits' lines held at most (docs/terrier.md); beyond, calls are
+    /// asked to wait
     #[arg(long, default_value_t = 10_000)]
     max_lines: usize,
 
-    /// clapier sits behind a reverse proxy: a line's caller is the
-    /// proxy's last X-Forwarded-For address, for the per-address limits
+    /// Where accounts, households and the audit trail are kept (private
+    /// to this user); default: the overlay's `state/` folder
+    #[arg(long, env = "CLAPIER_STATE")]
+    state: Option<PathBuf>,
+
+    /// Many households over the internet, behind an HTTPS proxy: needs
+    /// --public-origin; passwords off, an address on every account and
+    /// quotas by default; the first account asks the code printed at start
+    #[arg(long, env = "CLAPIER_HOSTED")]
+    hosted: bool,
+
+    /// The address people open clapier at (https://clapier.example, or
+    /// http://localhost:8080 on this machine): where passkeys work, and
+    /// the origin of every link sent by mail
+    #[arg(long, env = "CLAPIER_PUBLIC_ORIGIN")]
+    public_origin: Option<String>,
+
+    /// Passwords as a way in: on at home (a plain-HTTP clapier cannot
+    /// have passkeys), off when hosted
+    #[arg(long, value_enum)]
+    passwords: Option<Toggle>,
+
+    /// Who may open an account: anybody, or only through an invitation
+    #[arg(long, value_enum, default_value = "invite")]
+    registration: clapier::Registration,
+
+    /// Whether every account gives an e-mail address (with mail set up):
+    /// optional at home, required when hosted
+    #[arg(long, value_enum)]
+    email: Option<EmailRule>,
+
+    /// What a household may keep (sounds and firmware images), in
+    /// megabytes; 50 when hosted, no limit at home
     #[arg(long)]
-    behind_proxy: bool,
+    quota_mb: Option<u64>,
+
+    /// The JMAP server mail is sent through (https://mail.example.org);
+    /// unset, nothing that needs mail is offered
+    #[arg(long, env = "CLAPIER_JMAP_URL")]
+    jmap_url: Option<String>,
+
+    /// The address mail is sent from: an identity of the JMAP account
+    #[arg(long, env = "CLAPIER_JMAP_FROM")]
+    jmap_from: Option<String>,
+
+    /// A file holding the JMAP bearer token (a Stalwart API key); or
+    /// the CLAPIER_JMAP_TOKEN environment variable
+    #[arg(long)]
+    jmap_token_file: Option<PathBuf>,
+
+    /// The account name for Basic authentication (with an app password
+    /// in --jmap-password-file or CLAPIER_JMAP_PASSWORD), instead of a token
+    #[arg(long, env = "CLAPIER_JMAP_USER")]
+    jmap_user: Option<String>,
+
+    #[arg(long)]
+    jmap_password_file: Option<PathBuf>,
+
+    /// For someone locked out of their account: prints ten new recovery
+    /// codes for LOGIN (the old ones stop working), then exits
+    #[arg(long, value_name = "LOGIN")]
+    recovery_codes_for: Option<String>,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
-enum Pairing {
-    FirstContact,
-    Claim,
+enum Toggle {
+    On,
     Off,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum EmailRule {
+    Optional,
+    Required,
+}
+
+/// A secret from a file (trimmed), else from the environment.
+fn secret_from(file: Option<&PathBuf>, env: &str) -> Result<Option<String>> {
+    if let Some(file) = file {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        return Ok(Some(text.trim().to_string()));
+    }
+    Ok(std::env::var(env).ok().filter(|v| !v.trim().is_empty()))
+}
+
+fn mailer(args: &Args) -> Result<Option<std::sync::Arc<dyn clapier::mail::Mailer>>> {
+    let Some(url) = &args.jmap_url else {
+        return Ok(None);
+    };
+    let from = args
+        .jmap_from
+        .clone()
+        .context("--jmap-url needs --jmap-from, the address mail is sent from")?;
+    let credentials = match &args.jmap_user {
+        Some(user) => clapier::mail::Credentials::Basic {
+            user: user.clone(),
+            password: secret_from(args.jmap_password_file.as_ref(), "CLAPIER_JMAP_PASSWORD")?
+                .context("--jmap-user needs --jmap-password-file or CLAPIER_JMAP_PASSWORD")?,
+        },
+        None => clapier::mail::Credentials::Bearer(
+            secret_from(args.jmap_token_file.as_ref(), "CLAPIER_JMAP_TOKEN")?.context(
+                "--jmap-url needs --jmap-token-file or CLAPIER_JMAP_TOKEN (or --jmap-user)",
+            )?,
+        ),
+    };
+    let jmap = clapier::mail::Jmap::new(url, credentials, &from).map_err(anyhow::Error::msg)?;
+    info!("mail: through JMAP at {url}, from {from}");
+    Ok(Some(std::sync::Arc::new(jmap)))
 }
 
 #[tokio::main]
@@ -100,6 +192,7 @@ async fn main() -> Result<()> {
     }
     let root = args
         .root
+        .clone()
         .map(|r| {
             r.canonicalize()
                 .with_context(|| format!("content root not found: {}", r.display()))
@@ -118,6 +211,7 @@ async fn main() -> Result<()> {
     // when a deploy is believed active would be worse than not starting.
     let overlay = args
         .overlay
+        .clone()
         .map(|o| {
             o.canonicalize()
                 .with_context(|| format!("overlay not found: {}", o.display()))
@@ -157,29 +251,100 @@ async fn main() -> Result<()> {
         (_, false) => {}
     }
 
-    let terrier = clapier::terrier::Terrier::new(
-        clapier_terrier::Config {
-            pairing: match args.pairing {
-                Pairing::FirstContact => clapier_terrier::Pairing::FirstContact,
-                Pairing::Claim => clapier_terrier::Pairing::Claim,
-                Pairing::Off => clapier_terrier::Pairing::Off,
-            },
+    let state = match (&args.state, &overlay) {
+        (Some(state), _) => state.clone(),
+        (None, Some(overlay)) => overlay.join("state"),
+        (None, None) => anyhow::bail!("nowhere to keep accounts: pass --state DIR (or --overlay)"),
+    };
+    if args.hosted && args.public_origin.is_none() {
+        anyhow::bail!(
+            "--hosted needs --public-origin, the https:// address people open clapier at"
+        );
+    }
+    let mailer = mailer(&args)?;
+    if mailer.is_some() && args.public_origin.is_none() {
+        warn!("mail is set up but no --public-origin: links cannot be built, nothing will be sent");
+    }
+    let passwords = match args.passwords {
+        Some(Toggle::On) => true,
+        Some(Toggle::Off) => false,
+        None => !args.hosted,
+    };
+    let email_required = match args.email {
+        Some(EmailRule::Required) => true,
+        Some(EmailRule::Optional) => false,
+        None => args.hosted,
+    } && mailer.is_some();
+    let quota = args
+        .quota_mb
+        .or(args.hosted.then_some(50))
+        .map(|mb| mb * 1024 * 1024);
+
+    if let Some(login) = &args.recovery_codes_for {
+        let store = clapier_accounts::store::Store::open(&state)?;
+        let (codes, kept) = clapier_accounts::secret::recovery_codes();
+        store
+            .write(|d| {
+                let id = d
+                    .by_login(login)
+                    .map(|a| a.id.clone())
+                    .ok_or("unknown_login")?;
+                d.account_mut(&id).expect("found").recovery = kept;
+                Ok(())
+            })
+            .map_err(|e| anyhow::anyhow!("{login}: {e:?}"))?;
+        println!("New recovery codes for {login} (each works once; the old ones no longer do):");
+        for code in codes {
+            println!("  {code}");
+        }
+        println!("Sign in with one of them: the page then asks for a new way in.");
+        return Ok(());
+    }
+
+    let app = AppState::start(clapier::Config {
+        base: root.clone(),
+        overlay: overlay.clone(),
+        rabbit: args.rabbit,
+        garenne,
+        advertise: args.advertise.clone(),
+        state: Some(state.clone()),
+        hosted: args.hosted,
+        public_origin: args.public_origin.clone(),
+        passwords,
+        registration: args.registration,
+        email_required,
+        quota,
+        ctl_port: 9998,
+        mailer,
+        lines: clapier_terrier::Config {
             max_lines: args.max_lines,
             ..clapier_terrier::Config::default()
         },
-        clapier::terrier::keyring(overlay.as_deref()),
-        args.behind_proxy,
-    );
-    let app = AppState::with_terrier(
-        root.clone(),
-        overlay.clone(),
-        args.rabbit,
-        garenne,
-        args.advertise,
-        terrier,
-    );
+    })?;
     tokio::spawn(clapier::terrier::follow(app.clone()));
     let hub = app.terrier.hub.clone();
+    info!(
+        "accounts in {}: {}{}{}",
+        state.display(),
+        if app.passkeys.is_some() {
+            "passkeys"
+        } else {
+            "no passkeys (needs --public-origin, https or localhost)"
+        },
+        if passwords { ", passwords" } else { "" },
+        if app.mail_ready() { ", mail" } else { "" },
+    );
+    if app.store.read(|d| d.accounts.is_empty()) {
+        match &app.setup_code {
+            Some(code) => info!(
+                "no account yet: the first one is made at {}/ with the code {code}",
+                args.public_origin.as_deref().unwrap_or("")
+            ),
+            None => info!(
+                "no account yet: the first visitor from this network makes it (and gets the rabbits already here)"
+            ),
+        }
+    }
     if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }

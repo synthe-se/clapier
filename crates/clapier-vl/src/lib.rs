@@ -11,7 +11,10 @@
 //!   (the rabbit's MAC, sent by the boot as `bc.jsp?v=…&m=00:19:…`),
 //!   which routes the request through the tribe overlay;
 //! - path traversal refused, percent-encoded or not; a malformed `m` is
-//!   ignored, never an error - the rabbit must eat.
+//!   ignored, never an error - the rabbit must eat;
+//! - a rabbit's own files (`rabbits/<mac>/`) and its household's
+//!   (`households/<id>/`, when the caller says which) answer under `/vl/`
+//!   only: what else a burrow keeps about a rabbit is not for the wire.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -24,7 +27,8 @@ use axum::{
 /// What a request is resolved against: an optional overlay in front of
 /// an optional base tree (at least one is expected). Overlay lookups are
 /// tried per-rabbit (`<overlay>/rabbits/<mac>/…`, when the request
-/// carries a valid `m`) then common (`<overlay>/common/…`), and serve
+/// carries a valid `m`), then the household that owns it
+/// (`<overlay>/households/<id>/…`), then common (`<overlay>/common/…`), and serve
 /// regular files only; directories, index files and listings remain the
 /// base tree's business. Without a base tree, whatever the overlay does
 /// not hold is simply not found.
@@ -39,13 +43,32 @@ pub struct ContentTree {
 /// rabbit contract. `HEAD` gets the same headers as `GET`; the caller is
 /// expected to drop the body (axum does not do it for fallback handlers).
 pub async fn respond(tree: &ContentTree, method: &Method, uri: &Uri) -> Response {
+    respond_for(tree, method, uri, None).await
+}
+
+/// The same, for a rabbit owned by `household` (an id the caller looked
+/// up from the request's `m`, and checked: it becomes a path).
+pub async fn respond_for(
+    tree: &ContentTree,
+    method: &Method,
+    uri: &Uri,
+    household: Option<&str>,
+) -> Response {
     if *method != Method::GET && *method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
     }
     if let Some(overlay) = &tree.overlay {
-        let mut roots = Vec::with_capacity(2);
-        if let Some(id) = rabbit_id(uri) {
-            roots.push(overlay.join("rabbits").join(id));
+        let mut roots = Vec::with_capacity(3);
+        let under_vl = uri.path().trim_start_matches('/').starts_with("vl/");
+        if under_vl {
+            if let Some(id) = rabbit_id(uri) {
+                roots.push(overlay.join("rabbits").join(id));
+            }
+            if let Some(household) =
+                household.filter(|h| h.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                roots.push(overlay.join("households").join(household));
+            }
         }
         roots.push(overlay.join("common"));
         for root in roots {

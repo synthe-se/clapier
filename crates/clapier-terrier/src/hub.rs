@@ -28,13 +28,14 @@ use crate::keyring::Keyring;
 pub enum Pairing {
     /// Never: every line is open, as the LAN's control port always was.
     Off,
-    /// To a rabbit that calls without one, if the server holds none for
-    /// it: trust on first contact. Right at home, where a stranger
-    /// cannot call first; wrong for a server on the internet, where
-    /// anyone can call in a rabbit's name (its MAC is printed under it).
+    /// To a rabbit that calls without one: the key the keyring holds for
+    /// it, or one the hub makes when the keyring lets it. Trust on first
+    /// contact: right at home, where a stranger cannot call first; wrong
+    /// for a server on the internet, where anyone can call in a rabbit's
+    /// name (its MAC is printed under it).
     FirstContact,
-    /// Only through [`Hub::issue_key`], by whoever proved they own the
-    /// rabbit (the accounts' claim).
+    /// Only through [`Hub::give_key`], on the line that just proved it
+    /// is the rabbit (the accounts' claim).
     Claim,
 }
 
@@ -118,8 +119,9 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     Malformed(&'static str),
-    /// The rabbit holds a key the server does not, or none where the
-    /// server holds one: 403, and the rabbit leaves it ten minutes.
+    /// Kept for a later version: today a rabbit with a key the server
+    /// does not hold gets an open line, on which it takes nothing but a
+    /// claim (docs/terrier.md).
     Key,
     /// This address calls too often, or holds too many lines: 429.
     TooMany {
@@ -190,6 +192,9 @@ pub struct LineView {
     pub peer: SocketAddr,
     pub since: Instant,
     pub keyed: bool,
+    /// The rabbit holds a key this server does not (it was let go, or
+    /// claimed again elsewhere): on this open line it takes only a claim.
+    pub stale_key: bool,
     pub version: String,
 }
 
@@ -234,7 +239,12 @@ pub struct Hub {
 /// How a line is to be opened, decided at admission.
 #[derive(Clone, Debug)]
 pub enum Mode {
-    Open,
+    /// `offer`: a key to hand over once the line is up (first contact).
+    /// `stale`: the rabbit presented a key this server does not hold.
+    Open {
+        offer: Option<Key>,
+        stale: bool,
+    },
     Keyed(Key),
 }
 
@@ -330,10 +340,23 @@ impl Hub {
                 });
             }
         }
+        let first_contact = self.config.pairing == Pairing::FirstContact;
         let mode = match (self.keyring.key(&call.mac), &call.key_id) {
             (Some(k), Some(id)) if k.id() == *id => Mode::Keyed(k),
-            (Some(_), _) | (None, Some(_)) => return refused(Refusal::Key),
-            (None, None) => Mode::Open,
+            // owned, and the rabbit without its key: at home it is handed
+            // over; hosted it must be claimed again on this very line
+            (Some(k), None) => Mode::Open {
+                offer: first_contact.then_some(k),
+                stale: false,
+            },
+            (Some(_), Some(_)) | (None, Some(_)) => Mode::Open {
+                offer: None,
+                stale: true,
+            },
+            (None, None) => Mode::Open {
+                offer: (first_contact && self.keyring.mints()).then(Key::generate),
+                stale: false,
+            },
         };
         let mut s = self.state.lock().expect("hub");
         s.admitted += 1;
@@ -350,7 +373,9 @@ impl Hub {
     /// The line is up: it takes over from any older line of the same
     /// rabbit (a connection the rabbit gave up on, which the server had
     /// not noticed yet). Returns its id and its command queue.
-    pub(crate) fn register(&self, view: LineView) -> (u64, mpsc::Receiver<Command>) {
+    /// None when an open line would push a keyed one aside: whoever
+    /// calls in a keyed rabbit's name without its key waits.
+    pub(crate) fn register(&self, view: LineView) -> Option<(u64, mpsc::Receiver<Command>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(16);
         let mac = view.mac.clone();
@@ -360,16 +385,16 @@ impl Hub {
             keyed: view.keyed,
             version: view.version.clone(),
         };
-        let old = self
-            .state
-            .lock()
-            .expect("hub")
-            .lines
-            .insert(mac, Line { id, view, tx });
+        let mut s = self.state.lock().expect("hub");
+        if !view.keyed && s.lines.get(&mac).is_some_and(|l| l.view.keyed) {
+            return None;
+        }
         // Dropping the old line's queue ends it.
+        let old = s.lines.insert(mac, Line { id, view, tx });
+        drop(s);
         drop(old);
         self.emit(up);
-        (id, rx)
+        Some((id, rx))
     }
 
     pub(crate) fn unregister(&self, mac: &str, id: u64, why: String) {
@@ -446,14 +471,13 @@ impl Hub {
         }
     }
 
-    /// A new key for a rabbit with a line up: generated here, sent over
-    /// the line, kept in the keyring once the rabbit confirms it keeps
-    /// it too ([`Event::Keyed`]). The claim's seam: the accounts call
-    /// this for the rabbit a person proved is theirs.
-    pub fn issue_key(&self, mac: &str) -> Result<(), OrderError> {
+    /// Hands `key` to a rabbit over its line; the keyring is told once
+    /// the rabbit confirms it keeps it ([`Event::Keyed`]), and the line
+    /// is closed for a keyed call. The claim's seam: called for the
+    /// rabbit a person just proved, on the line that proved it.
+    pub fn give_key(&self, mac: &str, key: Key) -> Result<(), OrderError> {
         let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
-        tx.try_send(Command::Key(Key::generate()))
-            .map_err(|_| OrderError::Busy)
+        tx.try_send(Command::Key(key)).map_err(|_| OrderError::Busy)
     }
 
     /// Every line closed with a BYE asking for a spread-out pause: for

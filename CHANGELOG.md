@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Accounts**: each person their own rabbit or rabbits, all on one
+  clapier. An account belongs to households (as owner or invited member);
+  a household owns rabbits; nobody sees or drives another household's
+  rabbits, sounds, images or journal. Kept in `overlay/state/clapier.json`
+  (one file, written atomically, private, versioned with migrations) with
+  an audit trail beside it, kept a year. See docs/accounts.md and
+  docs/privacy.md.
+- **Signing in** with passkeys (webauthn-rs) where the page is a secure
+  context at `--public-origin`, several per account, discoverable, user
+  verification required; with a password (Argon2id) on a plain-HTTP home
+  clapier. Ten recovery codes shown once; session cookies `HttpOnly`,
+  `SameSite=Lax`, `Secure` and `__Host-` over HTTPS; CSRF token,
+  `Sec-Fetch-Site` and `Origin` checks on every change; limits on
+  sign-in, registration and recovery; sign out everywhere.
+- **The first account** of a home clapier is made by its first visitor
+  from the home network, and takes over the rabbits already there; a
+  hosted one asks the code printed at start.
+- **Claiming**: a rabbit nobody owns becomes a household's when someone
+  near it reads the colours its lights show (two rounds of three), or
+  presses its head where clapier hears it. Each claim gives the rabbit a
+  key of its own, for its firmware to prove itself with later. An owner
+  lets a rabbit go; its name and settings are removed.
+- **Households**: members and owners, invitation links (by mail too),
+  leaving. An admin invites people to the clapier itself.
+- **Leaving**: a download of everything kept for a person, and deleting
+  the account with what only it held.
+- **Mail** through JMAP (`--jmap-url`, `--jmap-from`, a token or an app
+  password from a file or the environment): address checks, recovery
+  links, notices of a new passkey or a changed address, invitations.
+- `--hosted`, `--public-origin`, `--passwords`, `--registration`,
+  `--email`, `--quota-mb`, `--state`, `--recovery-codes-for`.
+
 - **Wake a rabbit** (`/wake`, from the header and from an empty burrow):
   the web app's front door. From a phone, in six numbered steps, it
   puts lapin into a rabbit through the rabbit's own update page, then
@@ -41,33 +73,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rabbit calls again after a pause doubling from 2 s to 5 minutes,
   drawn at random; a clapier that does not speak terrier is left ten
   minutes. `docs/terrier.md` is the protocol's reference.
-- Keys for the lines: a rabbit given one proves it at every call, and
+- Keys for the lines are the accounts' rabbit keys: issued by a claim,
+  handed to the rabbit over the line that proved it, kept in its
+  settings sector. A rabbit with its key proves it at every call and
   has its clapier prove it; orders then carry an HMAC-SHA256 tag the
-  rabbit checks. `--pairing first-contact` (default: a key to a rabbit
-  that calls without one), `claim` (for a clapier on the internet, keys
-  through the accounts to come), `off`. The key lives in the rabbit's
-  settings sector and in `overlay/rabbits/<mac>/terrier.key`;
-  `garenne-ctl unpair` forgets it. Authenticity, not secrecy: the
-  rabbit cannot do TLS, and the reference says what an attacker on the
-  path can still do.
-- The web app's orders reach a rabbit over its line when it holds one,
-  over its control port when it lives at a private address, and never
-  aim anything at a public one; the status poll does the same. Orders
-  name the rabbit by its MAC: several rabbits behind one router share
-  an address. A rabbit's `line` shows in `/api/status`.
-- `--max-lines` (10,000), and per-address limits on calls and lines;
-  `--behind-proxy` to count callers by their `X-Forwarded-For`.
+  rabbit checks. At home an owned rabbit calling without its key is
+  given it; `--hosted` gives keys only after a claim. A rabbit holding
+  a key its clapier does not (let go, claimed elsewhere) gets a line on
+  which it takes only a claim, and a new key only after a press on its
+  head. Letting a rabbit go tells it first, over its line, to forget
+  its key. Authenticity, not secrecy: the rabbit cannot do TLS, and the
+  reference says what an attacker on the path can still do.
+- `claim NONCE` (garenne): the rabbit blinks, waits for a press on its
+  head, and answers with an HMAC of the nonce under its key (plainly
+  before it has one). Claims by the button and by the colours work over
+  the line, so a hosted clapier can claim a rabbit behind a household's
+  router.
+- A rabbit's fetches carry the ticket its key gives it (`&t=`): from
+  outside a home network, a household's files go only to a fetch that
+  carries it, no longer to anyone naming the rabbit's MAC.
+- `clapier::order`, the one door to a rabbit, takes its line when it
+  holds one, its control port when it lives at a private address, and
+  never aims anything at a public one; the status poll does the same.
+  A rabbit's `line` shows in `/api/status`.
+- `--max-lines` (10,000), and per-address limits on calls and lines,
+  counted by the address the accounts see (behind the hosted proxy,
+  its `X-Forwarded-For`).
 - garenne resolves its server's name (DNS over its own stack, through
   the resolver its lease named, then the gateway; cached for the TTL,
   between a minute and an hour, an expired answer kept a day when no
   resolver answers). A dotted quad asks nothing, as before. The
   `server` verb and `--advertise` take names (not `.local` ones).
-- `status`, `terrier`, `unpair` and `bench` verbs (garenne 0.16.0).
+- `status`, `terrier`, `unpair`, `claim` and `bench` verbs (garenne 0.16.0).
 - `cargo run --release -p clapier --example terrier_load -- 1000`: what
   a thousand lines cost this server.
 
 ### Changed
 
+- The JSON API needs a session, and names rabbits by their MAC
+  (`/api/ctl`, `/api/dance`, `/api/firmware` take `mac`, not `ip`);
+  sounds and images are kept per household (`?household=`).
+- What a rabbit fetches goes through its household's folder before the
+  tribe's; a rabbit's folder answers under `/vl/` only.
+- The journal shows a person their rabbits' requests; the others, and
+  where the burrow lives on disk, only to the one running it.
 - garenne reaches a server beyond its subnet through the gateway (it
   sent everything to the destination's own MAC), fetches from the port
   the settings name (always 80 before), and names the server in its

@@ -1,21 +1,23 @@
 //! The terrier in the burrow: the route a rabbit calls to open its line
-//! (`GET /vl/terrier`, upgraded to `terrier/1`), and what the server
-//! does with what the lines bring up. The protocol and the lines
-//! themselves live in `clapier-terrier`; `docs/terrier.md` is the
-//! reference.
+//! (`GET /vl/terrier`, upgraded to `terrier/1`), what the server does
+//! with what the lines bring up, and where the lines meet the accounts:
+//! the rabbits' keys are theirs, issued by a claim and handed over on
+//! the line that proved it. The protocol and the lines themselves live
+//! in `clapier-terrier`; `docs/terrier.md` is the reference.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
     extract::{ConnectInfo, Request, State},
-    http::{StatusCode, header},
+    http::{StatusCode, Uri, header},
     response::Response,
 };
-use clapier_terrier::{Event, Hub, Keyring, call, line};
+use clapier_accounts::store::Store;
+use clapier_terrier::{Event, Hub, Key, Keyring, call, line};
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -27,23 +29,15 @@ pub struct Terrier {
     pub hub: Arc<Hub>,
     events: Mutex<Option<mpsc::Receiver<Event>>>,
     said: Mutex<HashMap<String, (Instant, String)>>,
-    /// Behind a reverse proxy, the caller is the proxy's last
-    /// `X-Forwarded-For`, not the socket's peer (`--behind-proxy`).
-    pub behind_proxy: bool,
 }
 
 impl Terrier {
-    pub fn new(
-        config: clapier_terrier::Config,
-        keyring: Arc<dyn Keyring>,
-        behind_proxy: bool,
-    ) -> Self {
+    pub fn new(config: clapier_terrier::Config, keyring: Arc<dyn Keyring>) -> Self {
         let (hub, events) = Hub::new(config, keyring);
         Terrier {
             hub,
             events: Mutex::new(Some(events)),
             said: Mutex::new(HashMap::new()),
-            behind_proxy,
         }
     }
 
@@ -53,26 +47,39 @@ impl Terrier {
     }
 }
 
-/// The keyring of a burrow: in the overlay when there is one (beside
-/// each rabbit's name), else in memory for as long as clapier runs.
-pub fn keyring(overlay: Option<&std::path::Path>) -> Arc<dyn Keyring> {
-    match overlay {
-        Some(dir) => Arc::new(clapier_terrier::DirKeyring::new(dir)),
-        None => Arc::new(clapier_terrier::MemKeyring::default()),
-    }
+/// The rabbits' keys are the accounts': issued when a rabbit is claimed
+/// (`Data::claim`), destroyed when it is let go. The lines read them and
+/// never make one.
+pub struct StoreKeyring(pub Arc<Store>);
+
+fn key_of(store: &Store, mac: &str) -> Option<Key> {
+    store
+        .read(|d| d.rabbit_key(mac).map(|k| k.secret.clone()))
+        .and_then(|hex| Key::from_hex(&hex))
 }
 
-fn caller(behind_proxy: bool, headers: &axum::http::HeaderMap, peer: SocketAddr) -> SocketAddr {
-    if !behind_proxy {
-        return peer;
+impl Keyring for StoreKeyring {
+    fn key(&self, mac: &str) -> Option<Key> {
+        key_of(&self.0, mac)
     }
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
-        .map(|ip| SocketAddr::new(ip, 0))
-        .unwrap_or(peer)
+
+    /// The rabbit confirmed the key it was handed: still the one the
+    /// accounts hold (a release meanwhile would have destroyed it).
+    fn store(&self, mac: &str, key: &Key) -> std::io::Result<()> {
+        if self.key(mac).as_ref() == Some(key) {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("the key changed meanwhile"))
+        }
+    }
+
+    fn forget(&self, _mac: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn mints(&self) -> bool {
+        false
+    }
 }
 
 fn refused(status: u16, reason: &str, retry_after: Option<u16>) -> Response {
@@ -89,7 +96,8 @@ fn refused(status: u16, reason: &str, retry_after: Option<u16>) -> Response {
 
 /// `GET /vl/terrier`: a rabbit calls. Admitted, it gets `101` and its
 /// line runs on its own task; refused, it gets a status and, when it
-/// should wait, how long.
+/// should wait, how long. The caller is counted by its address as the
+/// accounts see it (behind the hosted proxy, its `X-Forwarded-For`).
 pub async fn call_in(
     State(app): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -104,7 +112,7 @@ pub async fn call_in(
             v.split(',')
                 .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
         });
-    let from = caller(app.terrier.behind_proxy, headers, peer);
+    let from = SocketAddr::new(crate::access::client_ip(&app, peer.ip(), headers), 0);
     let call = match call::parse(req.uri().query().unwrap_or(""), upgrade, connection_upgrade) {
         Ok(call) => call,
         Err(why) => return refused(400, why.reason(), None),
@@ -132,8 +140,8 @@ pub async fn call_in(
         .expect("static response")
 }
 
-/// What the lines bring up, into the fleet register and the log, for
-/// as long as clapier runs. Taken once.
+/// What the lines bring up, into the fleet register, the claims and the
+/// log, for as long as clapier runs. Taken once.
 pub async fn follow(app: Arc<AppState>) {
     let Some(mut events) = app.terrier.events.lock().expect("events").take() else {
         return;
@@ -149,16 +157,68 @@ pub async fn follow(app: Arc<AppState>) {
             }
             Event::Said { mac, text } => {
                 info!("🐰 {mac}: {text}");
+                // a press, for a claim by the button that waits for one
+                if text == "button click"
+                    && let Some(ip) = app.terrier.hub.line(&mac).map(|l| l.peer.ip())
+                {
+                    crate::claim::pressed(&app, &mac, ip).await;
+                }
                 let mut said = app.terrier.said.lock().expect("said");
                 // bounded by the fleet: one entry per rabbit that has a line
                 if said.len() < 100_000 || said.contains_key(&mac) {
                     said.insert(mac, (now, text));
                 }
             }
-            Event::Keyed { mac, key_id } => info!("🐰 {mac} keeps key {key_id}"),
+            Event::Keyed { mac, key_id } => info!("🐰 {mac} keeps its key ({key_id})"),
             Event::Down { .. } => {}
         }
     }
+}
+
+/// The rabbit just proved on its line is handed its key, the one its
+/// claim issued, over that very line. A rabbit with no line up gets it
+/// at its next call where this clapier trusts first contact (home); a
+/// hosted one is claimed again.
+pub fn hand_key(app: &AppState, mac: &str) {
+    if let Some(key) = key_of(&app.store, mac)
+        && app.terrier.hub.give_key(mac, key).is_err()
+    {
+        info!("🐰 {mac}: no line to hand its key over now");
+    }
+}
+
+/// Before a rabbit is let go, while its keyed line still holds: it is
+/// told to forget its key, so that it is nobody's on the line too.
+pub async fn before_release(app: &AppState, mac: &str) {
+    if app.terrier.hub.line(mac).is_some_and(|l| l.keyed) {
+        let _ = app
+            .terrier
+            .hub
+            .order(mac, "unpair", Duration::from_secs(3))
+            .await;
+    }
+}
+
+/// Whether the `t` of a rabbit's fetch is the ticket its key gives it
+/// (`Key::ticket`): what stands for the rabbit where its MAC alone used
+/// to (anyone can read a MAC under a rabbit).
+pub fn ticket_ok(app: &AppState, mac: &str, uri: &Uri) -> bool {
+    let Some(t) = uri
+        .query()
+        .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("t=")))
+    else {
+        return false;
+    };
+    key_of(&app.store, mac).is_some_and(|k| {
+        let want = k.ticket();
+        // in constant time: the ticket is a credential
+        want.len() == t.len()
+            && want
+                .bytes()
+                .zip(t.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0
+    })
 }
 
 /// The line of a rabbit, for the web app.
@@ -182,23 +242,4 @@ pub fn line_info(app: &AppState, mac: &str) -> Option<LineInfo> {
         said_s: said.as_ref().map(|(at, _)| at.elapsed().as_secs()),
         said: said.map(|(_, text)| text),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn behind_a_proxy_the_caller_is_its_last_forwarded_address() {
-        let peer: SocketAddr = "10.0.0.2:5000".parse().unwrap();
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            "x-forwarded-for",
-            "198.51.100.7, 203.0.113.9".parse().unwrap(),
-        );
-        assert_eq!(caller(true, &h, peer).ip().to_string(), "203.0.113.9");
-        assert_eq!(caller(false, &h, peer), peer);
-        h.insert("x-forwarded-for", "not an address".parse().unwrap());
-        assert_eq!(caller(true, &h, peer), peer);
-    }
 }

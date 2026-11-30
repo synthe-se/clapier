@@ -1,0 +1,335 @@
+//! Letting go: a rabbit given away or deleted, a person taking their
+//! data with them, an account deleted. Each removes what it says, on
+//! disk and in memory:
+//!
+//! - **a rabbit let go**: its ownership and key, its name, where its ears
+//!   stand, its choreographies, its lines of the journal. Its garenne
+//!   stays (it keeps working, owned by nobody until claimed again).
+//! - **a household gone** (its last member left): its rabbits let go as
+//!   above, its sounds and firmware images, its invitations.
+//! - **an account deleted**: its households where it was alone (as
+//!   above), its memberships elsewhere, its passkeys, password, recovery
+//!   codes, address, sessions, pending links and invitations; its lines
+//!   of the audit trail lose the account and the address.
+
+use std::io::Write as _;
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use clapier_accounts::{Id, Removed, audit::Entry};
+use serde::Deserialize;
+
+use crate::access::Signed;
+use crate::{ApiError, AppState, household_dir, mac_ok, read_ears_up, read_name};
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/account/export", get(api_export))
+        .route("/api/account/delete", post(api_delete))
+}
+
+/// Removes from disk and memory what `removed` names.
+pub async fn clean(app: &AppState, removed: &Removed) {
+    for mac in &removed.rabbits {
+        forget_rabbit(app, mac).await;
+    }
+    if let Some(overlay) = &app.tree.overlay {
+        for h in &removed.households {
+            let dir = household_dir(overlay, h);
+            if let Err(e) = tokio::fs::remove_dir_all(&dir).await
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("household {h}: files not removed: {e}");
+            }
+        }
+    }
+}
+
+/// What the burrow keeps about a rabbit for its household, removed. Its
+/// bytecode stays: the rabbit keeps working.
+async fn forget_rabbit(app: &AppState, mac: &str) {
+    app.journal.forget(mac);
+    let Some(overlay) = &app.tree.overlay else {
+        return;
+    };
+    let burrow = overlay.join("rabbits").join(mac);
+    for file in ["name", "ears-up"] {
+        let _ = tokio::fs::remove_file(burrow.join(file)).await;
+    }
+    let _ = tokio::fs::remove_dir_all(burrow.join("vl/chor")).await;
+}
+
+/// An owner lets a rabbit go: to give it away (its next person claims
+/// it) or to be done with it.
+pub async fn api_release(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+    Path(mac): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    if !mac_ok(&mac) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
+    }
+    let owned = me.rabbit(&app, &mac)?;
+    me.owner_of(&app, &owned.household)?;
+    // told over its keyed line to forget its key while it still can be
+    crate::terrier::before_release(&app, &mac).await;
+    app.store
+        .write(|d| d.release(&mac).map(|_| ()).ok_or("unknown_rabbit"))?;
+    clean(
+        &app,
+        &Removed {
+            households: Vec::new(),
+            rabbits: vec![mac.clone()],
+        },
+    )
+    .await;
+    app.audit(
+        Entry::new("rabbit.released")
+            .account(&me.account.id)
+            .household(&owned.household)
+            .rabbit(&mac)
+            .ip(me.ip),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct DeleteRequest {
+    /// The login, typed again.
+    confirm: String,
+    /// The password, for an account that has one.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn api_delete(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+    Json(req): Json<DeleteRequest>,
+) -> Result<Response, ApiError> {
+    if req.confirm.trim().to_lowercase() != me.account.login.to_lowercase() {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "confirm_login",
+        ));
+    }
+    if let Some(kept) = me.account.password.clone() {
+        let typed = req.password.unwrap_or_default();
+        let ok = tokio::task::spawn_blocking(move || {
+            clapier_accounts::secret::verify_password(&typed, &kept)
+        })
+        .await
+        .unwrap_or(false);
+        if !ok {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "password_wrong"));
+        }
+    }
+    let removed = app.store.write(|d| d.delete_account(&me.account.id))?;
+    clean(&app, &removed).await;
+    app.audit(Entry::new("account.deleted"));
+    if let Err(e) = app.audit.forget_account(&me.account.id) {
+        tracing::warn!("audit trail not scrubbed: {e}");
+    }
+    Ok((
+        [(header::SET_COOKIE, crate::access::closing_cookie(&app))],
+        StatusCode::NO_CONTENT,
+    )
+        .into_response())
+}
+
+/// Everything the burrow keeps for this person, as a tar archive: the
+/// account, each household they belong to (its members, its rabbits and
+/// what is kept about them, its sounds and images), the requests their
+/// rabbits made that the journal still remembers, the audit lines that
+/// name them.
+async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Response, ApiError> {
+    let id = me.account.id.clone();
+    let (account, households) = app.store.read(|d| {
+        let account = crate::accounts::account_view(d, &id);
+        let households: Vec<serde_json::Value> = d
+            .households_of(&id)
+            .into_iter()
+            .map(|(h, role)| {
+                serde_json::json!({
+                    "id": h.id,
+                    "name": h.name,
+                    "role": role,
+                    "created": h.created,
+                    "members": h.members.iter().map(|m| serde_json::json!({
+                        "login": d.account(&m.account).map(|a| a.login.clone()),
+                        "role": m.role,
+                        "since": m.since,
+                    })).collect::<Vec<_>>(),
+                    "rabbits": d.rabbits_in(&h.id).iter().map(|o| serde_json::json!({
+                        "mac": o.mac,
+                        "claimed": o.claimed,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        (account, households)
+    });
+    let mut tar = Tar::default();
+    tar.add(
+        "clapier-export/account.json",
+        &serde_json::to_vec_pretty(&account).unwrap_or_default(),
+    );
+    let overlay = app.tree.overlay.clone();
+    let mut macs = Vec::new();
+    for mut h in households {
+        let hid = h["id"].as_str().and_then(Id::parse).expect("an id");
+        let base = format!("clapier-export/households/{hid}");
+        if let Some(rabbits) = h["rabbits"].as_array_mut() {
+            for r in rabbits {
+                let mac = r["mac"].as_str().unwrap_or_default().to_string();
+                if let Some(overlay) = &overlay {
+                    r["name"] = serde_json::json!(read_name(overlay, &mac));
+                    r["ears_up"] = serde_json::json!(read_ears_up(overlay, &mac));
+                    add_folder(
+                        &mut tar,
+                        &overlay.join("rabbits").join(&mac).join("vl/chor"),
+                        &format!("{base}/rabbits/{mac}/chor"),
+                    )
+                    .await;
+                }
+                macs.push(mac);
+            }
+        }
+        tar.add(
+            &format!("{base}/household.json"),
+            &serde_json::to_vec_pretty(&h).unwrap_or_default(),
+        );
+        if let Some(overlay) = &overlay {
+            let dir = household_dir(overlay, &hid);
+            add_folder(&mut tar, &dir.join("vl/sound"), &format!("{base}/sounds")).await;
+            add_folder(&mut tar, &dir.join("vl/fw"), &format!("{base}/firmware")).await;
+        }
+    }
+    let journal: Vec<serde_json::Value> = app
+        .journal
+        .snapshot()
+        .into_iter()
+        .filter(|h| h.mac.as_ref().is_some_and(|m| macs.contains(m)))
+        .map(|h| {
+            serde_json::json!({
+                "seconds_ago": h.at.elapsed().as_secs(),
+                "rabbit": h.mac,
+                "peer": h.peer.to_string(),
+                "method": h.method.to_string(),
+                "uri": h.uri,
+                "status": h.status.as_u16(),
+            })
+        })
+        .collect();
+    tar.add(
+        "clapier-export/journal.json",
+        &serde_json::to_vec_pretty(&journal).unwrap_or_default(),
+    );
+    let audit: Vec<_> = app
+        .audit
+        .entries()
+        .into_iter()
+        .filter(|e| e.account.as_ref() == Some(&id))
+        .collect();
+    tar.add(
+        "clapier-export/audit.json",
+        &serde_json::to_vec_pretty(&audit).unwrap_or_default(),
+    );
+    app.audit(Entry::new("account.exported").account(&id).ip(me.ip));
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/x-tar".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"clapier-export.tar\"".to_string(),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        tar.finish(),
+    )
+        .into_response())
+}
+
+async fn add_folder(tar: &mut Tar, dir: &std::path::Path, under: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return;
+    };
+    while let Ok(Some(e)) = entries.next_entry().await {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || !e.file_type().await.is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        if let Ok(bytes) = tokio::fs::read(e.path()).await {
+            tar.add(&format!("{under}/{name}"), &bytes);
+        }
+    }
+}
+
+/// A ustar archive, written whole in memory: plain files only, names up
+/// to 100 bytes (the export's are short).
+#[derive(Default)]
+pub struct Tar {
+    out: Vec<u8>,
+}
+
+impl Tar {
+    pub fn add(&mut self, name: &str, bytes: &[u8]) {
+        let mut head = [0u8; 512];
+        let name = name.as_bytes();
+        head[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+        let mut field = |at: usize, len: usize, value: &str| {
+            head[at..at + value.len().min(len)]
+                .copy_from_slice(&value.as_bytes()[..value.len().min(len)]);
+        };
+        field(100, 8, "0000644\0");
+        field(108, 8, "0000000\0");
+        field(116, 8, "0000000\0");
+        field(124, 12, &format!("{:011o}\0", bytes.len()));
+        field(136, 12, &format!("{:011o}\0", clapier_accounts::now()));
+        field(156, 1, "0");
+        field(257, 6, "ustar\0");
+        field(263, 2, "00");
+        head[148..156].fill(b' ');
+        let sum: u32 = head.iter().map(|&b| u32::from(b)).sum();
+        let sum = format!("{sum:06o}\0 ");
+        head[148..156].copy_from_slice(sum.as_bytes());
+        self.out.extend_from_slice(&head);
+        self.out.extend_from_slice(bytes);
+        let pad = (512 - bytes.len() % 512) % 512;
+        self.out.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.out.extend(std::iter::repeat_n(0u8, 1024));
+        let _ = self.out.flush();
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tar_reads_back() {
+        let mut tar = Tar::default();
+        tar.add("a/b.txt", b"carotte");
+        let out = tar.finish();
+        assert_eq!(out.len() % 512, 0);
+        assert_eq!(&out[..7], b"a/b.txt");
+        assert_eq!(&out[257..262], b"ustar");
+        assert_eq!(&out[512..519], b"carotte");
+        // the checksum is the sum of the header with its own field as spaces
+        let mut head = out[..512].to_vec();
+        let kept = std::str::from_utf8(&head[148..154]).unwrap().to_string();
+        head[148..156].fill(b' ');
+        let sum: u32 = head.iter().map(|&b| u32::from(b)).sum();
+        assert_eq!(u32::from_str_radix(&kept, 8).unwrap(), sum);
+    }
+}

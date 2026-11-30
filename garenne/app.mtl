@@ -25,6 +25,7 @@ fun garenne_link_watch task =
 // double click proves the fetch path, long press is the no-network
 // recovery lever.
 fun _garenne_button ev =
+    if ev == BTN_EV_CLICK then claim_press else 0;
     terrier_event (if ev == BTN_EV_CLICK then "button click"
         else if ev == BTN_EV_DOUBLE then "button double" else "button long");
     if ev == BTN_EV_CLICK then
@@ -32,7 +33,7 @@ fun _garenne_button ev =
     else if ev == BTN_EV_DOUBLE then
     (
         log_send "button: double, fetching motd";
-        http_get CLAPIER_IP CLAPIER_PORT (strcat "/vl/motd.txt?m=" (mac_str net_mac)) #_ctl_fetch_done;
+        http_get CLAPIER_IP CLAPIER_PORT (strcat "/vl/motd.txt" rabbit_query) #_ctl_fetch_done;
         0
     )
     else if ev == BTN_EV_LONG then

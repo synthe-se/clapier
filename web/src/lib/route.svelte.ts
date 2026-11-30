@@ -1,17 +1,35 @@
-// Two pages, two addresses: the burrow at /, "Wake a rabbit" at /wake (served by clapier as
-// the same shell, so either can be linked to and reloaded). Links stay real links; a plain
-// click moves without reloading, as the burrow's state is already here.
+// The app's pages, each at its own address (served by clapier as the same shell, so any can be
+// linked to and reloaded): the burrow at /, "Wake a rabbit" at /wake, the person's account
+// and household, and the doors a link opens (an invitation, an address to confirm, a way
+// back in). A link's secret rides in the address's fragment: the browser never sends it to
+// any server, nor in a Referer. Links stay real links; a plain click moves without reloading.
 
-export const PAGES = { burrow: '/', wake: '/wake' } as const;
+export const PAGES = {
+	burrow: '/',
+	wake: '/wake',
+	account: '/account',
+	household: '/household',
+	join: '/join',
+	verify: '/verify',
+	recover: '/recover'
+} as const;
 export type Page = keyof typeof PAGES;
 
-const pageOf = (path: string): Page => (path.replace(/\/+$/, '') === PAGES.wake ? 'wake' : 'burrow');
+export const pageOf = (path: string): Page => {
+	const p = path.replace(/\/+$/, '') || '/';
+	return (Object.entries(PAGES).find(([, at]) => at === p)?.[0] as Page | undefined) ?? 'burrow';
+};
 
 class Route {
 	page = $state<Page>(typeof location === 'undefined' ? 'burrow' : pageOf(location.pathname));
+	/** The fragment the page was opened with (a link's token), kept once read. */
+	token = $state(typeof location === 'undefined' ? '' : location.hash.slice(1));
 
 	constructor() {
-		if (typeof window !== 'undefined') addEventListener('popstate', () => (this.page = pageOf(location.pathname)));
+		if (typeof window === 'undefined') return;
+		addEventListener('popstate', () => (this.page = pageOf(location.pathname)));
+		// the token is read once, then taken out of the address bar (and of the history)
+		if (this.token) history.replaceState(null, '', location.pathname + location.search);
 	}
 
 	go(page: Page) {
@@ -28,6 +46,11 @@ class Route {
 		if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
 		e.preventDefault();
 		this.go(page);
+	}
+
+	/** The token is used: forgotten. */
+	spend() {
+		this.token = '';
 	}
 }
 

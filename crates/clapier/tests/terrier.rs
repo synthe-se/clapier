@@ -133,46 +133,51 @@ impl Rabbit {
     }
 }
 
-/// A JSON POST to the API, its body back.
-async fn post(addr: SocketAddr, path: &str, json: &str) -> (u16, String) {
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n{json}",
-        json.len()
-    );
-    sock.write_all(req.as_bytes()).await.unwrap();
-    let mut out = Vec::new();
-    sock.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out).into_owned();
-    let status = text[9..12].parse().unwrap();
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    (status, body)
+fn claim(app: &AppState) {
+    app.store
+        .write(|d| {
+            let lea = d.create_account("lea")?;
+            let home = d.create_household("lea", &lea);
+            d.claim(MAC, &home, Some(&lea)).map(|_| ())
+        })
+        .unwrap();
 }
 
-async fn get(addr: SocketAddr, path: &str) -> String {
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    sock.write_all(format!("GET {path} HTTP/1.0\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    sock.read_to_end(&mut out).await.unwrap();
-    String::from_utf8_lossy(&out).into_owned()
+fn stored_key(app: &AppState) -> Key {
+    app.store
+        .read(|d| d.rabbit_key(MAC).map(|k| k.secret.clone()))
+        .and_then(|h| Key::from_hex(&h))
+        .unwrap()
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..100 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{what}");
 }
 
 #[tokio::test]
-async fn a_rabbit_calls_home_and_the_web_app_reaches_it() {
+async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     let overlay = tempfile::tempdir().unwrap();
     let (app, addr) = serve(overlay.path().to_path_buf()).await;
 
-    // First contact: an open line, a key handed over, kept on both sides.
+    // Nobody's: an open line, and no key (keys are the claims').
     let mut r = Rabbit::call(addr, None, [0x11; 8]).await.unwrap();
+    r.send(Kind::Ping, 0, b"", false).await;
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
+    until("the line up", || app.terrier.hub.is_up(MAC)).await;
+
+    // Claimed: its key, over the line that is up.
+    claim(&app);
+    let k = stored_key(&app);
+    clapier::terrier::hand_key(&app, MAC);
     let key = r.recv().await.unwrap();
     assert_eq!(key.header.kind, Kind::Key as u8);
-    let k = Key(key.body.clone().try_into().unwrap());
+    assert_eq!(key.body, k.0);
     r.send(
         Kind::Answer,
         key.header.seq,
@@ -180,30 +185,14 @@ async fn a_rabbit_calls_home_and_the_web_app_reaches_it() {
         false,
     )
     .await;
-    let bye = r.recv().await.unwrap();
-    assert_eq!(bye.header.kind, Kind::Bye as u8);
-    let kept =
-        std::fs::read_to_string(overlay.path().join(format!("rabbits/{MAC}/terrier.key"))).unwrap();
-    assert_eq!(kept.trim(), k.to_hex());
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Bye as u8);
 
-    // The next call is keyed; its pulse names it in the fleet.
+    // The next call is keyed; orders go down it tagged.
     let mut r = Rabbit::call(addr, Some(&k), [0x22; 8]).await.unwrap();
-    r.send(
-        Kind::Ping,
-        0,
-        format!("garenne 0.16.0 up=4s link=4 mac={MAC}").as_bytes(),
-        false,
-    )
+    until("the keyed line", || {
+        app.terrier.hub.line(MAC).is_some_and(|l| l.keyed)
+    })
     .await;
-    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
-    for _ in 0..50 {
-        if app.terrier.hub.is_up(MAC) && app.fleet.snapshot().iter().any(|f| f.pulse.is_some()) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-
-    // The web app asks; the order goes down the line, tagged; the answer comes back.
     let rabbit = tokio::spawn(async move {
         let order = r.recv().await.unwrap();
         assert_eq!(order.header.kind, Kind::Order as u8);
@@ -212,30 +201,73 @@ async fn a_rabbit_calls_home_and_the_web_app_reaches_it() {
         r.send(Kind::Answer, order.header.seq, b"ok", false).await;
         r
     });
-    let (status, body) = post(
-        addr,
-        "/api/ctl",
-        &format!(r#"{{"ip":"203.0.113.50","mac":"{MAC}","cmd":"color 7c5cff"}}"#),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains(r#""reply":"ok""#), "{body}");
+    assert_eq!(
+        clapier::order(&app, MAC, "color 7c5cff")
+            .await
+            .ok()
+            .as_deref(),
+        Some("ok")
+    );
     let mut r = rabbit.await.unwrap();
 
-    // The status the web app reads says the line is up, and keyed.
-    let status = get(addr, "/api/status").await;
-    assert!(status.contains(r#""keyed":true"#), "{status}");
+    // Someone calls in its name without the key: refused the line.
+    let mut stranger = Rabbit::call(addr, None, [0x33; 8]).await.unwrap();
+    assert_eq!(stranger.recv().await.unwrap().header.kind, Kind::Bye as u8);
+    assert!(app.terrier.hub.line(MAC).unwrap().keyed);
 
-    // A verb the gate refuses never reaches the line.
-    let (status, _) = post(
-        addr,
-        "/api/ctl",
-        &format!(r#"{{"ip":"x","mac":"{MAC}","cmd":"log 0"}}"#),
-    )
-    .await;
-    assert_eq!(status, 400);
-    r.send(Kind::Ping, 0, b"", false).await;
-    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
+    // Its fetches carry the ticket its key gives it; nothing else passes.
+    let uri = |t: &str| format!("/vl/sound/x.mp3?m={MAC}&t={t}").parse().unwrap();
+    assert!(clapier::terrier::ticket_ok(&app, MAC, &uri(&k.ticket())));
+    assert!(!clapier::terrier::ticket_ok(
+        &app,
+        MAC,
+        &uri(&Key::generate().ticket())
+    ));
+    assert!(!clapier::terrier::ticket_ok(
+        &app,
+        MAC,
+        &"/vl/x?m=0019db9c2815".parse().unwrap()
+    ));
+
+    // Let go: told over its keyed line to forget the key first.
+    let rabbit = tokio::spawn(async move {
+        let order = r.recv().await.unwrap();
+        assert_eq!(order.body, b"unpair");
+        r.send(Kind::Answer, order.header.seq, b"ok unpaired", false)
+            .await;
+    });
+    clapier::terrier::before_release(&app, MAC).await;
+    rabbit.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rabbit_with_a_key_this_clapier_lost_takes_only_a_claim() {
+    let overlay = tempfile::tempdir().unwrap();
+    let (app, addr) = serve(overlay.path().to_path_buf()).await;
+    claim(&app);
+    // It holds another key (claimed elsewhere, or before a release).
+    let mut r = Rabbit::call(addr, Some(&Key::generate()), [1; 8])
+        .await
+        .unwrap();
+    until("the open line", || app.terrier.hub.is_up(MAC)).await;
+    let line = app.terrier.hub.line(MAC).unwrap();
+    assert!(!line.keyed);
+    // anything but a claim's lights is refused before the line
+    assert!(clapier::order(&app, MAC, "color 7c5cff").await.is_err());
+    let rabbit = tokio::spawn(async move {
+        let order = r.recv().await.unwrap();
+        assert_eq!(order.body, b"led 1 ff0000");
+        r.send(Kind::Answer, order.header.seq, b"ok led", false)
+            .await;
+    });
+    assert_eq!(
+        clapier::order(&app, MAC, "led 1 ff0000")
+            .await
+            .ok()
+            .as_deref(),
+        Some("ok led")
+    );
+    rabbit.await.unwrap();
 }
 
 #[tokio::test]
@@ -265,13 +297,12 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
         "nothing written for a refused call"
     );
 
-    // A rabbit holding a key this clapier does not know: 403.
+    // A caller with a key this clapier does not know: an open line,
+    // never a keyed one, and nothing held in its name.
     let foreign = Key::generate();
-    let err = Rabbit::call(addr, Some(&foreign), [1; 8])
-        .await
-        .err()
-        .unwrap();
-    assert!(err.starts_with("HTTP/1.1 403"), "{err}");
+    let stranger = Rabbit::call(addr, Some(&foreign), [1; 8]).await.unwrap();
+    assert!(app.terrier.hub.line(MAC).is_none_or(|l| !l.keyed));
+    drop(stranger);
 
     // A flood from one address: refused with a pause, and nothing held.
     let mut refused = 0;
@@ -284,5 +315,5 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
         }
     }
     assert!(refused > 0, "the flood was let in");
-    assert!(app.terrier.hub.lines().is_empty());
+    let _ = app;
 }

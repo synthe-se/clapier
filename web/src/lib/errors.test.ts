@@ -13,6 +13,12 @@ describe('errorText', () => {
 		expect(errorText(new ApiError('chor_rejected', 'bad fps'))).toContain('bad fps');
 	});
 
+	it('says how long to wait, and how much a household keeps', () => {
+		expect(errorText(new ApiError('too_many', '600'))).toBe(m.error_too_many({ minutes: 10 }));
+		expect(errorText(new ApiError('quota', String(50 * 1048576)))).toBe(m.error_quota({ megabytes: 50 }));
+		expect(errorText(new ApiError('unknown_household'))).toBe(m.error_unknown_household());
+	});
+
 	it('falls back for what it does not know', () => {
 		expect(errorText(new ApiError('nope'))).toBe(m.error_unknown());
 		expect(errorText(new Error('x'))).toBe(m.error_unknown());
