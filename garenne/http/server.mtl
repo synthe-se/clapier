@@ -71,6 +71,8 @@ fun _hsrv_status_body =
         "\13\10audio_pauses=" :: (itoa stat_audio_pauses) ::
         "\13\10choreo=" :: choreo_status ::
         "\13\10playtime_ms=" :: (itoa audio_playtime) ::
+        "\13\10server=" :: (if CLAPIER_HOST == nil then "-" else clapier_host_header) ::
+        "\13\10server_ip=" :: (dns_summary CLAPIER_HOST) ::
         "\13\10tasks=" :: (_hsrv_task_names _tasks) ::
         "\13\10" :: nil;;
 

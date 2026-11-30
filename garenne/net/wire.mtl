@@ -25,9 +25,17 @@ var net_dns = nil;;
 var NET_BCAST = "\$C0\$A8\$01\$FF";;  // 192.168.1.255
 
 // Where clapier lives. The config sector's server field replaces this
-// default at link_init when it parses as a dotted quad; the hardcode
-// only covers a hostname sector (we have no DNS) or an unreadable one.
+// default at link_init: at once when it names a dotted quad, once the
+// name is resolved otherwise (net/dns.mtl). The hardcode only covers
+// an unreadable sector.
 var CLAPIER_IP = "\$C0\$A8\$01\$67";;  // 192.168.1.103 (the Pi)
+
+// The server as the settings name it: the host (a dotted quad or a
+// name, what the rabbit puts in its Host header and resolves), and
+// the port its bytecode came from. nil until link_init read a field
+// garenne can use.
+var CLAPIER_HOST = nil;;
+var CLAPIER_PORT = 80;;
 
 // Our MAC, cached from the netMac native at rx_init time.
 var net_mac = nil;;
@@ -81,3 +89,17 @@ fun _mac_hex m i =
 
 // Bare-hex display of a MAC, the form clapier's tribe routing accepts.
 fun mac_str m = _mac_hex m 0;;
+
+// Whether ip sits on our own subnet. Without an inherited lease (no
+// mask, no gateway) everything is taken as on-link, as it always was.
+fun ip_on_link ip =
+    if (net_mask == nil) || (net_gateway == nil) || (!strcmp net_gateway "\$00\$00\$00\$00") then 1
+    else (((((strget ip 0) ^ (strget NET_IP 0)) & (strget net_mask 0))
+        | (((strget ip 1) ^ (strget NET_IP 1)) & (strget net_mask 1))
+        | (((strget ip 2) ^ (strget NET_IP 2)) & (strget net_mask 2))
+        | (((strget ip 3) ^ (strget NET_IP 3)) & (strget net_mask 3))) == 0);;
+
+// The address whose MAC a packet to ip goes to: ip itself on our
+// subnet, the gateway beyond it. A clapier on the internet, or a
+// resolver at the ISP, is only reached through the gateway.
+fun ip_next_hop ip = if ip_on_link ip then ip else net_gateway;;

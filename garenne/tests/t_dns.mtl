@@ -1,0 +1,178 @@
+// The resolver: the query golden against a Python reference, the
+// answers a resolver may give (and the ones it must not be believed
+// on), then the machine around them, its sends captured: retries,
+// the second resolver, the cache, a stale answer when nobody answers,
+// and a dotted quad that never asks anything.
+
+const T_DNS_Q = "\$12\$34\$01\$00\$00\$01\$00\$00\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01";;
+const T_DNS_A = "\$12\$34\$81\$80\$00\$01\$00\$01\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01\$C0\$0C\$00\$01\$00\$01\$00\$00\$01\$2C\$00\$04\$5D\$B8\$D8\$22";;
+const T_DNS_CNAME = "\$12\$34\$81\$80\$00\$01\$00\$02\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01\$C0\$0C\$00\$05\$00\$01\$00\$00\$01\$2C\$00\$12\$04\$65\$64\$67\$65\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6E\$65\$74\$00\$C0\$31\$00\$01\$00\$01\$00\$00\$00\$1E\$00\$04\$0A\$00\$00\$09";;
+const T_DNS_NX = "\$12\$34\$81\$83\$00\$01\$00\$00\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01";;
+const T_DNS_SF = "\$12\$34\$81\$82\$00\$01\$00\$00\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01";;
+const T_DNS_BIG = "\$12\$34\$81\$80\$00\$01\$00\$01\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01\$C0\$0C\$00\$01\$00\$01\$80\$00\$00\$00\$00\$04\$01\$02\$03\$04";;
+const T_DNS_OTHERQ = "\$12\$34\$81\$80\$00\$01\$00\$01\$00\$00\$00\$00\$04\$65\$76\$69\$6C\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01\$C0\$0C\$00\$01\$00\$01\$00\$00\$01\$2C\$00\$04\$5D\$B8\$D8\$22";;
+const T_DNS_TRUNC = "\$12\$34\$81\$80\$00\$01\$00\$01\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01\$C0\$0C\$00\$01\$00\$01\$00\$00\$01\$2C\$00\$04\$5D";;
+const T_DNS_NOA = "\$12\$34\$81\$80\$00\$01\$00\$00\$00\$00\$00\$00\$07\$63\$6C\$61\$70\$69\$65\$72\$07\$65\$78\$61\$6D\$70\$6C\$65\$03\$6F\$72\$67\$00\$00\$01\$00\$01";;
+
+const T_RESOLVER = "\$C0\$A8\$01\$FE";;
+const T_GATEWAY = "\$C0\$A8\$01\$01";;
+const T_NAME = "clapier.example.org";;
+
+var _t_dns_sent = nil;;     // [dst sport payload], newest first
+var _t_dns_got = nil;;      // what the callbacks were handed, newest first
+var _t_dns_calls = 0;;
+
+fun _t_dns_capture dst sport payload = set _t_dns_sent = [dst sport payload] :: _t_dns_sent; 1;;
+fun _t_dns_cb ip = set _t_dns_got = ip :: _t_dns_got; set _t_dns_calls = _t_dns_calls + 1; 0;;
+
+fun _t_dns_count l = if l == nil then 0 else 1 + _t_dns_count (tl l);;
+
+// The resolver's answer as the radio would hand it: from src port 53
+// to our query port, the payload resp with its ID made the query's.
+fun _t_dns_frame src dport resp id =
+    let strcat (word2 id) (strsub resp 2 ((strlen resp) - 2)) -> payload in
+    let udp_datagram src NET_IP DNS_PORT dport payload -> udp in
+    strcatlist LLC_IPV4 :: (ipv4_header IPV4_PROTO_UDP src NET_IP (strlen udp)) :: udp :: nil;;
+
+fun _t_dns_reset =
+    set _dns_q = nil;
+    set _dns_cache = nil;
+    set _dns_neg = nil;
+    set _t_dns_sent = nil;
+    set _t_dns_got = nil;
+    set _t_dns_calls = 0;
+    0;;
+
+fun _t_dns_pure =
+    t_eq "dns query golden" (dns_query 0x1234 "Clapier.Example.org") T_DNS_Q;
+    let dns_answer T_DNS_A 0x1234 T_NAME -> [st ip ttl] in
+    (
+        t_int "answer: ok" st DNS_OK;
+        t_eq "answer: the address" ip "\$5D\$B8\$D8\$22";
+        t_int "answer: the ttl" ttl 300
+    );
+    let dns_answer T_DNS_CNAME 0x1234 T_NAME -> [st ip ttl] in
+    (
+        t_int "cname: ok" st DNS_OK;
+        t_eq "cname: the address behind it" ip "\$0A\$00\$00\$09";
+        t_int "cname: a short ttl is held to a minute" ttl DNS_TTL_MIN_S
+    );
+    let dns_answer T_DNS_BIG 0x1234 T_NAME -> [_ _ ttl] in
+        t_int "a huge ttl is held to an hour" ttl DNS_TTL_MAX_S;
+    let dns_answer T_DNS_NX 0x1234 T_NAME -> [st _ _] in
+        t_int "nxdomain is final" st DNS_NONAME;
+    let dns_answer T_DNS_NOA 0x1234 T_NAME -> [st _ _] in
+        t_int "no address is final" st DNS_NONAME;
+    let dns_answer T_DNS_SF 0x1234 T_NAME -> [st _ _] in
+        t_int "servfail asks the next resolver" st DNS_SERVFAIL;
+    let dns_answer T_DNS_A 0x1235 T_NAME -> [st _ _] in
+        t_int "another id is ignored" st DNS_IGNORE;
+    let dns_answer T_DNS_OTHERQ 0x1234 T_NAME -> [st _ _] in
+        t_int "another question is ignored" st DNS_IGNORE;
+    let dns_answer T_DNS_TRUNC 0x1234 T_NAME -> [st _ _] in
+        t_int "a cut answer is ignored" st DNS_IGNORE;
+    let dns_answer T_DNS_Q 0x1234 T_NAME -> [st _ _] in
+        t_int "a query is no answer" st DNS_IGNORE;
+    let dns_answer "" 0x1234 T_NAME -> [st _ _] in
+        t_int "nothing is ignored" st DNS_IGNORE;
+    0;;
+
+fun _t_dns_machine =
+    let net_dns -> kd in
+    let net_gateway -> kg in
+    let net_mask -> km in
+    (
+        set net_dns = T_RESOLVER;
+        set net_gateway = T_GATEWAY;
+        set net_mask = "\$FF\$FF\$FF\$00";
+        set _dns_send_hook = #_t_dns_capture;
+        _t_dns_reset;
+
+        // A dotted quad: answered on the spot, nothing sent.
+        dns_resolve "192.168.1.10" #_t_dns_cb;
+        t_eq "a quad answers at once" (hd _t_dns_got) "\$C0\$A8\$01\$0A";
+        t_true "a quad sends nothing" (_t_dns_sent == nil);
+        t_eq "the resolvers: lease then gateway" (hd (tl dns_servers)) T_GATEWAY;
+
+        // A name: one query to the lease's resolver, joined by a
+        // second asker, answered once for both.
+        _t_dns_reset;
+        dns_resolve T_NAME #_t_dns_cb;
+        dns_resolve T_NAME #_t_dns_cb;
+        t_int "one query for two askers" (_t_dns_count _t_dns_sent) 1;
+        let hd _t_dns_sent -> [dst sport payload] in
+        let hd _dns_q -> q in
+        (
+            t_eq "asked of the lease's resolver" dst T_RESOLVER;
+            t_eq "the query on the wire" payload (dns_query q.dq_id T_NAME);
+            // Forged from elsewhere, or to another port: not heard.
+            dns_input (_t_dns_frame "\$C0\$A8\$01\$66" sport T_DNS_A q.dq_id);
+            dns_input (_t_dns_frame T_RESOLVER (sport ^ 1) T_DNS_A q.dq_id);
+            t_int "a forged answer is not heard" _t_dns_calls 0;
+            dns_input (_t_dns_frame T_RESOLVER sport T_DNS_A q.dq_id);
+            t_int "both askers answered" _t_dns_calls 2;
+            t_eq "with the address" (hd _t_dns_got) "\$5D\$B8\$D8\$22"
+        );
+        t_true "no query left" (_dns_q == nil);
+
+        // Cached: answered on the spot, nothing sent.
+        set _t_dns_sent = nil;
+        dns_resolve T_NAME #_t_dns_cb;
+        t_eq "cached answer" (hd _t_dns_got) "\$5D\$B8\$D8\$22";
+        t_true "a cached name sends nothing" (_t_dns_sent == nil);
+
+        // Expired, and nobody answers: three tries each to both
+        // resolvers, then the stale address rather than none.
+        set _dns_cache = [T_NAME "\$5D\$B8\$D8\$22" (time_ms - 7200000) 3600000] :: nil;
+        set _t_dns_sent = nil;
+        set _t_dns_calls = 0;
+        dns_resolve T_NAME #_t_dns_cb;
+        let hd _dns_q -> q in
+        (
+            for i = 0; i < 6; i + 1 do _dns_tick_q q (q.dq_sent_ms + q.dq_wait_ms + 1);
+            t_int "three tries each, two resolvers" (_t_dns_count _t_dns_sent) 6;
+            let hd _t_dns_sent -> [dst _ _] in t_eq "the last to the gateway" dst T_GATEWAY;
+            t_int "the asker heard back" _t_dns_calls 1;
+            t_eq "with the stale address" (hd _t_dns_got) "\$5D\$B8\$D8\$22"
+        );
+        // ... and the name rests: asked again at once, it is not sent.
+        set _t_dns_sent = nil;
+        dns_resolve T_NAME #_t_dns_cb;
+        t_true "a failed name rests" (_t_dns_sent == nil);
+        t_eq "still the stale address" (hd _t_dns_got) "\$5D\$B8\$D8\$22";
+
+        // SERVFAIL moves on to the gateway at once; NXDOMAIN ends it
+        // with nothing.
+        _t_dns_reset;
+        dns_resolve T_NAME #_t_dns_cb;
+        let hd _t_dns_sent -> [_ sport _] in
+        let hd _dns_q -> q in
+        (
+            dns_input (_t_dns_frame T_RESOLVER sport T_DNS_SF q.dq_id);
+            let hd _t_dns_sent -> [dst _ _] in t_eq "servfail: the gateway next" dst T_GATEWAY;
+            dns_input (_t_dns_frame T_GATEWAY sport T_DNS_NX q.dq_id);
+            t_int "nxdomain answers" _t_dns_calls 1;
+            t_true "with nothing" ((hd _t_dns_got) == nil)
+        );
+
+        // No resolver at all: nothing to ask, an answer all the same.
+        _t_dns_reset;
+        set net_dns = nil;
+        set net_gateway = nil;
+        dns_resolve "other.example.org" #_t_dns_cb;
+        t_int "no resolver still answers" _t_dns_calls 1;
+        t_true "no resolver sends nothing" (_t_dns_sent == nil);
+        t_true "a bad name is never asked" (dns_resolve "bad name" #_t_dns_cb; _t_dns_sent == nil);
+
+        set _dns_send_hook = nil;
+        _t_dns_reset;
+        set net_dns = kd;
+        set net_gateway = kg;
+        set net_mask = km
+    );
+    0;;
+
+fun t_dns =
+    _t_dns_pure;
+    _t_dns_machine;
+    0;;

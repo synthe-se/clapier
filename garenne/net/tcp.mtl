@@ -156,10 +156,13 @@ fun _tcp_start_syn conn =
     set conn.tcp_state = TCP_SYN_SENT;
     _tcp_send_rel conn TCP_FLAG_SYN nil;;
 
+// The MAC is the next hop's: the peer's own on our subnet, the
+// gateway's beyond it.
 fun _tcp_try_arp conn =
-    let arp_lookup conn.tcp_rip -> mac in
+    let ip_next_hop conn.tcp_rip -> hop in
+    let arp_lookup hop -> mac in
     if mac != nil then (set conn.tcp_rmac = mac; _tcp_start_syn conn)
-    else (arp_request conn.tcp_rip; 0);;
+    else (arp_request hop; 0);;
 
 fun tcp_connect rip rport cb =
     let [tcp_state:TCP_ARP_WAIT tcp_rip:rip tcp_rport:rport

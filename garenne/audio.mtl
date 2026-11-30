@@ -188,7 +188,7 @@ fun audio_play path =
     audio_stop;
     gc;
     _aud_set_state AUD_BUFFER;
-    set _aud_conn = http_stream CLAPIER_IP 80
+    set _aud_conn = http_stream CLAPIER_IP CLAPIER_PORT
         (strcatlist path :: "?m=" :: (mac_str net_mac) :: nil)
         #_aud_chunk #_aud_done;
     tcp_set_rwnd _aud_conn AUDIO_WND;

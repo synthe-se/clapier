@@ -60,6 +60,7 @@ fun wire_rx frame macsrc =
                 (
                     if !(udp_valid frame) then nil
                     else if (udp_dport frame) == CTL_PORT then ctl_input frame macsrc
+                    else if (udp_sport frame) == DNS_PORT then (dns_input frame; nil)
                     else nil
                 )
                 else nil

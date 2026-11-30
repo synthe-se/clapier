@@ -18,6 +18,7 @@ proto main 0;;
 #include /work/garenne/net/tcp.mtl
 #include /work/garenne/log.mtl
 #include /work/garenne/net/link.mtl
+#include /work/garenne/net/dns.mtl
 #include /work/garenne/ears.mtl
 #include /work/garenne/button.mtl
 #include /work/garenne/choreo.mtl
@@ -39,6 +40,7 @@ proto main 0;;
 #include /work/garenne/tests/t_choreo.mtl
 #include /work/garenne/tests/t_chor.mtl
 #include /work/garenne/tests/t_crypto.mtl
+#include /work/garenne/tests/t_dns.mtl
 
 fun main =
     t_wire;
@@ -51,4 +53,5 @@ fun main =
     t_choreo;
     t_chor;
     t_crypto;
+    t_dns;
     t_summary;;

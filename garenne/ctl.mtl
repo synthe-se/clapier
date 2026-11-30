@@ -1,5 +1,6 @@
-// The remote handle: a tiny UDP command port. LAN-only by nature,
-// gated by a magic cookie. Its two heavy levers are reboot - which is
+// The rabbit's verbs, and the tiny UDP command port that takes them
+// on the LAN, gated by a magic cookie: ctl_exec is the verb table, the
+// port one door to it. Its two heavy levers are reboot - which is
 // also the recovery path - and server, which rewrites where the rabbit
 // fetches its bytecode, but only towards a clapier that proved it
 // serves one.
@@ -69,23 +70,57 @@ fun _ctl_srv_done status =
         )
     );;
 
-fun _ctl_server frame macsrc url =
-    if _ctl_srv_url != nil then _ctl_reply frame macsrc "err server probe running"
+// The candidate named by a host name is resolved first; a dotted quad
+// is answered on the spot, as before.
+fun _ctl_srv_resolved ip =
+    let _ctl_srv_url -> url in
+    if url == nil then 0
+    else if ip == nil then
+    (
+        set _ctl_srv_url = nil;
+        log_send (strcatlist "server: " :: url :: " does not resolve, unchanged" :: nil)
+    )
+    else
+    (
+        http_stream_as
+            (let url_port url -> p in
+             if p == 80 then url_host url else strcatlist (url_host url) :: ":" :: (itoa p) :: nil)
+            ip (url_port url)
+            (strcatlist (url_path url) :: "/bc.jsp?m=" :: (mac_str net_mac) :: nil)
+            #_ctl_srv_chunk #_ctl_srv_done;
+        0
+    );;
+
+fun _ctl_server url =
+    if _ctl_srv_url != nil then "err server probe running"
     else if (conf_server_field url) == nil then
-        _ctl_reply frame macsrc "err server IP[:PORT][/PATH], 40 chars at most"
+        "err server HOST[:PORT][/PATH], 40 chars at most"
     else
     (
         set _ctl_srv_url = url;
         set _ctl_srv_head = "";
-        http_stream (url_ip url) (url_port url)
-            (strcatlist (url_path url) :: "/bc.jsp?m=" :: (mac_str net_mac) :: nil)
-            #_ctl_srv_chunk #_ctl_srv_done;
-        _ctl_reply frame macsrc "ok probing server"
+        dns_resolve (url_host url) #_ctl_srv_resolved;
+        "ok probing server"
     );;
 
-fun _ctl_run frame macsrc cmd =
+// The tag's cost on this VM, for the record (docs/terrier.md): ten
+// HMACs of a short frame under prepared pads, and one preparation.
+fun _ctl_bench =
+    let strnew 40 -> msg in
+    let time_ms -> t0 in
+    let hmac_prep "0123456789abcdef0123456789abcdef" -> prep in
+    let time_ms -> t1 in
+    (
+        for i = 0; i < 10 do hmac_with prep msg;
+        let time_ms -> t2 in
+        strcatlist "ok bench prep=" :: (itoa (t1 - t0)) ::
+            "ms hmac40x10=" :: (itoa (t2 - t1)) :: "ms heap=" :: (itoa gc) :: "%" :: nil
+    );;
+
+// Every verb, whichever door it came through: the reply as text.
+fun ctl_exec cmd =
     if !strcmp cmd "ping" then
-        _ctl_reply frame macsrc (strcatlist
+        (strcatlist
             "ok garenne " :: GARENNE_VERSION ::
             " up=" :: (itoa garenne_uptime_s) ::
             "s link=" :: (itoa netState) :: nil)
@@ -93,94 +128,101 @@ fun _ctl_run frame macsrc cmd =
     (
         // Deferred so the ack leaves the radio before the VM dies.
         reboot_soon;
-        _ctl_reply frame macsrc "ok rebooting"
+        "ok rebooting"
     )
     else if !strcmp cmd "heap" then
         // The gc native runs a full collection and returns the live
         // fraction of the 800 KB VM heap. Diagnostic eyes for the
         // reboot-during-audio hunt, and a lever: calling it often keeps
         // the natural (giant) GC from ever happening.
-        _ctl_reply frame macsrc (strcatlist
+        (strcatlist
             "ok heap " :: (itoa gc) :: "% live" :: nil)
     else if !strcmp cmd "conf" then
         // The config sector's identity card (never the PMK).
-        _ctl_reply frame macsrc link_conf_summary
+        link_conf_summary
     else if !strcmp cmd "lapin" then
         // Which firmware runs, in its own words (net/conf.mtl).
-        _ctl_reply frame macsrc fw_card
+        fw_card
     else if !strcmp cmd "reassoc" then
     (
         // The G6 path on demand: scan + auth from the config sector.
         task_start_ex "reassoc" 100 #_ctl_reassoc_task;
-        _ctl_reply frame macsrc "ok reassoc soon"
+        "ok reassoc soon"
     )
     else if !strcmp cmd "fetch" then
     (
         // G4 proof on demand: GET from clapier over our own TCP; the
         // outcome lands on the log channel.
-        http_get CLAPIER_IP 80 (strcat "/vl/motd.txt?m=" (mac_str net_mac)) #_ctl_fetch_done;
-        _ctl_reply frame macsrc "ok fetching"
+        http_get CLAPIER_IP CLAPIER_PORT (strcat "/vl/motd.txt?m=" (mac_str net_mac)) #_ctl_fetch_done;
+        "ok fetching"
     )
     else if ((strlen cmd) == 12) && (!vstrcmp cmd 0 "color " 0 6) then
     (
         set leds_breath_color = htoi (strsub cmd 6 6);
-        _ctl_reply frame macsrc "ok"
+        "ok"
     )
     else if ((strlen cmd) == 12) && (!vstrcmp cmd 0 "led " 0 4) then
     (
         // led I RRGGBB: one LED (0..4) to a static color. Body LEDs stay
         // as set — the breathing loop only animates the base and nose.
         led (atoi (strsub cmd 4 1)) (htoi (strsub cmd 6 6));
-        _ctl_reply frame macsrc "ok led"
+        "ok led"
     )
     else if ((strlen cmd) > 5) && (!vstrcmp cmd 0 "ears " 0 5) then
     (
         // ears A B: both ears to absolute positions 0..16.
         let strsub cmd 5 ((strlen cmd) - 5) -> args in
         let strfind args 0 " " 0 nil -> sp in
-        if (sp == nil) || (sp <= 0) then _ctl_reply frame macsrc "err ears A B"
+        if (sp == nil) || (sp <= 0) then "err ears A B"
         else
         (
             ears_goto 0 (atoi (strsub args 0 sp));
             ears_goto 1 (atoi (strsub args (sp + 1) ((strlen args) - sp - 1)));
-            _ctl_reply frame macsrc "ok ears moving"
+            "ok ears moving"
         )
     )
     else if ((strlen cmd) > 5) && (!vstrcmp cmd 0 "play " 0 5) then
     (
         audio_play (strsub cmd 5 ((strlen cmd) - 5));
-        _ctl_reply frame macsrc "ok streaming"
+        "ok streaming"
     )
     else if !strcmp cmd "stop" then
-        (audio_stop; _ctl_reply frame macsrc "ok stopped")
+        (audio_stop; "ok stopped")
     else if !strcmp cmd "dance" then
-        (choreo_play "salute" choreo_salute; _ctl_reply frame macsrc "ok dancing")
+        (choreo_play "salute" choreo_salute; "ok dancing")
     else if ((strlen cmd) > 5) && (!vstrcmp cmd 0 "chor " 0 5) then
     (
         // A Violet-era binary choreography, fetched then danced.
-        http_get CLAPIER_IP 80
+        http_get CLAPIER_IP CLAPIER_PORT
             (strcatlist (strsub cmd 5 ((strlen cmd) - 5)) :: "?m=" :: (mac_str net_mac) :: nil)
             #_ctl_chor_done;
-        _ctl_reply frame macsrc "ok fetching chor"
+        "ok fetching chor"
     )
     else if ((strlen cmd) > 4) && (!vstrcmp cmd 0 "vol " 0 4) then
     (
         set audio_vol = atoi (strsub cmd 4 ((strlen cmd) - 4));
         _aud_hw_vol audio_vol;
-        _ctl_reply frame macsrc "ok vol"
+        "ok vol"
     )
     else if ((strlen cmd) > 7) && (!vstrcmp cmd 0 "server " 0 7) then
-        _ctl_server frame macsrc (strsub cmd 7 ((strlen cmd) - 7))
+        _ctl_server (strsub cmd 7 ((strlen cmd) - 7))
     else if ((strlen cmd) > 8) && (!vstrcmp cmd 0 "fwcheck " 0 8) then
-        _ctl_reply frame macsrc (fw_start (strsub cmd 8 ((strlen cmd) - 8)) 0)
+        (fw_start (strsub cmd 8 ((strlen cmd) - 8)) 0)
     else if ((strlen cmd) > 3) && (!vstrcmp cmd 0 "fw " 0 3) then
-        _ctl_reply frame macsrc (fw_start (strsub cmd 3 ((strlen cmd) - 3)) 1)
+        (fw_start (strsub cmd 3 ((strlen cmd) - 3)) 1)
     else if ((strlen cmd) == 5) && (!vstrcmp cmd 0 "log " 0 4) then
     (
         set log_enabled = atoi (strsub cmd 4 1);
-        _ctl_reply frame macsrc "ok"
+        "ok"
     )
-    else _ctl_reply frame macsrc "err unknown command";;
+    else if !strcmp cmd "status" then
+        // The status page, line by line, for a clapier that cannot
+        // reach the rabbit's HTTP port (it sits behind the home router).
+        _hsrv_status_body
+    else if !strcmp cmd "bench" then _ctl_bench
+    else "err unknown command";;
+
+fun _ctl_run frame macsrc cmd = _ctl_reply frame macsrc (ctl_exec cmd);;
 
 // frame is an ipv4_valid + udp_valid frame on our port. Anything not
 // wearing the magic is silently dropped.

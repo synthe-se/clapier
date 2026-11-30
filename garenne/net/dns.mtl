@@ -1,0 +1,319 @@
+// DNS: a stub resolver for the one name that matters, the server's.
+//
+// - A dotted quad never asks anything: it is answered on the spot, so a
+//   rabbit on a LAN clapier behaves exactly as it always did, with no
+//   DNS traffic at all.
+// - The resolver is the one the boot's DHCP lease handed over (the env
+//   register, net/env.mtl), then the gateway if it is another machine:
+//   home routers answer DNS. Each gets DNS_TRIES queries, one second,
+//   then two, then four apart.
+// - Answers are cached for their TTL, held between one minute and one
+//   hour: a server that moves is followed within the hour, a resolver
+//   is asked at most once a minute.
+// - A resolver that is slow or gone does not take the server away: an
+//   expired answer is still used, for up to a day, when no fresh one
+//   comes (RFC 8767, serving stale), and a name that could not be
+//   resolved is not asked again for DNS_NEG_MS.
+// - Spoofing from off the path is made hard the usual way: a random
+//   query ID and source port, the answer must come from the resolver
+//   asked, from port 53, and repeat our question. On the path, DNS
+//   without DNSSEC is as open as the rest of the rabbit's traffic
+//   (docs/terrier.md says what that means).
+//
+// Pure pieces (query builder, answer parser) are tested on their own;
+// the sending edge goes through _dns_send_hook in the tests.
+
+const DNS_PORT = 53;;
+const DNS_TRY_MS = 1000;;
+const DNS_TRIES = 3;;
+const DNS_TICK_MS = 250;;
+const DNS_TTL_MIN_S = 60;;
+const DNS_TTL_MAX_S = 3600;;
+const DNS_STALE_MS = 86400000;;    // a day
+const DNS_NEG_MS = 30000;;
+const DNS_NAME_MAX = 253;;
+
+// Answer statuses of dns_answer.
+const DNS_IGNORE = 0;;   // not an answer to this query: keep waiting
+const DNS_OK = 1;;
+const DNS_NONAME = 2;;   // the name has no address: final
+const DNS_SERVFAIL = 3;; // this resolver failed: ask the next one
+
+type DnsQuery = [
+    dq_name
+    dq_id
+    dq_port          // our source port for this query
+    dq_servers       // resolvers left to ask, the current one first
+    dq_tries         // queries sent to the current resolver
+    dq_sent_ms
+    dq_wait_ms
+    dq_cbs           // fun [ip] _ waiting for the answer, ip nil on failure
+];;
+
+var _dns_cache = nil;;     // list of [name ip born_ms ttl_ms]
+var _dns_neg = nil;;       // list of [name failed_ms]
+var _dns_q = nil;;         // queries in flight
+var _dns_send_hook = nil;; // test seam: fun [dst sport payload] I
+var stat_dns_queries = 0;;
+var stat_dns_answers = 0;;
+var stat_dns_fails = 0;;
+
+fun _dns_lower c = if (c >= 65) && (c <= 90) then c + 32 else c;;
+
+// "a.b" -> \1 a \1 b \0, lowercased.
+fun _dns_qname_at s i start =
+    if i > (strlen s) then nil
+    else if (i == (strlen s)) || ((strget s i) == 46) then
+        let strnew (i - start) -> label in
+        (
+            for j = 0; j < (i - start) do strset label j (_dns_lower (strget s (start + j)));
+            (ctoa (i - start)) :: label ::
+                (if i == (strlen s) then "\0" :: nil else _dns_qname_at s (i + 1) (i + 1))
+        )
+    else _dns_qname_at s (i + 1) start;;
+
+fun dns_qname name = strcatlist (_dns_qname_at name 0 0);;
+
+// A standard query, recursion desired, one question: A, class IN.
+fun dns_query id name =
+    strcatlist (word2 id) :: "\$01\$00" :: "\$00\$01\$00\$00\$00\$00\$00\$00" ::
+        (dns_qname name) :: "\$00\$01\$00\$01" :: nil;;
+
+// Index just past the name starting at i, -1 when it runs off the end
+// or is malformed. Compression pointers end a name in two bytes.
+fun _dns_skip_name s i n =
+    if i >= n then -1
+    else let strget s i -> len in
+    if len == 0 then i + 1
+    else if (len & 0xC0) == 0xC0 then (if (i + 2) <= n then i + 2 else -1)
+    else if len > 63 then -1
+    else _dns_skip_name s (i + 1 + len) n;;
+
+// The TTL, 32 bits on the wire, held to [DNS_TTL_MIN_S, DNS_TTL_MAX_S].
+fun _dns_ttl s i =
+    let strgetword s i -> hi in
+    let strgetword s (i + 2) -> lo in
+    if hi != 0 then DNS_TTL_MAX_S
+    else if lo < DNS_TTL_MIN_S then DNS_TTL_MIN_S
+    else if lo > DNS_TTL_MAX_S then DNS_TTL_MAX_S
+    else lo;;
+
+// The first A record of the answer section, CNAMEs skipped; the
+// resolver hands the chain whole.
+fun _dns_records s i n left =
+    if left <= 0 then [DNS_NONAME nil 0]
+    else let _dns_skip_name s i n -> j in
+    if (j < 0) || ((j + 10) > n) then [DNS_IGNORE nil 0]
+    else let strgetword s (j + 8) -> rdlen in
+    if (j + 10 + rdlen) > n then [DNS_IGNORE nil 0]
+    else if ((strgetword s j) == 1) && ((strgetword s (j + 2)) == 1) && (rdlen == 4) then
+        [DNS_OK (strsub s (j + 10) 4) (_dns_ttl s (j + 4))]
+    else _dns_records s (j + 10 + rdlen) n (left - 1);;
+
+// resp is a UDP payload: [status ip ttl_s]. Only an answer to query id
+// that repeats our question exactly (qname, A, IN) is looked at.
+fun dns_answer resp id name =
+    let strlen resp -> n in
+    let dns_qname name -> q in
+    if n < 12 then [DNS_IGNORE nil 0]
+    else if (strgetword resp 0) != id then [DNS_IGNORE nil 0]
+    else let strgetword resp 2 -> flags in
+    if (flags & 0x8000) == 0 then [DNS_IGNORE nil 0]          // a query, not an answer
+    else if (strgetword resp 4) != 1 then [DNS_IGNORE nil 0]
+    else if (n < (12 + (strlen q) + 4))
+        || (vstrcmp resp 12 q 0 (strlen q))
+        || ((strgetword resp (12 + (strlen q))) != 1)
+        || ((strgetword resp (14 + (strlen q))) != 1) then [DNS_IGNORE nil 0]
+    else let flags & 0xF -> rcode in
+    if rcode == 3 then [DNS_NONAME nil 0]
+    else if (rcode != 0) || ((flags & 0x0200) != 0) then [DNS_SERVFAIL nil 0]
+    else _dns_records resp (16 + (strlen q)) n (strgetword resp 6);;
+
+// Cache: freshest first, one entry per name.
+fun _dns_find l name =
+    if l == nil then nil
+    else let hd l -> [cname _ _ _] in
+    if !strcmp cname name then hd l
+    else _dns_find (tl l) name;;
+
+fun _dns_drop l name =
+    if l == nil then nil
+    else let hd l -> [cname _ _ _] in
+    if !strcmp cname name then tl l
+    else (hd l) :: _dns_drop (tl l) name;;
+
+fun _dns_cache_put name ip ttl_s =
+    set _dns_cache = list_take ([name ip time_ms (ttl_s * 1000)] :: (_dns_drop _dns_cache name)) 4;
+    0;;
+
+// The cached address: fresh only, or stale too (for up to a day).
+fun dns_cached name stale_ok =
+    let _dns_find _dns_cache name -> e in
+    if e == nil then nil
+    else let e -> [_ ip born ttl] in
+    let time_ms - born -> age in
+    if (age >= 0) && (age < ttl) then ip
+    else if stale_ok && (age >= 0) && (age < DNS_STALE_MS) then ip
+    else nil;;
+
+fun _dns_neg_find l name now =
+    if l == nil then 0
+    else let hd l -> [nname at] in
+    if (!strcmp nname name) && ((now - at) < DNS_NEG_MS) then 1
+    else _dns_neg_find (tl l) name now;;
+
+fun _dns_neg_drop l name =
+    if l == nil then nil
+    else let hd l -> [nname _] in
+    if !strcmp nname name then tl l
+    else (hd l) :: _dns_neg_drop (tl l) name;;
+
+// The resolvers to ask: the lease's, then the gateway when it differs.
+fun _dns_usable ip = (ip != nil) && (strcmp ip "\$00\$00\$00\$00");;
+
+fun _dns_lappend a b = if a == nil then b else (hd a) :: _dns_lappend (tl a) b;;
+
+fun dns_servers =
+    let if _dns_usable net_dns then net_dns :: nil else nil -> l in
+    if (_dns_usable net_gateway) && ((l == nil) || (strcmp net_gateway (hd l))) then
+        _dns_lappend l (net_gateway :: nil)
+    else l;;
+
+// A UDP datagram toward dst through its next hop; 0 when that hop's MAC
+// is not known yet (an ARP request leaves instead, the retry will find
+// the answer in the cache).
+fun udp_send dst sport dport payload =
+    let ip_next_hop dst -> hop in
+    let arp_lookup hop -> mac in
+    if mac == nil then (arp_request hop; 0)
+    else
+        let udp_datagram NET_IP dst sport dport payload -> udp in
+        let ipv4_header IPV4_PROTO_UDP NET_IP dst (strlen udp) -> ip in
+        (
+            netSend (strcatlist LLC_IPV4 :: ip :: udp :: nil) 0 nil mac 0 1;
+            1
+        );;
+
+fun _dns_emit q =
+    set stat_dns_queries = stat_dns_queries + 1;
+    set q.dq_tries = q.dq_tries + 1;
+    set q.dq_sent_ms = time_ms;
+    let dns_query q.dq_id q.dq_name -> payload in
+    if _dns_send_hook != nil then call _dns_send_hook [(hd q.dq_servers) q.dq_port payload]
+    else udp_send (hd q.dq_servers) q.dq_port DNS_PORT payload;;
+
+fun _dns_remove l q =
+    if l == nil then nil
+    else if (hd l) == q then tl l
+    else (hd l) :: _dns_remove (tl l) q;;
+
+fun _dns_call cbs ip =
+    for l = cbs; l != nil; tl l do call (hd l) [ip];
+    0;;
+
+fun _dns_done q ip =
+    set _dns_q = _dns_remove _dns_q q;
+    _dns_call q.dq_cbs ip;;
+
+// Every resolver gave up, or the name has no address: a stale answer
+// beats none, and the name rests a while before it is asked again.
+fun _dns_fail q =
+    set stat_dns_fails = stat_dns_fails + 1;
+    set _dns_neg = list_take ([q.dq_name time_ms] :: (_dns_neg_drop _dns_neg q.dq_name)) 4;
+    _dns_done q (dns_cached q.dq_name 1);;
+
+fun _dns_next_server q =
+    if q.dq_servers == nil then 0
+    else
+    (
+        set q.dq_servers = tl q.dq_servers;
+        if q.dq_servers == nil then _dns_fail q
+        else
+        (
+            set q.dq_tries = 0;
+            set q.dq_wait_ms = DNS_TRY_MS;
+            _dns_emit q;
+            0
+        )
+    );;
+
+fun _dns_find_q l name =
+    if l == nil then nil
+    else let hd l -> q in
+    if !strcmp q.dq_name name then q
+    else _dns_find_q (tl l) name;;
+
+fun _dns_find_port l port =
+    if l == nil then nil
+    else let hd l -> q in
+    if q.dq_port == port then q
+    else _dns_find_port (tl l) port;;
+
+// cb is called with the address (a 4-byte string) or nil, at once when
+// the answer is already known, later otherwise.
+fun dns_resolve name cb =
+    let if name == nil then nil else _quad name -> quad in
+    if quad != nil then (call cb [quad]; 0)
+    else if !(host_name_ok name) then (call cb [nil]; 0)
+    else let dns_cached name 0 -> fresh in
+    if fresh != nil then (call cb [fresh]; 0)
+    else if _dns_neg_find _dns_neg name time_ms then (call cb [(dns_cached name 1)]; 0)
+    else let _dns_find_q _dns_q name -> pending in
+    if pending != nil then (set pending.dq_cbs = _dns_lappend pending.dq_cbs (cb :: nil); 0)
+    else let dns_servers -> servers in
+    if servers == nil then (call cb [(dns_cached name 1)]; 0)
+    else let [dq_name:name dq_id:(rand & 0xFFFF) dq_port:(0xC000 | (rand & 0x3FFF))
+              dq_servers:servers dq_tries:0 dq_sent_ms:time_ms dq_wait_ms:DNS_TRY_MS
+              dq_cbs:(cb :: nil)] -> q in
+    (
+        set _dns_q = q :: _dns_q;
+        _dns_emit q;
+        0
+    );;
+
+// frame is ipv4_valid + udp_valid, from port 53. Only the resolver we
+// asked, on the port we asked from, is listened to.
+fun dns_input frame =
+    let _dns_find_port _dns_q (udp_dport frame) -> q in
+    if q == nil then 0
+    else if strcmp (ipv4_src frame) (hd q.dq_servers) then 0
+    else let dns_answer (udp_payload frame) q.dq_id q.dq_name -> [st ip ttl] in
+    if st == DNS_OK then
+    (
+        set stat_dns_answers = stat_dns_answers + 1;
+        _dns_cache_put q.dq_name ip ttl;
+        set _dns_neg = _dns_neg_drop _dns_neg q.dq_name;
+        _dns_done q ip
+    )
+    else if st == DNS_NONAME then _dns_fail q
+    else if st == DNS_SERVFAIL then _dns_next_server q
+    else 0;;
+
+fun _dns_tick_q q now =
+    if (now - q.dq_sent_ms) < q.dq_wait_ms then 0
+    else if q.dq_tries >= DNS_TRIES then _dns_next_server q
+    else
+    (
+        set q.dq_wait_ms = q.dq_wait_ms * 2;
+        _dns_emit q;
+        0
+    );;
+
+fun _dns_task task =
+    let time_ms -> now in
+    for l = _dns_q; l != nil; tl l do _dns_tick_q (hd l) now;
+    TaskRun;;
+
+fun dns_init =
+    task_start_ex "dns" DNS_TICK_MS #_dns_task;
+    0;;
+
+// One line for /status and ctl: what the resolver knows of the server.
+fun dns_summary name =
+    if name == nil then "-"
+    else let dns_cached name 1 -> ip in
+    strcatlist (if ip == nil then "unresolved" else ip_str ip) ::
+        (if (ip != nil) && ((dns_cached name 0) == nil) then " (stale)" else "") ::
+        " q=" :: (itoa stat_dns_queries) ::
+        " a=" :: (itoa stat_dns_answers) ::
+        " fail=" :: (itoa stat_dns_fails) :: nil;;

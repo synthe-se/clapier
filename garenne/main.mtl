@@ -23,6 +23,7 @@ proto main 0;;
 #include /work/garenne/net/tcp.mtl
 #include /work/garenne/log.mtl
 #include /work/garenne/net/link.mtl
+#include /work/garenne/net/dns.mtl
 #include /work/garenne/ears.mtl
 #include /work/garenne/button.mtl
 #include /work/garenne/choreo.mtl
