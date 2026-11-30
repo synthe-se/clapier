@@ -7,6 +7,7 @@ members = [
     "crates/clapier-fleet",
     "crates/clapier-journal",
     "crates/clapier-pages",
+    "crates/clapier-terrier",
     "crates/clapier-vl",
 ]
 
@@ -21,7 +22,10 @@ repository = "https://github.com/synthe-se/clapier"
 anyhow = "1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.4"
+hmac = "0.12"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 http = "1"
 percent-encoding = "2"
 socket2 = "0.6"

@@ -1,0 +1,478 @@
+//! The hub: every rabbit's line, by MAC, and the doors to it.
+//!
+//! - [`Hub::admit`] decides, from a call alone, whether a line may open:
+//!   per-address rate and count, a ceiling on lines in all, and which
+//!   key (if any) the rabbit must prove. Nothing is allocated for a call
+//!   that is refused.
+//! - [`Hub::order`] sends a verb to a rabbit over its line and waits for
+//!   its answer, or says why there is none: the one door the server's
+//!   API needs, whatever the network between them.
+//! - What the rabbits say (pulses, events, lines up and down) leaves on
+//!   a bounded channel ([`Event`]); a full channel drops, it never
+//!   blocks a line.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{mpsc, oneshot};
+
+use crate::auth::Key;
+use crate::call::Call;
+use crate::keyring::Keyring;
+
+/// When a key is issued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pairing {
+    /// Never: every line is open, as the LAN's control port always was.
+    Off,
+    /// To a rabbit that calls without one, if the server holds none for
+    /// it: trust on first contact. Right at home, where a stranger
+    /// cannot call first; wrong for a server on the internet, where
+    /// anyone can call in a rabbit's name (its MAC is printed under it).
+    FirstContact,
+    /// Only through [`Hub::issue_key`], by whoever proved they own the
+    /// rabbit (the accounts' claim).
+    Claim,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// What the rabbits are asked: a PING after this long without a frame.
+    pub keepalive_s: u16,
+    pub pairing: Pairing,
+    /// Lines in all; beyond, calls get a 503 and a pause.
+    pub max_lines: usize,
+    /// Lines from one address (a household behind one router).
+    pub max_per_address: usize,
+    /// Calls an address may make in a burst, and one more per this long.
+    pub calls_burst: u32,
+    pub calls_every: Duration,
+    /// From the WELCOME to the HELLO.
+    pub hello_timeout: Duration,
+    /// Orders in flight on one line.
+    pub max_pending: usize,
+    /// Free text in the WELCOME ("clapier 0.7.0").
+    pub server: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            keepalive_s: 50,
+            pairing: Pairing::FirstContact,
+            max_lines: 10_000,
+            max_per_address: 32,
+            calls_burst: 20,
+            calls_every: Duration::from_secs(3),
+            hello_timeout: Duration::from_secs(15),
+            max_pending: 8,
+            server: format!("clapier {}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+impl Config {
+    /// How long a line may stay silent before it is taken for dead:
+    /// two missed keepalives and some slack for a slow rabbit.
+    pub fn silence(&self) -> Duration {
+        Duration::from_secs(2 * self.keepalive_s as u64 + 20)
+    }
+}
+
+/// What the rabbits say, for the server to remember.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Up {
+        mac: String,
+        peer: SocketAddr,
+        keyed: bool,
+        version: String,
+    },
+    Down {
+        mac: String,
+        why: String,
+    },
+    /// The pulse line its PINGs carry (`garenne 0.16.0 up=12s link=4 ...`).
+    Pulse {
+        mac: String,
+        peer: SocketAddr,
+        line: String,
+    },
+    /// An EVENT's text: "button click", "ear 0", "log ...".
+    Said {
+        mac: String,
+        text: String,
+    },
+    /// A key the rabbit confirmed it keeps.
+    Keyed {
+        mac: String,
+        key_id: String,
+    },
+}
+
+/// Why a call does not open a line: the HTTP status it gets, and the
+/// pause asked of the rabbit when there is one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Malformed(&'static str),
+    /// The rabbit holds a key the server does not, or none where the
+    /// server holds one: 403, and the rabbit leaves it ten minutes.
+    Key,
+    /// This address calls too often, or holds too many lines: 429.
+    TooMany {
+        retry_s: u16,
+    },
+    /// The server is full: 503.
+    Busy {
+        retry_s: u16,
+    },
+}
+
+impl Refusal {
+    pub fn status(&self) -> u16 {
+        match self {
+            Refusal::Malformed(_) => 400,
+            Refusal::Key => 403,
+            Refusal::TooMany { .. } => 429,
+            Refusal::Busy { .. } => 503,
+        }
+    }
+
+    pub fn retry_after(&self) -> Option<u16> {
+        match self {
+            Refusal::TooMany { retry_s } | Refusal::Busy { retry_s } => Some(*retry_s),
+            _ => None,
+        }
+    }
+
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Refusal::Malformed(why) => why,
+            Refusal::Key => "this clapier does not know that key",
+            Refusal::TooMany { .. } => "too many calls from this address",
+            Refusal::Busy { .. } => "this clapier is full, call again later",
+        }
+    }
+}
+
+/// Why an order got no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderError {
+    /// No line from that rabbit.
+    NoLine,
+    /// Its line has enough orders in flight.
+    Busy,
+    /// No answer in time.
+    Timeout,
+    /// The line closed before the answer came.
+    Gone,
+}
+
+pub(crate) enum Command {
+    Order {
+        body: String,
+        reply: oneshot::Sender<Result<String, OrderError>>,
+    },
+    Key(Key),
+    Bye {
+        retry_s: u16,
+        reason: String,
+    },
+}
+
+/// A line as the rest of the server may see it.
+#[derive(Clone, Debug)]
+pub struct LineView {
+    pub mac: String,
+    pub peer: SocketAddr,
+    pub since: Instant,
+    pub keyed: bool,
+    pub version: String,
+}
+
+struct Line {
+    id: u64,
+    view: LineView,
+    tx: mpsc::Sender<Command>,
+}
+
+struct Bucket {
+    tokens: f64,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    lines: HashMap<String, Line>,
+    /// Admitted calls (open lines and handshakes) per address.
+    per_address: HashMap<IpAddr, usize>,
+    admitted: usize,
+    buckets: HashMap<IpAddr, Bucket>,
+}
+
+/// Counters for the record (`/api/status` shows them).
+#[derive(Default, Debug)]
+pub struct Counters {
+    pub calls: AtomicU64,
+    pub refused: AtomicU64,
+    pub bad_frames: AtomicU64,
+    pub events_dropped: AtomicU64,
+}
+
+pub struct Hub {
+    pub config: Config,
+    pub keyring: Arc<dyn Keyring>,
+    pub counters: Counters,
+    state: Mutex<State>,
+    events: mpsc::Sender<Event>,
+    next_id: AtomicU64,
+}
+
+/// How a line is to be opened, decided at admission.
+#[derive(Clone, Debug)]
+pub enum Mode {
+    Open,
+    Keyed(Key),
+}
+
+/// An admitted call: holds its place in the per-address and overall
+/// counts until it is dropped, whatever becomes of the line.
+pub struct Admission {
+    pub(crate) hub: Arc<Hub>,
+    pub call: Call,
+    pub peer: SocketAddr,
+    pub mode: Mode,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut s = self.hub.state.lock().expect("hub");
+        s.admitted = s.admitted.saturating_sub(1);
+        let ip = self.peer.ip();
+        if let Some(n) = s.per_address.get_mut(&ip) {
+            *n -= 1;
+            if *n == 0 {
+                s.per_address.remove(&ip);
+            }
+        }
+    }
+}
+
+/// A jittered pause, so that the rabbits refused together do not come
+/// back together.
+fn spread(base_s: u16) -> u16 {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    base_s + u16::from_be_bytes(b) % base_s.max(1)
+}
+
+impl Hub {
+    pub fn new(config: Config, keyring: Arc<dyn Keyring>) -> (Arc<Hub>, mpsc::Receiver<Event>) {
+        let (events, rx) = mpsc::channel(4096);
+        let hub = Arc::new(Hub {
+            config,
+            keyring,
+            counters: Counters::default(),
+            state: Mutex::new(State::default()),
+            events,
+            next_id: AtomicU64::new(1),
+        });
+        (hub, rx)
+    }
+
+    /// Whether `call`, from `peer`, opens a line, and how.
+    pub fn admit(self: &Arc<Self>, call: Call, peer: SocketAddr) -> Result<Admission, Refusal> {
+        self.counters.calls.fetch_add(1, Ordering::Relaxed);
+        let refused = |r: Refusal| {
+            self.counters.refused.fetch_add(1, Ordering::Relaxed);
+            Err(r)
+        };
+        let ip = peer.ip();
+        {
+            let mut s = self.state.lock().expect("hub");
+            let now = Instant::now();
+            if s.buckets.len() > 65_536 {
+                // Forget the addresses that have earned their burst back.
+                let full = self.config.calls_burst as f64;
+                let every = self.config.calls_every.as_secs_f64();
+                s.buckets.retain(|_, b| {
+                    b.tokens + now.duration_since(b.at).as_secs_f64() / every < full
+                });
+            }
+            let burst = self.config.calls_burst as f64;
+            let every = self.config.calls_every.as_secs_f64();
+            let b = s.buckets.entry(ip).or_insert(Bucket {
+                tokens: burst,
+                at: now,
+            });
+            b.tokens = (b.tokens + now.duration_since(b.at).as_secs_f64() / every).min(burst);
+            b.at = now;
+            if b.tokens < 1.0 {
+                drop(s);
+                return refused(Refusal::TooMany {
+                    retry_s: spread(self.config.calls_every.as_secs().max(1) as u16 * 4),
+                });
+            }
+            b.tokens -= 1.0;
+            if s.admitted >= self.config.max_lines {
+                drop(s);
+                return refused(Refusal::Busy {
+                    retry_s: spread(60),
+                });
+            }
+            if s.per_address.get(&ip).copied().unwrap_or(0) >= self.config.max_per_address {
+                drop(s);
+                return refused(Refusal::TooMany {
+                    retry_s: spread(60),
+                });
+            }
+        }
+        let mode = match (self.keyring.key(&call.mac), &call.key_id) {
+            (Some(k), Some(id)) if k.id() == *id => Mode::Keyed(k),
+            (Some(_), _) | (None, Some(_)) => return refused(Refusal::Key),
+            (None, None) => Mode::Open,
+        };
+        let mut s = self.state.lock().expect("hub");
+        s.admitted += 1;
+        *s.per_address.entry(ip).or_insert(0) += 1;
+        drop(s);
+        Ok(Admission {
+            hub: self.clone(),
+            call,
+            peer,
+            mode,
+        })
+    }
+
+    /// The line is up: it takes over from any older line of the same
+    /// rabbit (a connection the rabbit gave up on, which the server had
+    /// not noticed yet). Returns its id and its command queue.
+    pub(crate) fn register(&self, view: LineView) -> (u64, mpsc::Receiver<Command>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(16);
+        let mac = view.mac.clone();
+        let up = Event::Up {
+            mac: mac.clone(),
+            peer: view.peer,
+            keyed: view.keyed,
+            version: view.version.clone(),
+        };
+        let old = self
+            .state
+            .lock()
+            .expect("hub")
+            .lines
+            .insert(mac, Line { id, view, tx });
+        // Dropping the old line's queue ends it.
+        drop(old);
+        self.emit(up);
+        (id, rx)
+    }
+
+    pub(crate) fn unregister(&self, mac: &str, id: u64, why: String) {
+        let mut s = self.state.lock().expect("hub");
+        if s.lines.get(mac).is_some_and(|l| l.id == id) {
+            s.lines.remove(mac);
+            drop(s);
+            self.emit(Event::Down {
+                mac: mac.to_string(),
+                why,
+            });
+        }
+    }
+
+    pub(crate) fn emit(&self, event: Event) {
+        if self.events.try_send(event).is_err() {
+            self.counters.events_dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn sender(&self, mac: &str) -> Option<mpsc::Sender<Command>> {
+        self.state
+            .lock()
+            .expect("hub")
+            .lines
+            .get(mac)
+            .map(|l| l.tx.clone())
+    }
+
+    pub fn is_up(&self, mac: &str) -> bool {
+        self.state.lock().expect("hub").lines.contains_key(mac)
+    }
+
+    pub fn line(&self, mac: &str) -> Option<LineView> {
+        self.state
+            .lock()
+            .expect("hub")
+            .lines
+            .get(mac)
+            .map(|l| l.view.clone())
+    }
+
+    pub fn lines(&self) -> Vec<LineView> {
+        self.state
+            .lock()
+            .expect("hub")
+            .lines
+            .values()
+            .map(|l| l.view.clone())
+            .collect()
+    }
+
+    /// A verb to a rabbit over its line, its answer awaited `within`.
+    pub async fn order(
+        &self,
+        mac: &str,
+        verb: &str,
+        within: Duration,
+    ) -> Result<String, OrderError> {
+        let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
+        let (reply, answer) = oneshot::channel();
+        tx.try_send(Command::Order {
+            body: verb.to_string(),
+            reply,
+        })
+        .map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => OrderError::Busy,
+            mpsc::error::TrySendError::Closed(_) => OrderError::Gone,
+        })?;
+        match tokio::time::timeout(within, answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(OrderError::Gone),
+            Err(_) => Err(OrderError::Timeout),
+        }
+    }
+
+    /// A new key for a rabbit with a line up: generated here, sent over
+    /// the line, kept in the keyring once the rabbit confirms it keeps
+    /// it too ([`Event::Keyed`]). The claim's seam: the accounts call
+    /// this for the rabbit a person proved is theirs.
+    pub fn issue_key(&self, mac: &str) -> Result<(), OrderError> {
+        let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
+        tx.try_send(Command::Key(Key::generate()))
+            .map_err(|_| OrderError::Busy)
+    }
+
+    /// Every line closed with a BYE asking for a spread-out pause: for
+    /// a server going down, so its rabbits do not all call back at once.
+    pub async fn bye_all(&self, reason: &str) {
+        let senders: Vec<_> = self
+            .state
+            .lock()
+            .expect("hub")
+            .lines
+            .values()
+            .map(|l| l.tx.clone())
+            .collect();
+        for tx in senders {
+            let _ = tx.try_send(Command::Bye {
+                retry_s: spread(30),
+                reason: reason.to_string(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
