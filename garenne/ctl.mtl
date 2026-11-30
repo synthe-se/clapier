@@ -1,9 +1,13 @@
 // The rabbit's verbs, and the tiny UDP command port that takes them
-// on the LAN, gated by a magic cookie: ctl_exec is the verb table, the
-// port one door to it. Its two heavy levers are reboot - which is
-// also the recovery path - and server, which rewrites where the rabbit
-// fetches its bytecode, but only towards a clapier that proved it
-// serves one.
+// on the LAN, gated by a magic cookie. The same verbs arrive over the
+// terrier, the line the rabbit opens to its clapier (terrier.mtl):
+// ctl_exec is the one table both doors lead to. Its two heavy levers
+// are reboot - which is also the recovery path - and server, which
+// rewrites where the rabbit fetches its bytecode, but only towards a
+// clapier that proved it serves one.
+
+proto terrier_summary 0;;
+proto terrier_unpair 0;;
 
 const CTL_PORT = 9998;;
 const CTL_MAGIC = "grn1 ";;
@@ -219,6 +223,9 @@ fun ctl_exec cmd =
         // The status page, line by line, for a clapier that cannot
         // reach the rabbit's HTTP port (it sits behind the home router).
         _hsrv_status_body
+    else if !strcmp cmd "terrier" then terrier_summary
+    else if !strcmp cmd "unpair" then
+        (terrier_unpair; "ok unpaired: the next line starts without a key")
     else if !strcmp cmd "bench" then _ctl_bench
     else "err unknown command";;
 

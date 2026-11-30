@@ -7,10 +7,25 @@ const LOG_PORT = 9999;;
 
 var log_enabled = 1;;
 
+// Where the line home wants a copy of each log line (terrier.mtl): the
+// broadcast only reaches a clapier on the same LAN.
+var log_mirror = nil;;
+
 fun log_send msg =
+    if log_mirror != nil then call log_mirror [msg] else 0;
     if log_enabled then
         let udp_datagram NET_IP IP_BROADCAST LOG_PORT LOG_PORT msg -> udp in
         let ipv4_header IPV4_PROTO_UDP NET_IP IP_BROADCAST (strlen udp) -> ip in
         // lowrate flag on: short critical frames, per the driver spec
         netSend (strcatlist LLC_IPV4 :: ip :: udp :: nil) 0 nil MAC_BROADCAST 0 1
     else 0;;
+
+// The pulse: who is speaking, for how long, over which link. Broadcast
+// every two seconds on the LAN (app.mtl); the terrier's keepalive
+// carries the same line up to a clapier beyond it.
+fun log_pulse_line =
+    strcatlist
+        "garenne " :: GARENNE_VERSION ::
+        " up=" :: (itoa garenne_uptime_s) ::
+        "s link=" :: (itoa netState) ::
+        " mac=" :: (mac_str net_mac) :: nil;;

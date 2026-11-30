@@ -85,7 +85,10 @@ fun _tcp_emit frame mac =
 fun _tcp_iss =
     if _tcp_iss_force != nil then
         let _tcp_iss_force -> s in (set _tcp_iss_force = nil; s)
-    else strcat (word2 ((time_ms >> 16) & 0x7FFF)) (word2 (time_ms & 0xFFFF));;
+    // The generator is reseeded from each terrier nonce: an initial
+    // sequence number a stranger off the path cannot guess from the
+    // clock alone.
+    else strcat (word2 (((time_ms >> 16) ^ rand) & 0xFFFF)) (word2 ((time_ms ^ rand) & 0xFFFF));;
 
 // TCP header (+MSS option on SYN) + payload, checksummed over the IPv4
 // pseudo header toward rip. ack may be nil when the ACK flag is absent.
@@ -246,6 +249,16 @@ fun tcp_close conn =
     if (conn.tcp_state == TCP_ESTAB) || (conn.tcp_state == TCP_CLOSE_WAIT) then
         (set conn.tcp_close_after = 1; _tcp_txq_kick conn; 1)
     else 0;;
+
+// Forget a connection on the spot: no FIN, no event. For a peer that
+// stopped answering long ago (the terrier's keepalive found it dead):
+// a FIN to nobody would only retransmit into the void.
+fun tcp_abort conn =
+    set conn.tcp_state = TCP_CLOSED;
+    set conn.tcp_unacked = nil;
+    set conn.tcp_txq = nil;
+    set _tcp_conns = _tcp_remove conn _tcp_conns;
+    0;;
 
 fun tcp_listen port cb =
     set _tcp_listeners = [port cb] :: _tcp_listeners;
