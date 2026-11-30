@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Deploy garenne into the clapier tribe overlay.
 #
-# The overlay (garenne/overlay, served by clapier --overlay) resolves
-# rabbits/<mac>/vl/bc.jsp before common/vl/bc.jsp before the base tree.
+# clapier serves a rabbit (crates/clapier/src/brain.rs) its pinned build
+# (rabbits/<mac>/vl/bc.jsp with rabbits/<mac>/garenne.pin beside it),
+# else the tribe's (common/vl/bc.jsp), else clapier's own garenne.bin,
+# which a new clapier brings to every unpinned rabbit by itself.
 # The rabbit refetches bc.jsp at every boot, so a deploy takes effect at
 # the next power cycle (or remote reboot, once garenne knows how).
 #
@@ -12,7 +14,8 @@
 #   deploy-garenne.sh status                    show what the overlay holds
 #
 # Without --rabbit, the target is the whole tribe (common/). With it, a
-# single canary (MAC accepted as 00:19:db:9c:28:15 or 0019db9c2815).
+# single canary, pinned to this build until rollback (MAC accepted as
+# 00:19:db:9c:28:15 or 0019db9c2815).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,6 +57,7 @@ case "$ACTION" in
   rollback)
     if [[ -f "$OVERLAY/$TARGET/vl/bc.jsp" ]]; then
       rm "$OVERLAY/$TARGET/vl/bc.jsp"
+      rm -f "$OVERLAY/$TARGET/garenne.pin"
       echo "removed $TARGET/vl/bc.jsp - back to the base tree at next boot"
     else
       echo "nothing deployed at $TARGET/vl/bc.jsp"
@@ -65,6 +69,11 @@ case "$ACTION" in
     # Atomic within the same filesystem: the rabbit never sees a half file.
     cp "$ROOT/garenne/build/garenne.bin" "$OVERLAY/$TARGET/vl/.bc.jsp.tmp"
     mv "$OVERLAY/$TARGET/vl/.bc.jsp.tmp" "$OVERLAY/$TARGET/vl/bc.jsp"
+    # a rabbit's own build is only served pinned: a bare copy is what
+    # older clapiers left at adoption, and is passed over
+    if [[ "$TARGET" == rabbits/* ]]; then
+      echo "pinned by deploy-garenne.sh on $(date -u +%FT%TZ)" > "$OVERLAY/$TARGET/garenne.pin"
+    fi
     echo "deployed $(stat -f %z "$OVERLAY/$TARGET/vl/bc.jsp") bytes to $TARGET/vl/bc.jsp"
     echo "power-cycle the rabbit to load it"
     ;;

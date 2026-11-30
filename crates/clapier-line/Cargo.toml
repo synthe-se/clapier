@@ -1,6 +1,6 @@
 [package]
-name = "clapier-terrier"
-description = "The terrier: the line a rabbit opens to its clapier, the server's half (docs/terrier.md)"
+name = "clapier-line"
+description = "The line: the line a rabbit opens to its clapier, the server's half (docs/line.md)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

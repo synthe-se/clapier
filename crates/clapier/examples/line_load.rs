@@ -4,15 +4,15 @@
 //! resident memory before and after, and how long orders take to come
 //! back through all the lines at once.
 //!
-//!     ulimit -n 8192; cargo run --release -p clapier --example terrier_load -- 1000
+//!     ulimit -n 8192; cargo run --release -p clapier --example line_load -- 1000
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use clapier::AppState;
-use clapier_terrier::auth::{Dir, Key, Session, hex};
-use clapier_terrier::frame::{self, FLAG_TAGGED, Header, Kind};
-use clapier_terrier::{Config, Pairing};
+use clapier_line::auth::{Dir, Key, Session, hex};
+use clapier_line::frame::{self, FLAG_TAGGED, Header, Kind};
+use clapier_line::{Config, Pairing};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -39,7 +39,7 @@ async fn rabbit(addr: SocketAddr, i: u32, key: Key, ping: Duration) {
     let nr = [i as u8; 8];
     let mut s = TcpStream::connect(addr).await.expect("connect");
     let req = format!(
-        "GET /vl/terrier?m={mac}&v=0.16.0&n={}&k={} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: terrier/1\r\n\r\n",
+        "GET /vl/line?m={mac}&v=0.16.0&n={}&k={} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n",
         hex(&nr),
         key.id()
     );
@@ -138,7 +138,7 @@ async fn main() {
         d.commit().await.unwrap();
         keys
     };
-    tokio::spawn(clapier::terrier::follow(app.clone()));
+    tokio::spawn(clapier::line::follow(app.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = clapier::router(app.clone());
@@ -156,11 +156,11 @@ async fn main() {
     for (i, k) in keys.into_iter().enumerate() {
         tokio::spawn(rabbit(addr, i as u32, k, Duration::from_secs(5)));
     }
-    while app.terrier.hub.lines().len() < n as usize {
+    while app.line.hub.lines().len() < n as usize {
         assert!(
             t.elapsed() < Duration::from_secs(60),
             "{} lines up",
-            app.terrier.hub.lines().len()
+            app.line.hub.lines().len()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -175,7 +175,7 @@ async fn main() {
         answers.spawn(async move {
             let started = Instant::now();
             let r = app
-                .terrier
+                .line
                 .hub
                 .order(&mac_of(i).0, "ping", Duration::from_secs(8))
                 .await;

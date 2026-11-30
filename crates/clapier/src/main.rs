@@ -61,10 +61,16 @@ struct Args {
     #[arg(long, value_parser = clapier::wake::parse_advertise)]
     advertise: Option<String>,
 
-    /// Rabbits' lines held at most (docs/terrier.md); beyond, calls are
+    /// Rabbits' lines held at most (docs/line.md); beyond, calls are
     /// asked to wait
     #[arg(long, default_value_t = 10_000)]
     max_lines: usize,
+
+    /// Also offer the rabbits' line over TLS on this address (TLS 1.3,
+    /// a raw public key the rabbits pin; docs/line.md). Off by default
+    /// until the firmware speaks it
+    #[arg(long)]
+    line_tls: Option<SocketAddr>,
 
     /// Where accounts, households and the audit trail are kept (private
     /// to this user); default: the overlay's `state/` folder
@@ -368,14 +374,14 @@ async fn main() -> Result<()> {
         quota,
         ctl_port: 9998,
         mailer,
-        lines: clapier_terrier::Config {
+        lines: clapier_line::Config {
             max_lines: args.max_lines,
-            ..clapier_terrier::Config::default()
+            ..clapier_line::Config::default()
         },
     })
     .await?;
-    tokio::spawn(clapier::terrier::follow(app.clone()));
-    let hub = app.terrier.hub.clone();
+    tokio::spawn(clapier::line::follow(app.clone()));
+    let hub = app.line.hub.clone();
     match app.store.health().await {
         Ok(health) => info!("{health}"),
         Err(e) => warn!("accounts database: no health to say ({e:?})"),
@@ -428,6 +434,23 @@ async fn main() -> Result<()> {
         ));
     }
     let router = clapier::router(app.clone());
+    if let Some(addr) = args.line_tls {
+        let config = clapier::line_tls::server_config(&app.line.keys.line)?;
+        let listener = clapier::line_tls::TlsListener::bind(addr, config)
+            .await
+            .with_context(|| format!("cannot bind {addr} for the line over TLS"))?;
+        let _ = app.line.tls_port.set(addr.port());
+        info!(
+            "the line over TLS on {addr}, pin {}",
+            app.line.keys.line.pin()
+        );
+        let tls_router = router.clone();
+        tokio::spawn(async move {
+            if let Err(e) = clapier::line_tls::serve(listener, tls_router).await {
+                warn!("the line over TLS stopped: {e}");
+            }
+        });
+    }
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("cannot bind {}", args.bind))?;

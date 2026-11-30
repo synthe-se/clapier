@@ -1,9 +1,9 @@
-//! The terrier in the burrow: the route a rabbit calls to open its line
-//! (`GET /vl/terrier`, upgraded to `terrier/1`), what the server does
+//! The line in the burrow: the route a rabbit calls to open its line
+//! (`GET /vl/line`, upgraded to `clapier/1`), what the server does
 //! with what the lines bring up, and where the lines meet the accounts:
 //! the rabbits' keys are theirs, issued by a claim and handed over on
 //! the line that proved it. The protocol and the lines themselves live
-//! in `clapier-terrier`; `docs/terrier.md` is the reference.
+//! in `clapier-line`; `docs/line.md` is the reference.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ use axum::{
     response::Response,
 };
 use clapier_accounts::store::Store;
-use clapier_terrier::{Event, Hub, Key, Keyring, call, line};
+use clapier_line::{Event, Hub, Key, Keyring, call, session};
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -25,17 +25,34 @@ use crate::AppState;
 
 /// The burrow's side of the lines: the hub, the events it raises until
 /// [`follow`] takes them, and the last thing each rabbit said.
-pub struct Terrier {
+pub struct Lines {
     pub hub: Arc<Hub>,
+    /// The port of the line over TLS, once its listener runs.
+    pub tls_port: std::sync::OnceLock<u16>,
+    /// The server's own keys: the line's TLS key, the bytecode's.
+    pub keys: crate::keys::Keys,
+    /// Rabbits let go while away, and the key they still hold: they are
+    /// told to forget it at their next call (`forget_later`).
+    pub forgetting: Arc<Forgetting>,
     events: Mutex<Option<mpsc::Receiver<Event>>>,
     said: Mutex<HashMap<String, (Instant, String)>>,
 }
 
-impl Terrier {
-    pub fn new(config: clapier_terrier::Config, keyring: Arc<dyn Keyring>) -> Self {
+impl Lines {
+    pub fn new(
+        config: clapier_line::Config,
+        store: Arc<Store>,
+        keys: crate::keys::Keys,
+        state: Option<&std::path::Path>,
+    ) -> Self {
+        let forgetting = Arc::new(Forgetting::open(state.map(|s| s.join("keys/forget"))));
+        let keyring = Arc::new(StoreKeyring(store, forgetting.clone()));
         let (hub, events) = Hub::new(config, keyring);
-        Terrier {
+        Lines {
             hub,
+            tls_port: std::sync::OnceLock::new(),
+            keys,
+            forgetting,
             events: Mutex::new(Some(events)),
             said: Mutex::new(HashMap::new()),
         }
@@ -47,12 +64,81 @@ impl Terrier {
     }
 }
 
+/// Keys of rabbits let go while they were away, kept until the rabbit
+/// calls once more with it and is told to forget it. One line per
+/// rabbit in `state/keys/forget` (`<mac> <key hex>`), owner-only.
+pub struct Forgetting {
+    path: Option<std::path::PathBuf>,
+    keys: Mutex<HashMap<String, Key>>,
+}
+
+impl Forgetting {
+    fn open(path: Option<std::path::PathBuf>) -> Forgetting {
+        let keys = path
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|text| {
+                text.lines()
+                    .filter_map(|l| {
+                        let (mac, key) = l.split_once(' ')?;
+                        (call::mac_of(mac)?.0 == mac).then_some(())?;
+                        Some((mac.to_string(), Key::from_hex(key)?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Forgetting {
+            path,
+            keys: Mutex::new(keys),
+        }
+    }
+
+    fn save(&self, keys: &HashMap<String, Key>) {
+        let Some(path) = &self.path else { return };
+        let text: String = keys
+            .iter()
+            .map(|(mac, k)| format!("{mac} {}\n", k.to_hex()))
+            .collect();
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().expect("a folder"))?;
+            let tmp = path.with_extension("tmp");
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            std::io::Write::write_all(&mut opts.open(&tmp)?, text.as_bytes())?;
+            std::fs::rename(tmp, path)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("keys to forget not kept: {e}");
+        }
+    }
+
+    pub fn add(&self, mac: &str, key: Key) {
+        let mut keys = self.keys.lock().expect("forgetting");
+        keys.insert(mac.to_string(), key);
+        self.save(&keys);
+    }
+
+    pub fn done(&self, mac: &str) {
+        let mut keys = self.keys.lock().expect("forgetting");
+        if keys.remove(mac).is_some() {
+            self.save(&keys);
+        }
+    }
+
+    pub fn get(&self, mac: &str) -> Option<Key> {
+        self.keys.lock().expect("forgetting").get(mac).cloned()
+    }
+}
+
 /// The rabbits' keys are the accounts': issued when a rabbit is claimed
 /// (`Db::claim`), destroyed when it is let go. The lines read them and
 /// never make one; they read them from the store's memory
 /// (`Store::rabbit_key`), refreshed at each committed claim or release:
-/// no query on the path of a rabbit's call.
-pub struct StoreKeyring(pub Arc<Store>);
+/// no query on the path of a rabbit's call. A rabbit let go while away keeps its old key for the
+/// line until it has been told to forget it (`Forgetting`).
+pub struct StoreKeyring(pub Arc<Store>, pub Arc<Forgetting>);
 
 fn key_of(store: &Store, mac: &str) -> Option<Key> {
     store.rabbit_key(mac).and_then(|k| Key::from_hex(&k.secret))
@@ -60,13 +146,13 @@ fn key_of(store: &Store, mac: &str) -> Option<Key> {
 
 impl Keyring for StoreKeyring {
     fn key(&self, mac: &str) -> Option<Key> {
-        key_of(&self.0, mac)
+        key_of(&self.0, mac).or_else(|| self.1.get(mac))
     }
 
     /// The rabbit confirmed the key it was handed: still the one the
     /// accounts hold (a release meanwhile would have destroyed it).
     fn store(&self, mac: &str, key: &Key) -> std::io::Result<()> {
-        if self.key(mac).as_ref() == Some(key) {
+        if key_of(&self.0, mac).as_ref() == Some(key) {
             Ok(())
         } else {
             Err(std::io::Error::other("the key changed meanwhile"))
@@ -94,7 +180,7 @@ fn refused(status: u16, reason: &str, retry_after: Option<u16>) -> Response {
         .expect("static response")
 }
 
-/// `GET /vl/terrier`: a rabbit calls. Admitted, it gets `101` and its
+/// `GET /vl/line`: a rabbit calls. Admitted, it gets `101` and its
 /// line runs on its own task; refused, it gets a status and, when it
 /// should wait, how long. The caller is counted by its address as the
 /// accounts see it (behind the hosted proxy, its `X-Forwarded-For`).
@@ -118,7 +204,7 @@ pub async fn call_in(
         Err(why) => return refused(400, why.reason(), None),
     };
     let mac = call.mac.clone();
-    let admission = match app.terrier.hub.admit(call, from) {
+    let admission = match app.line.hub.admit(call, from) {
         Ok(a) => a,
         Err(r) => {
             info!("🐰 {mac} call from {from} refused: {}", r.reason());
@@ -128,14 +214,14 @@ pub async fn call_in(
     let upgraded = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match upgraded.await {
-            Ok(io) => line::serve(hyper_util::rt::TokioIo::new(io), admission).await,
+            Ok(io) => session::serve(hyper_util::rt::TokioIo::new(io), admission).await,
             Err(e) => info!("🐰 {mac} call from {from}: upgrade failed: {e}"),
         }
     });
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, clapier_terrier::PROTOCOL)
+        .header(header::UPGRADE, clapier_line::PROTOCOL)
         .body(Body::empty())
         .expect("static response")
 }
@@ -143,13 +229,36 @@ pub async fn call_in(
 /// What the lines bring up, into the fleet register, the claims and the
 /// log, for as long as clapier runs. Taken once.
 pub async fn follow(app: Arc<AppState>) {
-    let Some(mut events) = app.terrier.events.lock().expect("events").take() else {
+    let Some(mut events) = app.line.events.lock().expect("events").take() else {
         return;
     };
     while let Some(event) = events.recv().await {
         let now = Instant::now();
         match event {
-            Event::Up { mac, peer, .. } => app.fleet.seen_http(&mac, peer.ip(), false, now),
+            Event::Up {
+                mac, peer, keyed, ..
+            } => {
+                app.fleet.seen_http(&mac, peer.ip(), false, now);
+                // let go while away, it proved the old key: forget it now
+                if keyed
+                    && key_of(&app.store, &mac).is_none()
+                    && app.line.forgetting.get(&mac).is_some()
+                {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        if let Ok(reply) = app
+                            .line
+                            .hub
+                            .order(&mac, "unpair", Duration::from_secs(8))
+                            .await
+                            && reply.starts_with("ok")
+                        {
+                            info!("🐰 {mac}, let go while away, forgot its key");
+                            app.line.forgetting.done(&mac);
+                        }
+                    });
+                }
+            }
             Event::Pulse { peer, line, .. } => {
                 if let Some(pulse) = clapier_fleet::parse_pulse(&line) {
                     app.fleet.pulse(peer.ip(), pulse, now);
@@ -159,11 +268,11 @@ pub async fn follow(app: Arc<AppState>) {
                 info!("🐰 {mac}: {text}");
                 // a press, for a claim by the button that waits for one
                 if text == "button click"
-                    && let Some(ip) = app.terrier.hub.line(&mac).map(|l| l.peer.ip())
+                    && let Some(ip) = app.line.hub.line(&mac).map(|l| l.peer.ip())
                 {
                     crate::claim::pressed(&app, &mac, ip).await;
                 }
-                let mut said = app.terrier.said.lock().expect("said");
+                let mut said = app.line.said.lock().expect("said");
                 // bounded by the fleet: one entry per rabbit that has a line
                 if said.len() < 100_000 || said.contains_key(&mac) {
                     said.insert(mac, (now, text));
@@ -180,22 +289,27 @@ pub async fn follow(app: Arc<AppState>) {
 /// at its next call where this clapier trusts first contact (home); a
 /// hosted one is claimed again.
 pub fn hand_key(app: &AppState, mac: &str) {
+    app.line.forgetting.done(mac);
     if let Some(key) = key_of(&app.store, mac)
-        && app.terrier.hub.give_key(mac, key).is_err()
+        && app.line.hub.give_key(mac, key).is_err()
     {
         info!("🐰 {mac}: no line to hand its key over now");
     }
 }
 
-/// Before a rabbit is let go, while its keyed line still holds: it is
-/// told to forget its key, so that it is nobody's on the line too.
+/// Before a rabbit is let go: told over its keyed line to forget its
+/// key, so that it is nobody's on the line too. Away (or not keyed now),
+/// its key is kept aside, and it is told at its next call.
 pub async fn before_release(app: &AppState, mac: &str) {
-    if app.terrier.hub.line(mac).is_some_and(|l| l.keyed) {
-        let _ = app
-            .terrier
+    let told = app.line.hub.line(mac).is_some_and(|l| l.keyed)
+        && app
+            .line
             .hub
             .order(mac, "unpair", Duration::from_secs(3))
-            .await;
+            .await
+            .is_ok_and(|r| r.starts_with("ok"));
+    if !told && let Some(key) = key_of(&app.store, mac) {
+        app.line.forgetting.add(mac, key);
     }
 }
 
@@ -234,12 +348,33 @@ pub struct LineInfo {
 }
 
 pub fn line_info(app: &AppState, mac: &str) -> Option<LineInfo> {
-    let line = app.terrier.hub.line(mac)?;
-    let said = app.terrier.last_said(mac);
+    let line = app.line.hub.line(mac)?;
+    let said = app.line.last_said(mac);
     Some(LineInfo {
         up_s: line.since.elapsed().as_secs(),
         keyed: line.keyed,
         said_s: said.as_ref().map(|(at, _)| at.elapsed().as_secs()),
         said: said.map(|(_, text)| text),
     })
+}
+
+/// What a rabbit is given at setup to trust this clapier.
+#[derive(serde::Serialize, Debug)]
+pub struct Trust {
+    /// SHA-256 of the line key's SubjectPublicKeyInfo, hex: what the
+    /// rabbit pins for the line over TLS.
+    pub line_pin: String,
+    /// The port of the line over TLS; `None` while it is off.
+    pub line_tls_port: Option<u16>,
+    /// The bytecode key, an uncompressed P-256 point in hex: a boot that
+    /// knows it refuses a `bc.jsp` it did not sign.
+    pub bytecode_key: String,
+}
+
+pub fn trust(app: &AppState) -> Trust {
+    Trust {
+        line_pin: app.line.keys.line.pin(),
+        line_tls_port: app.line.tls_port.get().copied(),
+        bytecode_key: clapier_line::auth::hex(app.line.keys.signer.key.public()),
+    }
 }

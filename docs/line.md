@@ -1,4 +1,4 @@
-# The terrier: the line a rabbit opens to its clapier
+# The line: what a rabbit opens to its clapier
 
 A home router lets nothing in. So the rabbit calls: it opens one TCP
 connection to the clapier its settings name and keeps it open, and
@@ -7,8 +7,8 @@ may still reach a rabbit on its LAN the old way (UDP control port 9998,
 the rabbit's `/status` page); a clapier on the internet only has the
 line.
 
-The rabbit's half is `garenne/terrier.mtl`, the server's
-`crates/clapier-terrier` (wired in `crates/clapier/src/terrier.rs`).
+The rabbit's half is `garenne/line.mtl`, the server's
+`crates/clapier-line` (wired in `crates/clapier/src/line.rs`).
 
 ## The call
 
@@ -17,23 +17,21 @@ below), connects to the port its bytecode came from (80 unless the
 settings say otherwise) and sends:
 
 ```
-GET /vl/terrier?m=<mac, 12 hex>&v=<garenne version>&n=<nonce, 16 hex>&k=<key id, 8 hex | 0> HTTP/1.1
+GET /vl/line?m=<mac, 12 hex>&v=<garenne version>&n=<nonce, 16 hex>&k=<key id, 8 hex | 0> HTTP/1.1
 Host: <the server, as the settings name it>
 User-Agent: garenne/0.16.0
 Connection: Upgrade
-Upgrade: terrier/1
+Upgrade: clapier/1
 ```
 
-- `101 Switching Protocols` (`Upgrade: terrier/1`): the line is open,
+- `101 Switching Protocols` (`Upgrade: clapier/1`): the line is open,
   frames follow, the server's first.
-- `400`: the call is malformed. `403`: the server does not know the
-  key the rabbit holds, or holds one for it that the rabbit did not
-  present. The rabbit calls again in ten minutes.
+- `400`: the call is malformed. The rabbit calls again in ten minutes.
 - `429` or `503`, with `Retry-After`: too many calls from this address,
   or the server is full. The rabbit waits that long, plus up to a
   quarter more at random.
 - Anything else (an older clapier answers `404`): the server does not
-  speak terrier. The rabbit calls again in ten minutes; everything else
+  speak `clapier/1`. The rabbit calls again in ten minutes; everything else
   it does is unchanged.
 
 It is an HTTP upgrade so that the line uses the port the server already
@@ -70,13 +68,13 @@ offset  size
 A receiver ignores a type it does not know; a later version may add
 some. A frame out of its number, a body over 1024 bytes, or a tag that
 does not verify ends the line. The version is in the upgrade token
-(`terrier/1`) and in the WELCOME; a new version is a new token.
+(`clapier/1`) and in the WELCOME; a new version is a new token.
 
 Every verb of the control port works over the line, through the same
 table (`ctl_exec` in `garenne/ctl.mtl`): `ping`, `color`, `led`, `ears`,
 `play`, `stop`, `vol`, `dance`, `chor`, `fw`, `fwcheck`, `server`,
 `reboot`, `conf`, `lapin`, `heap`, plus `status` (the status page's
-lines), `terrier` (the line's own state) and `unpair`.
+lines), `line` (the line's own state) and `unpair`.
 
 ## Keeping it, losing it, calling again
 
@@ -109,7 +107,7 @@ over the emulated Wi-Fi):
 
 A held connection costs the rabbit one TCP connection record and a
 buffer of at most one frame. On the server, measured with
-`cargo run --release -p clapier --example terrier_load -- 1000` (one
+`cargo run --release -p clapier --example line_load -- 1000` (one
 machine, the rabbits' half in the same process): about 11 KB of memory
 a line, a thousand keyed lines up in 0.11 s, an order to all thousand at
 once answered in 40 ms. Their keepalives are twenty small frames a
@@ -152,7 +150,7 @@ rabbit knows it talks to the server that gave it its key.
   presents it by its id (`k`: 4 bytes of its SHA-256), never itself.
   Tied to the server's name: a rabbit that moves house starts without
   one.
-- **Each call.** `Ks = HMAC-SHA256(K, "terrier1" ‖ MAC ‖ Nr ‖ Ns)`, the
+- **Each call.** `Ks = HMAC-SHA256(K, "clapier1" ‖ MAC ‖ Nr ‖ Ns)`, the
   rabbit's nonce from its request, the server's from its WELCOME. The
   server tags its WELCOME under `Ks`, the rabbit its HELLO: each proves
   it holds `K`, fresh to this call. A tag is the first 16 bytes of
@@ -170,7 +168,7 @@ rabbit knows it talks to the server that gave it its key.
   costs about eleven blocks (1.5 s) once, nine (1.2 s) after; the rabbit
   makes none while it speaks.
 - **When keys are given.** After a claim, on the line that proved it
-  (`claim` then `terrier::hand_key`). At home, also to an owned rabbit
+  (`claim` then `line::hand_key`). At home, also to an owned rabbit
   that calls without its key (claimed while away, or taken over by the
   first account): trust on first contact, right where a stranger cannot
   call first. A hosted clapier (`--hosted`) gives keys after a claim
@@ -196,7 +194,7 @@ rabbit knows it talks to the server that gave it its key.
   router). Someone calling in the rabbit's name from elsewhere is not
   near; someone on the same network is within the household's walls.
 - **Its files.** A rabbit with its key adds to every fetch the ticket
-  it gives (`&t=`, 16 bytes of `HMAC-SHA256(K, "terrier ticket")`).
+  it gives (`&t=`, 16 bytes of `HMAC-SHA256(K, "clapier ticket")`).
   From outside a home network, clapier serves a household's files only
   to a fetch carrying the right ticket; on a home network, the MAC
   still suffices, as before. The bytecode itself (`bc.jsp`, fetched by
@@ -213,6 +211,117 @@ What an attacker can do, honestly:
 
 The last row is the real ceiling, and it is not the line's: it is the
 boot's unauthenticated fetch of `bc.jsp`. Closing it takes the firmware.
+
+## Forgetting a key
+
+From the interfaces, never by a gesture on the rabbit.
+
+- **Let it go** (the web app, an owner): the rabbit is nobody's at
+  once, its key destroyed with its ownership. If its line is up and
+  keyed, it is first told to `unpair` over it. If it is away, its key
+  is kept aside (`state/keys/forget`, owner-only) and the line still
+  takes it at its next call, keyed, only to send it `unpair`; then the
+  key is dropped and the rabbit calls back open, nobody's. Meanwhile
+  the person sees the rabbit gone from their list, as for one online;
+  nothing is left to do. If someone claims it before it calls, its new
+  key wins and the old one is never used again: the rabbit takes a
+  line restricted to a claim, and its new key after a press.
+- **The rabbit's own setup page** (lapin, coming) will forget the key
+  on the rabbit's side. A rabbit that calls without the key its
+  household holds: at home, it is given that key again at once; hosted,
+  its line is open and takes nothing but a claim, `/api/status` shows
+  its `line` as not keyed, and its household pairs it again by its
+  button (`POST /api/claim` with `proof: "button"` works for a
+  household's own rabbit whose line is up and not keyed): it blinks, a
+  press, and the key it already had is handed back.
+
+## Its brain, kept current
+
+The rabbit fetches `/vl/bc.jsp` at every start (`crates/clapier/src/brain.rs`):
+
+1. its pin: `rabbits/<mac>/vl/bc.jsp` with `rabbits/<mac>/garenne.pin`
+   beside it (`just deploy <mac>`, the canary);
+2. the tribe's: `common/vl/bc.jsp` (`just deploy`);
+3. clapier's own `garenne.bin`, to a rabbit that names itself.
+
+So a new clapier brings every unpinned rabbit its garenne at the
+rabbit's next start, with nothing to run. A bare `bc.jsp` in a rabbit's
+folder, without the pin, is the copy older clapiers left at adoption
+and is passed over. A household's folder never serves code: no route
+writes a `bc.jsp` anywhere, and a brain is never looked for there.
+
+Rolling back a bad garenne: put the previous `garenne.bin` back (every
+release archive has one) and restart clapier, or pin the rabbits that
+need the old build. A rabbit is never bricked by its brain: the boot
+fetches it again at every start.
+
+Every `bc.jsp` is served with its signature (below).
+
+## TLS for the line (prepared; the firmware's natives come with lapin 0.2)
+
+**What rustls offers** (0.23.46, the latest release; read on docs.rs,
+not from memory): TLS 1.3 alone (`with_protocol_versions(&[&TLS13])`),
+a provider cut down to one suite (`TLS13_AES_128_GCM_SHA256`) and one
+group (`SECP256R1`), and RFC 7250 raw public keys on the server
+(`AlwaysResolvesServerRawPublicKeys`, a `CertifiedKey` holding the
+SubjectPublicKeyInfo). It has **no external PSKs**, only resumption
+ones: a PSK mode would need another library, and is not needed.
+
+**What the server does** (implemented, behind `--line-tls ADDR`):
+a listener of its own, TLS 1.3 only, AES-128-GCM with SHA-256, P-256
+for the exchange, the server presenting its **line key** (ECDSA P-256,
+long-lived) as a raw public key. No certificate, nothing that renews,
+nothing a CA vouches for. A rabbit pins the key: the pin is the
+SHA-256 of its SubjectPublicKeyInfo. The port serves the same routes
+as the plain one: the rabbit's call (`/vl/line`, then frames inside
+TLS) and its fetches. Handshakes run each on its own task, ten seconds
+at most.
+
+- **At home** (plain HTTP on a LAN today): `--line-tls 0.0.0.0:4433`
+  beside `--bind`. Nothing else changes.
+- **Hosted behind Caddy**: Caddy keeps its renewing certificates for
+  browsers on 443 and proxies plain HTTP to clapier as now; the line
+  over TLS does not go through Caddy: clapier's TLS port is opened to
+  the internet as it is (or passed through by a layer-4 proxy). A
+  rabbit cannot follow a WebPKI chain nor a key that renews every 90
+  days; it pins one key that does not change.
+
+**Keys** (implemented, `crates/clapier/src/keys.rs`): made at the first
+start, kept as PKCS#8 in `state/keys/line.pk8` and
+`state/keys/bytecode.pk8`, mode 600, beside the accounts' state (back
+them up with it; losing the line key strands every pinned rabbit until
+it is set up again).
+
+**Handing them to the rabbit**: `/api/wake` (the setup page's data) now
+carries `trust`: `line_pin` (64 hex), `line_tls_port` (when the
+listener runs) and `bytecode_key` (the uncompressed P-256 point, 130
+hex). The page's step 5, which sends the Wi-Fi and the server, would
+send these too, for lapin's setup page to keep in the settings sector.
+The setup page's fields are the firmware's to define.
+
+**Signed bytecode** (implemented): every `bc.jsp` is served with
+`x-garenne-signature: <128 hex>`, ECDSA P-256 over SHA-256 of exactly
+the body, `r ‖ s` (no DER to parse in a firmware). A header, because
+the body stays what older boots take, it costs no second request, and
+the boot's HTTP client already reads the response's head. A boot that
+holds `bytecode_key` refuses a `bc.jsp` whose signature is missing or
+wrong; one that does not, takes it as today.
+
+**What the server expects from the natives** (lapin 0.2):
+
+- a TLS 1.3 client: `TLS_AES_128_GCM_SHA256`, `secp256r1`, the server's
+  raw public key checked against a pin (SHA-256 of its SPKI) the
+  bytecode passes in, no certificates, no session resumption needed;
+  over garenne's own TCP (the native takes and gives TLS records, or
+  owns the socket: the ABI is lapin's to say);
+- HMAC-SHA256 (`key`, `msg` → 32 bytes): then every frame of the line
+  can be tagged, inside TLS or not;
+- the boot's check of `x-garenne-signature` against the key the setup
+  page kept.
+
+Inside TLS the frames stay the same: the line's own keys still say
+which rabbit is calling; TLS adds secrecy and integrity against the
+path, the signature keeps the path from replacing the brain.
 
 ## What lapin could add (proposed, not depended on)
 
@@ -236,7 +345,7 @@ boot's unauthenticated fetch of `bc.jsp`. Closing it takes the firmware.
   after the accounts decided the person may: `orders::send` takes the
   line when there is one, the LAN control port when the rabbit lives on
   a private network, and nothing else.
-- `terrier::StoreKeyring` reads the rabbits' keys from the accounts'
+- `line::StoreKeyring` reads the rabbits' keys from the accounts'
   store and never makes one; `Hub::give_key` hands one over a line.
 - `claim.rs`: a claim by the button sends `claim NONCE` over the line
   and settles on the rabbit's answer, or on a press said as an event or

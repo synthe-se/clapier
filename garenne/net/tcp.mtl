@@ -85,7 +85,7 @@ fun _tcp_emit frame mac =
 fun _tcp_iss =
     if _tcp_iss_force != nil then
         let _tcp_iss_force -> s in (set _tcp_iss_force = nil; s)
-    // The generator is reseeded from each terrier nonce: an initial
+    // The generator is reseeded from each line nonce: an initial
     // sequence number a stranger off the path cannot guess from the
     // clock alone.
     else strcat (word2 (((time_ms >> 16) ^ rand) & 0xFFFF)) (word2 ((time_ms ^ rand) & 0xFFFF));;
@@ -251,7 +251,7 @@ fun tcp_close conn =
     else 0;;
 
 // Forget a connection on the spot: no FIN, no event. For a peer that
-// stopped answering long ago (the terrier's keepalive found it dead):
+// stopped answering long ago (the line's keepalive found it dead):
 // a FIN to nobody would only retransmit into the void.
 fun tcp_abort conn =
     set conn.tcp_state = TCP_CLOSED;

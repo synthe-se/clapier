@@ -26,7 +26,7 @@ fun garenne_link_watch task =
 // recovery lever.
 fun _garenne_button ev =
     if ev == BTN_EV_CLICK then claim_press else 0;
-    terrier_event (if ev == BTN_EV_CLICK then "button click"
+    line_event (if ev == BTN_EV_CLICK then "button click"
         else if ev == BTN_EV_DOUBLE then "button double" else "button long");
     if ev == BTN_EV_CLICK then
         (log_send "button: click"; set leds_breath_color = 0xffffff; 0)
@@ -41,7 +41,7 @@ fun _garenne_button ev =
     else 0;;
 
 fun _garenne_ear_moved n =
-    terrier_event (strcat "ear " (itoa n));
+    line_event (strcat "ear " (itoa n));
     log_send (strcat "ear touched: " (itoa n));;
 
 // While the rabbit speaks it looks alive: ears perked slightly apart,
@@ -84,7 +84,7 @@ fun garenne_init =
     hsrv_init;
     link_init;
     dns_init;
-    terrier_init;
+    line_init;
     set button_cb = #_garenne_button;
     set ears_moved_cb = #_garenne_ear_moved;
     set audio_state_cb = #_garenne_audio_state;

@@ -4,17 +4,17 @@
 //! nothing of it reaches a path or a log unchecked.
 //!
 //! ```text
-//! GET /vl/terrier?m=<mac>&v=<garenne version>&n=<nonce>&k=<key id|0> HTTP/1.1
+//! GET /vl/line?m=<mac>&v=<garenne version>&n=<nonce>&k=<key id|0> HTTP/1.1
 //! Host: <the server, as the rabbit's settings name it>
 //! Connection: Upgrade
-//! Upgrade: terrier/1
+//! Upgrade: clapier/1
 //! ```
 
 use crate::auth::{NONCE_LEN, unhex};
 
 /// The path a rabbit calls, and the token it upgrades to.
-pub const PATH: &str = "/vl/terrier";
-pub const PROTOCOL: &str = "terrier/1";
+pub const PATH: &str = "/vl/line";
+pub const PROTOCOL: &str = "clapier/1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Call {
@@ -42,7 +42,7 @@ impl Refused {
     pub fn reason(self) -> &'static str {
         match self {
             Refused::NotAnUpgrade => "not an upgrade",
-            Refused::Protocol => "not terrier/1",
+            Refused::Protocol => "not clapier/1",
             Refused::Mac => "bad m",
             Refused::Version => "bad v",
             Refused::Nonce => "bad n",
@@ -127,22 +127,22 @@ mod tests {
 
     #[test]
     fn a_call_as_garenne_makes_it() {
-        let c = parse(GOOD, Some("terrier/1"), true).unwrap();
+        let c = parse(GOOD, Some("clapier/1"), true).unwrap();
         assert_eq!(c.mac, "0019db9c2815");
         assert_eq!(c.mac_bytes, [0x00, 0x19, 0xdb, 0x9c, 0x28, 0x15]);
         assert_eq!(c.version, "0.16.0");
         assert_eq!(c.nonce, [0x11; 8]);
         assert_eq!(c.key_id, None);
-        let k = parse(&GOOD.replace("k=0", "k=630DCD29"), Some("terrier/1"), true).unwrap();
+        let k = parse(&GOOD.replace("k=0", "k=630DCD29"), Some("clapier/1"), true).unwrap();
         assert_eq!(k.key_id.as_deref(), Some("630dcd29"));
     }
 
     #[test]
     fn anything_else_is_refused_before_it_goes_anywhere() {
-        let refused = |q: &str| parse(q, Some("terrier/1"), true).unwrap_err();
+        let refused = |q: &str| parse(q, Some("clapier/1"), true).unwrap_err();
         assert_eq!(parse(GOOD, None, true), Err(Refused::NotAnUpgrade));
         assert_eq!(
-            parse(GOOD, Some("terrier/1"), false),
+            parse(GOOD, Some("clapier/1"), false),
             Err(Refused::NotAnUpgrade)
         );
         assert_eq!(parse(GOOD, Some("websocket"), true), Err(Refused::Protocol));

@@ -97,7 +97,7 @@ pub struct Nearby {
 fn heard(app: &AppState, r: &clapier_fleet::Rabbit) -> bool {
     r.last_pulse
         .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
-        || r.mac.as_deref().is_some_and(|m| app.terrier.hub.is_up(m))
+        || r.mac.as_deref().is_some_and(|m| app.line.hub.is_up(m))
 }
 
 /// `owned`: every rabbit somebody owns (`Db::owned_macs`).
@@ -184,8 +184,15 @@ async fn claimable(
     if !mac_ok(mac) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "bad_mac"));
     }
-    if app.store.read().await?.ownership(mac).await?.is_some() {
-        return Err(ApiError::new(StatusCode::CONFLICT, "claim_taken"));
+    let owner = app.store.read().await?.household_of(mac).await?;
+    if let Some(household) = owner {
+        // its own household pairs it again when it lost its key (its
+        // setup page forgot it, or it was claimed elsewhere meanwhile):
+        // its line is up and not keyed (docs/line.md)
+        let lost = app.line.hub.line(mac).is_some_and(|l| !l.keyed);
+        if !(lost && me.role_in(app, &household).await.is_ok()) {
+            return Err(ApiError::new(StatusCode::CONFLICT, "claim_taken"));
+        }
     }
     app.fleet
         .snapshot()
@@ -264,13 +271,13 @@ async fn api_start(
             // Over its line, the rabbit is asked to blink and wait for a
             // press (garenne's `claim` verb): its answer is the press,
             // said by the very line the rabbit opened.
-            if app.terrier.hub.is_up(&req.mac) {
+            if app.line.hub.is_up(&req.mac) {
                 let (app, mac) = (app.clone(), req.mac.clone());
                 let nonce = clapier_accounts::secret::hex(&clapier_accounts::secret::random::<8>());
                 tokio::spawn(async move {
                     if let Ok(reply) = order(&app, &mac, &format!("claim {nonce}")).await
                         && reply.starts_with("claim pressed")
-                        && let Some(ip) = app.terrier.hub.line(&mac).map(|l| l.peer.ip())
+                        && let Some(ip) = app.line.hub.line(&mac).map(|l| l.peer.ip())
                     {
                         pressed(&app, &mac, ip).await;
                     }
@@ -410,8 +417,15 @@ pub async fn pressed(app: &AppState, mac: &str, ip: IpAddr) {
     }
 }
 
-/// The proof given: the rabbit joins the household, with a new key.
+/// The proof given: the rabbit joins the household, with a new key; or,
+/// already the household's, it is handed its key again.
 async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<(), ApiError> {
+    // already the household's (paired again): its key handed back
+    if app.store.rabbit_key(mac).is_some() {
+        crate::line::hand_key(app, mac);
+        let _ = order(app, mac, "dance").await;
+        return Ok(());
+    }
     let mut d = app.store.write().await?;
     let household = match &c.household {
         Some(h) if d.role(&c.account, h).await?.is_some() => h.clone(),
@@ -444,8 +458,8 @@ async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<
             .ip(ip),
     )
     .await;
-    // its key, over the line that proved it (docs/terrier.md)
-    crate::terrier::hand_key(app, mac);
+    // its key, over the line that proved it (docs/line.md)
+    crate::line::hand_key(app, mac);
     // a salute: the rabbit says it understood
     let _ = order(app, mac, "dance").await;
     Ok(())

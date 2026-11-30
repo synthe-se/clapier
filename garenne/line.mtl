@@ -1,0 +1,706 @@
+// The line: the line the rabbit digs to its clapier and keeps open.
+//
+// A home router lets nothing in, so the rabbit opens the line itself:
+// one TCP connection to the server its settings name, on the port its
+// bytecode came from, upgraded from an HTTP request (so it crosses the
+// proxies a hosted clapier sits behind), then small binary frames both
+// ways. Over it come the orders the control port takes on a LAN (the
+// same verbs, ctl_exec), and go the answers, the rabbit's events and
+// its log lines. docs/line.md is the protocol's reference; this
+// file is the rabbit's half.
+//
+// The line is kept, not polled: measured, a keepalive every fifty
+// seconds costs the rabbit one frame each way, where a poll costs a
+// whole TCP connection and still delivers an order up to a period
+// late (docs/line.md, "Kept, not polled").
+//
+// When it drops, the rabbit calls again after a pause that doubles
+// from two seconds to five minutes, each one drawn at random in its
+// upper half, so a thousand rabbits do not come back in step to a
+// server that restarts; a server that asks for a pause (BYE, or a 429
+// or 503 with Retry-After) gets it. A server that does not speak
+// line (an older clapier) is asked again every ten minutes only.
+//
+// Authenticity, not secrecy (the rabbit cannot do TLS): a rabbit that
+// holds a key for its server proves it, and has the server prove it,
+// at every call, under a key fresh to that call. After that, the
+// frames that carry authority (orders, keys) must bear a 16-byte
+// HMAC-SHA256 tag the rabbit checks; the rest rides on the TCP
+// connection the handshake opened. Not every frame: a 64-byte block
+// of SHA-256 costs this VM about 135 ms (measured in the emulator, on
+// lapin), and the VM stops for it, sound included. docs/line.md
+// says what that buys and what it does not. The key is given by the
+// server once, kept in the settings sector, and tied to the server's
+// name: a rabbit that moves house starts without one.
+
+proto claim_pressed_since 1;;
+
+const LN_PATH = "/vl/line";;
+const LN_PROTO = "clapier/1";;
+const LN_VERSION = 1;;
+
+const LN_HDR = 8;;
+const LN_TAG = 16;;
+const LN_MAX_BODY = 1024;;
+const LN_F_TAGGED = 1;;
+
+const LN_WELCOME = 1;;
+const LN_HELLO = 2;;
+const LN_ORDER = 3;;
+const LN_ANSWER = 4;;
+const LN_EVENT = 5;;
+const LN_PING = 6;;
+const LN_PONG = 7;;
+const LN_BYE = 8;;
+const LN_KEY = 9;;
+
+const LN_AUTH_OPEN = 0;;
+const LN_AUTH_KEYED = 1;;
+// Ours, not the wire's: the rabbit holds a key, the server does not (it
+// was let go, or claimed elsewhere). It takes a claim and nothing else.
+const LN_AUTH_RESTRICTED = 2;;
+const LN_CLAIM_MS = 45000;;          // a claim waits this long for a press
+const LN_REKEY_MS = 120000;;         // after a press, a new key is taken this long
+
+// The line's states.
+const LN_IDLE = 0;;   // no server to call
+const LN_WAIT = 1;;   // between two calls
+const LN_DIAL = 2;;   // resolving, connecting, upgrading, awaiting WELCOME
+const LN_UP = 3;;
+
+const LN_TICK_MS = 250;;
+const LN_FIRST_MS = 3000;;           // after the start, before the first call
+const LN_FIRST_JITTER_MS = 5000;;
+const LN_BACKOFF_MIN_MS = 2000;;
+const LN_BACKOFF_MAX_MS = 300000;;
+const LN_SETTLED_MS = 60000;;        // a line up this long resets the backoff
+const LN_STRANGER_MS = 600000;;      // a server that does not speak `clapier/1`, or not to our key
+const LN_DIAL_MS = 20000;;
+const LN_KEEPALIVE_S = 50;;
+const LN_HTTP_MAX = 1024;;
+const LN_SEQ_MAX = 65000;;           // past this the line is opened afresh
+const LN_TOKENS = 10;;               // events in a burst; one more a second
+
+// The key's slot in the settings sector: beyond Violet's 226 bytes,
+// below lapin's identity card (0xF00) and its last word. "TER1", the
+// server's mark (4 bytes), the key (32).
+const LN_SLOT_AT = 3584;;
+const LN_SLOT_LEN = 40;;
+const LN_SLOT_MAGIC = "TER1";;
+
+var _ln_state = 0;;
+var _ln_conn = nil;;
+var _ln_buf = "";;
+var _ln_upgraded = 0;;
+var _ln_dial_ms = 0;;
+var _ln_next_ms = 0;;
+var _ln_fails = 0;;
+var _ln_up_ms = 0;;
+var _ln_retry_ms = nil;;     // the pause the server asked for, used by the next failure
+var _ln_reopen = 0;;
+var _ln_tx_seq = 0;;
+var _ln_rx_seq = 0;;
+var _ln_nr = "";;            // our nonce for this call
+var _ln_seed = "";;          // the last server nonce, folded into the next of ours
+var _ln_prep = nil;;         // the session key's pads; nil on an open line
+var _ln_auth = 0;;
+var _ln_keepalive_ms = 50000;;
+var _ln_last_rx_ms = 0;;
+var _ln_last_tx_ms = 0;;
+var _ln_key = nil;;          // our key for this server, nil when we hold none
+var _ln_key_prep = nil;;     // its pads, absorbed once (two blocks saved per call)
+var _ln_why = "not called yet";;
+var _ln_tokens = 10;;
+var _ln_tokens_ms = 0;;
+var _ln_hook = nil;;         // test seam: fun [bytes] I, in place of tcp_write
+var _ln_slot_hook = nil;;    // test seam: fun [slot] I, in place of the flash write
+var claim_nonce = nil;;
+var claim_seq = nil;;          // the order awaiting the press, on the line
+var _claim_until = 0;;
+var _claim_pressed_ms = nil;;
+var _claim_phase = 0;;
+var stat_ln_dials = 0;;
+var stat_ln_ups = 0;;
+var stat_ln_orders = 0;;
+var stat_ln_events = 0;;
+var stat_ln_dropped = 0;;
+var stat_ln_bad = 0;;
+
+fun hex_str s = _mac_hex s 0;;
+
+fun _ln_zeros n =
+    let strnew n -> z in
+    (
+        for i = 0; i < n do strset z i 0;
+        z
+    );;
+
+fun _ln_lower_at s i =
+    if i >= (strlen s) then s
+    else let strget s i -> c in
+    (
+        if (c >= 65) && (c <= 90) then (strset s i (c + 32); 0) else 0;
+        _ln_lower_at s (i + 1)
+    );;
+
+fun ln_lower s = _ln_lower_at (strsub s 0 (strlen s)) 0;;
+
+// ---- the frame, pure ------------------------------------------------
+
+fun ln_header type flags len seq ref =
+    strcatlist (ctoa type) :: (ctoa flags) :: (word2 len) :: (word2 seq) :: (word2 ref) :: nil;;
+
+// [type flags len seq ref], nil until 8 bytes are there.
+fun ln_head buf =
+    if (strlen buf) < LN_HDR then nil
+    else [(strget buf 0) (strget buf 1) (strgetword buf 2) (strgetword buf 4) (strgetword buf 6)];;
+
+// The tag: HMAC-SHA256 under the session key over the direction ("R"
+// from the rabbit, "S" from the server), the header and the body,
+// first 16 bytes. The header carries the sequence number, so a frame
+// can be neither replayed nor moved, and the direction keeps one from
+// being reflected.
+fun ln_tag prep dir hdr body =
+    strsub (hmac_with prep (strcatlist dir :: hdr :: body :: nil)) 0 LN_TAG;;
+
+// The key of one call: both nonces in it, so nothing of another call
+// verifies in this one. key_prep is hmac_prep of the rabbit's key.
+fun ln_session_key key_prep mac nr ns =
+    hmac_with key_prep (strcatlist "clapier1" :: mac :: nr :: ns :: nil);;
+
+// The frames a keyed line must tag from the server, and the rabbit
+// checks: those that carry authority. The server tags everything; the
+// rabbit spends its hashes on these alone.
+fun ln_must_verify type =
+    (type == LN_WELCOME) || (type == LN_ORDER) || (type == LN_KEY);;
+
+// What the rabbit's fetches carry (&t=) to be served its household's
+// files: 16 bytes of HMAC-SHA256(K, "clapier ticket"), in hex.
+fun ln_ticket key_prep = hex_str (strsub (hmac_with key_prep "clapier ticket") 0 16);;
+
+// What names a key without showing it: 4 bytes of its hash, in hex.
+fun ln_kid key = if key == nil then "0" else hex_str (strsub (sha256 key) 0 4);;
+
+// The server a key belongs to: its host, lowercased, and port.
+fun ln_server_mark host port =
+    strsub (sha256 (strcatlist (ln_lower host) :: ":" :: (itoa port) :: nil)) 0 4;;
+
+fun ln_slot_make mark key = strcatlist LN_SLOT_MAGIC :: mark :: key :: nil;;
+
+// The key a slot holds for the server of this mark, else nil.
+fun ln_slot_key slot mark =
+    if (strlen slot) < LN_SLOT_LEN then nil
+    else if vstrcmp slot 0 LN_SLOT_MAGIC 0 4 then nil
+    else if vstrcmp slot 4 mark 0 4 then nil
+    else strsub slot 8 32;;
+
+fun ln_request host mac nr kid =
+    strcatlist "GET " :: LN_PATH ::
+        "?m=" :: (hex_str mac) :: "&v=" :: GARENNE_VERSION ::
+        "&n=" :: (hex_str nr) :: "&k=" :: kid ::
+        " HTTP/1.1\13\10Host: " :: host ::
+        "\13\10User-Agent: garenne/" :: GARENNE_VERSION ::
+        "\13\10Connection: Upgrade\13\10Upgrade: " :: LN_PROTO ::
+        "\13\10\13\10" :: nil;;
+
+// The status of an HTTP answer's first line, -1 when it is not one.
+fun ln_status hdr =
+    if ((strlen hdr) < 12) || (vstrcmp hdr 0 "HTTP/1." 0 7) then (-1)
+    else atoi (strsub hdr 9 3);;
+
+fun _ln_digits s i =
+    if i >= (strlen s) then i
+    else let strget s i -> c in
+    if (c >= 48) && (c <= 57) then _ln_digits s (i + 1) else i;;
+
+// A Retry-After in seconds (1 to 3600), whatever the header's case;
+// nil when there is none that makes sense.
+fun ln_retry_after hdr =
+    let ln_lower hdr -> h in
+    let strfind h 0 "\13\10retry-after:" 0 nil -> at in
+    if (at == nil) || (at < 0) then nil
+    else let at + 14 -> i in
+    let if (i < (strlen h)) && ((strget h i) == 32) then i + 1 else i -> j in
+    let _ln_digits h j -> k in
+    if (k == j) || ((k - j) > 5) then nil
+    else let atoi (strsub h j (k - j)) -> s in
+    if (s < 1) || (s > 3600) then nil else s;;
+
+// The pause before call number fails + 1: doubling from the minimum to
+// the maximum, drawn in its upper half by r (0..1023).
+fun ln_backoff fails r =
+    let if fails > 8 then 8 else fails -> f in
+    let LN_BACKOFF_MIN_MS << f -> b in
+    let if b > LN_BACKOFF_MAX_MS then LN_BACKOFF_MAX_MS else b -> base in
+    (base >> 1) + (((base >> 1) * r) >> 10);;
+
+// 0 to max, max under a million (no product past 30 bits).
+fun _ln_jitter max = (max * (rand & 1023)) >> 10;;
+
+// ---- the line -----------------------------------------------------
+
+fun _ln_write bytes =
+    if _ln_hook != nil then call _ln_hook [bytes]
+    else if _ln_conn != nil then tcp_write _ln_conn bytes
+    else 0;;
+
+// tagged: 1 to tag the frame (a keyed line's HELLO), 0 otherwise.
+fun _ln_send_ex type ref body tagged =
+    if (_ln_conn == nil) && (_ln_hook == nil) then 0
+    else let if (strlen body) > LN_MAX_BODY then strsub body 0 LN_MAX_BODY else body -> b in
+    let tagged && (_ln_prep != nil) -> t in
+    (
+        set _ln_tx_seq = _ln_tx_seq + 1;
+        let ln_header type (if t then LN_F_TAGGED else 0)
+            (strlen b) _ln_tx_seq ref -> hdr in
+        let if t then ln_tag _ln_prep "R" hdr b else "" -> tag in
+        (
+            set _ln_last_tx_ms = time_ms;
+            _ln_write (strcatlist hdr :: b :: tag :: nil)
+        )
+    );;
+
+fun _ln_send type ref body = _ln_send_ex type ref body 0;;
+
+// Fresh for every call, unique rather than secret: what this boot has
+// lived through (time, radio, traffic) and the server's last nonce,
+// hashed (one block: the input stays under 56 bytes). It also reseeds
+// the generator the TCP initial sequence numbers come from, so a
+// stranger off the path cannot guess where the line's bytes sit.
+fun _ln_nonce =
+    let strsub (sha256 (strcatlist net_mac :: (itoa time_ms) :: (itoa netRssi) ::
+        (itoa stat_rx_frames) :: (itoa rand) :: (itoa stat_ln_dials) :: _ln_seed :: nil)) 0 8 -> n in
+    (
+        srand ((strgetword n 0) ^ ((strgetword n 2) << 8) ^ (strgetword n 4));
+        n
+    );;
+
+fun _ln_pulse_body =
+    strcatlist log_pulse_line ::
+        " fw=" :: env_firmware ::
+        " ip=" :: (ip_str NET_IP) :: nil;;
+
+fun _ln_close conn dead =
+    if conn == nil then 0
+    else if dead then tcp_abort conn
+    else if (tcp_close conn) == 0 then tcp_abort conn
+    else 0;;
+
+fun _ln_end why dead =
+    let _ln_conn -> conn in
+    let _ln_state -> was in
+    let (was == LN_UP) && ((time_ms - _ln_up_ms) >= LN_SETTLED_MS) -> settled in
+    (
+        set _ln_conn = nil;
+        set _ln_state = LN_WAIT;
+        set _ln_prep = nil;
+        set _ln_buf = "";
+        set _ln_upgraded = 0;
+        _ln_close conn dead;
+        if settled then set _ln_fails = 0 else 0;
+        let if _ln_retry_ms != nil then _ln_retry_ms + _ln_jitter (_ln_retry_ms >> 2)
+            else ln_backoff _ln_fails (rand & 1023) -> pause in
+        (
+            set _ln_retry_ms = nil;
+            set _ln_fails = _ln_fails + 1;
+            set _ln_next_ms = time_ms + pause;
+            set _ln_why = why;
+            log_send (strcatlist "line: " :: why ::
+                ", calling again in " :: (itoa (pause / 1000)) :: "s" :: nil)
+        )
+    );;
+
+fun _ln_fail why = _ln_end why 0;;
+
+// On an open line nothing may be tagged (we could not check it); on a
+// keyed one, the frames that carry authority must be, and verify.
+fun _ln_verified type flags hdr body tag =
+    if _ln_prep == nil then (flags & LN_F_TAGGED) == 0
+    else if !(ln_must_verify type) then 1
+    else ((flags & LN_F_TAGGED) != 0) && (ct_equal tag (ln_tag _ln_prep "S" hdr body));;
+
+// HELLO is short (two blocks to tag); the pulse follows it untagged.
+fun _ln_open auth =
+    set _ln_auth = auth;
+    set _ln_state = LN_UP;
+    set _ln_up_ms = time_ms;
+    set stat_ln_ups = stat_ln_ups + 1;
+    _ln_send_ex LN_HELLO 1 (strcat "garenne " GARENNE_VERSION) 1;
+    _ln_send LN_PING 0 _ln_pulse_body;
+    log_send (strcatlist "line: up to " :: clapier_host_header ::
+        (if auth == LN_AUTH_KEYED then ", keyed"
+         else if auth == LN_AUTH_RESTRICTED then ", restricted: it does not know our key"
+         else ", open") :: nil);
+    // The ticket its fetches carry, from the key: two blocks, once.
+    if (auth == LN_AUTH_KEYED) && (fetch_ticket == nil) then
+        (set fetch_ticket = ln_ticket _ln_key_prep; 0)
+    else 0;
+    0;;
+
+// The first frame: the server's nonce, the keepalive it wants, and
+// whether it knows our key. A rabbit with a key talks to nobody that
+// cannot prove it; one without takes an open line, as the LAN's
+// control port always was.
+fun _ln_welcome flags hdr body tag =
+    if (strlen body) < 12 then _ln_fail "short welcome"
+    else if (strget body 0) != LN_VERSION then
+        (set _ln_retry_ms = LN_STRANGER_MS; _ln_fail "another protocol version")
+    else let strget body 1 -> auth in
+    let strgetword body 2 -> ka in
+    let strsub body 4 8 -> ns in
+    (
+        set _ln_seed = ns;
+        set _ln_keepalive_ms = (if (ka < 10) || (ka > 600) then LN_KEEPALIVE_S else ka) * 1000;
+        if auth == LN_AUTH_KEYED then
+        (
+            if _ln_key == nil then
+                (set _ln_retry_ms = LN_STRANGER_MS; _ln_fail "the server expects a key we do not hold")
+            else
+            (
+                if _ln_key_prep == nil then set _ln_key_prep = hmac_prep _ln_key else nil;
+                set _ln_prep = hmac_prep (ln_session_key _ln_key_prep net_mac _ln_nr ns);
+                if _ln_verified LN_WELCOME flags hdr body tag then _ln_open 1
+                else
+                (
+                    set stat_ln_bad = stat_ln_bad + 1;
+                    set _ln_retry_ms = LN_STRANGER_MS;
+                    _ln_fail "the server does not prove our key"
+                )
+            )
+        )
+        // let go, or claimed elsewhere: a claim is all we take from it
+        else if _ln_key != nil then _ln_open LN_AUTH_RESTRICTED
+        else if (flags & LN_F_TAGGED) != 0 then _ln_fail "a tagged welcome on an open line"
+        else _ln_open 0
+    );;
+
+fun _ln_slot_read =
+    let strnew LN_SLOT_LEN -> b in
+    (
+        load b 0 "conf.bin" LN_SLOT_AT LN_SLOT_LEN;
+        b
+    );;
+
+// One write of the settings sector, for each key a server hands over.
+fun _ln_slot_write slot =
+    if _ln_slot_hook != nil then call _ln_slot_hook [slot]
+    else (save slot 0 "conf.bin" LN_SLOT_AT LN_SLOT_LEN; 0);;
+
+// A key from the server: taken when we hold none (the first call, or
+// after an unpair), or over a keyed line (the server renews it). The
+// server then closes the line, and the next call is keyed.
+fun _ln_take_key seq body =
+    if (strlen body) != 32 then _ln_send LN_ANSWER seq "err key: 32 bytes"
+    else if (_ln_key != nil) && (_ln_auth != LN_AUTH_KEYED)
+        && !((_ln_auth == LN_AUTH_RESTRICTED) && (claim_pressed_since LN_REKEY_MS)) then
+        _ln_send LN_ANSWER seq "err key: only over a keyed line, or after a press on my head"
+    else
+    (
+        _ln_slot_write (ln_slot_make (ln_server_mark CLAPIER_HOST CLAPIER_PORT) body);
+        set _ln_key = body;
+        set _ln_key_prep = nil;
+        set fetch_ticket = nil;
+        _ln_send LN_ANSWER seq (strcat "ok key " (ln_kid body));
+        log_send (strcat "line: key kept, " (ln_kid body))
+    );;
+
+// What a claim asks, all a restricted line may (and what a server
+// that lost our key needs to claim us again).
+fun ln_claim_verb v =
+    (((strlen v) > 4) && (!vstrcmp v 0 "led " 0 4))
+        || (((strlen v) > 6) && (!vstrcmp v 0 "claim " 0 6))
+        || (!strcmp v "ping") || (!strcmp v "dance");;
+
+// A claim answers when the head is pressed (claim_end), not now.
+fun _ln_order seq body =
+    set stat_ln_orders = stat_ln_orders + 1;
+    if (_ln_auth == LN_AUTH_RESTRICTED) && !(ln_claim_verb body) then
+        _ln_send LN_ANSWER seq "err restricted: this server does not know my key, claim me again"
+    else if ((strlen body) > 6) && (!vstrcmp body 0 "claim " 0 6) then
+        let ctl_exec body -> r in
+        if !vstrcmp r 0 "ok" 0 2 then (set claim_seq = seq; 0)
+        else _ln_send LN_ANSWER seq r
+    else _ln_send LN_ANSWER seq (ctl_exec body);;
+
+fun _ln_frame type flags seq ref hdr body tag =
+    set _ln_last_rx_ms = time_ms;
+    if seq != (_ln_rx_seq + 1) then _ln_fail "a frame out of sequence"
+    else
+    (
+        set _ln_rx_seq = seq;
+        if _ln_state == LN_DIAL then
+        (
+            if type == LN_WELCOME then _ln_welcome flags hdr body tag
+            else _ln_fail "no welcome"
+        )
+        else if !(_ln_verified type flags hdr body tag) then
+            (set stat_ln_bad = stat_ln_bad + 1; _ln_fail "a frame that does not verify")
+        else if type == LN_ORDER then _ln_order seq body
+        else if type == LN_PING then _ln_send LN_PONG seq ""
+        else if type == LN_KEY then _ln_take_key seq body
+        else if type == LN_BYE then
+        (
+            set _ln_retry_ms =
+                if (strlen body) >= 2 then
+                    let strgetword body 0 -> s in if s == 0 then nil else s * 1000
+                else nil;
+            _ln_fail (strcat "the server said bye: "
+                (if (strlen body) > 2 then strsub body 2 ((strlen body) - 2) else "-"))
+        )
+        // PONG, and the types of later versions: nothing to do
+        else 0
+    );;
+
+// Every whole frame in the buffer, in order; the rest waits for more.
+fun _ln_drain conn =
+    if (conn != _ln_conn) || (_ln_state < LN_DIAL) then 0
+    else let ln_head _ln_buf -> h in
+    if h == nil then 0
+    else let h -> [type flags len seq ref] in
+    if len > LN_MAX_BODY then _ln_fail "a frame too long"
+    else let LN_HDR + len + (if (flags & LN_F_TAGGED) != 0 then LN_TAG else 0) -> need in
+    if (strlen _ln_buf) < need then 0
+    else let _ln_buf -> buf in
+    (
+        set _ln_buf = strsub buf need ((strlen buf) - need);
+        _ln_frame type flags seq ref
+            (strsub buf 0 LN_HDR) (strsub buf LN_HDR len)
+            (strsub buf (LN_HDR + len) (need - LN_HDR - len));
+        _ln_drain conn
+    );;
+
+// Before the upgrade: the HTTP answer's head. 101 opens the line; a
+// server that asks for a pause gets it; anything else is a server
+// that does not speak `clapier/1`, asked again in ten minutes.
+fun _ln_data conn data =
+    set _ln_buf = strcat _ln_buf data;
+    if _ln_upgraded then _ln_drain conn
+    else let strfind _ln_buf 0 "\13\10\13\10" 0 nil -> he in
+    if (he == nil) || (he < 0) then
+        (if (strlen _ln_buf) > LN_HTTP_MAX then _ln_fail "an answer too long" else 0)
+    else let ln_status _ln_buf -> st in
+    if st == 101 then
+    (
+        set _ln_upgraded = 1;
+        set _ln_buf = strsub _ln_buf (he + 4) ((strlen _ln_buf) - (he + 4));
+        _ln_drain conn
+    )
+    else
+    (
+        set _ln_retry_ms =
+            let ln_retry_after (strsub _ln_buf 0 (he + 2)) -> ra in
+            if ra != nil then ra * 1000
+            else if (st == 429) || (st == 503) then nil
+            else LN_STRANGER_MS;
+        _ln_fail (strcat "the server answered http " (itoa st))
+    );;
+
+fun _ln_ev conn ev data =
+    if conn != _ln_conn then 0
+    else if ev == TCP_EV_CONNECTED then
+        _ln_write (ln_request clapier_host_header net_mac _ln_nr (ln_kid _ln_key))
+    else if ev == TCP_EV_DATA then _ln_data conn data
+    else if ev == TCP_EV_CLOSED then _ln_fail "closed by the server"
+    else _ln_end (strcat "tcp " (if data == nil then "error" else data)) 1;;
+
+fun _ln_resolved ip =
+    if (_ln_state != LN_DIAL) || (_ln_conn != nil) then 0
+    else if ip == nil then _ln_fail (strcat CLAPIER_HOST " does not resolve")
+    else
+    (
+        set CLAPIER_IP = ip;
+        set _ln_conn = tcp_connect ip CLAPIER_PORT #_ln_ev;
+        0
+    );;
+
+fun _ln_dial =
+    set _ln_state = LN_DIAL;
+    set _ln_dial_ms = time_ms;
+    set stat_ln_dials = stat_ln_dials + 1;
+    set _ln_tx_seq = 0;
+    set _ln_rx_seq = 0;
+    set _ln_buf = "";
+    set _ln_upgraded = 0;
+    set _ln_prep = nil;
+    set _ln_retry_ms = nil;
+    set _ln_nr = _ln_nonce;
+    dns_resolve CLAPIER_HOST #_ln_resolved;;
+
+// Events and log lines over the line: ten in a burst, then one a
+// second; beyond, they are counted and dropped, never queued.
+fun _ln_token =
+    let time_ms -> now in
+    let (now - _ln_tokens_ms) / 1000 -> earned in
+    (
+        if earned > 0 then
+        (
+            set _ln_tokens = if (_ln_tokens + earned) > LN_TOKENS then LN_TOKENS
+                else _ln_tokens + earned;
+            set _ln_tokens_ms = now;
+            0
+        )
+        else 0;
+        if _ln_tokens > 0 then (set _ln_tokens = _ln_tokens - 1; 1) else 0
+    );;
+
+// A short line of text for clapier: "button click", "ear 0", ...
+fun line_event text =
+    if _ln_state != LN_UP then 0
+    else if !_ln_token then (set stat_ln_dropped = stat_ln_dropped + 1; 0)
+    else (set stat_ln_events = stat_ln_events + 1; _ln_send LN_EVENT 0 text);;
+
+// The log channel's copy. Pulses stay on the LAN: the keepalive
+// carries them up the line every fifty seconds instead of two.
+fun _ln_log msg =
+    if ((strlen msg) >= 8) && (!(vstrcmp msg 0 "garenne " 0 8)) then 0
+    else line_event (strcat "log " msg);;
+
+fun _ln_task task =
+    let time_ms -> now in
+    (
+        if _ln_state == LN_IDLE then
+        (
+            if CLAPIER_HOST != nil then
+            (
+                set _ln_state = LN_WAIT;
+                set _ln_next_ms = now + LN_FIRST_MS + _ln_jitter LN_FIRST_JITTER_MS;
+                0
+            )
+            else 0
+        )
+        else if _ln_state == LN_WAIT then
+        (
+            // A call costs the VM a second of hashing when keyed: not
+            // while the rabbit speaks.
+            if (now - _ln_next_ms) < 0 then 0
+            else if (_ln_key != nil) && (_aud_state != AUD_IDLE) then
+                (set _ln_next_ms = now + 5000; 0)
+            else _ln_dial
+        )
+        else if _ln_state == LN_DIAL then
+            (if (now - _ln_dial_ms) > LN_DIAL_MS then _ln_end "no answer" 1 else 0)
+        else if _ln_reopen || (_ln_tx_seq > LN_SEQ_MAX) || (_ln_rx_seq > LN_SEQ_MAX) then
+        (
+            set _ln_reopen = 0;
+            set _ln_retry_ms = 1000;
+            _ln_fail "opening the line afresh"
+        )
+        else if (now - _ln_last_rx_ms) > ((_ln_keepalive_ms * 2) + 15000) then
+            _ln_end "the server went silent" 1
+        else if (now - _ln_last_tx_ms) >= _ln_keepalive_ms then
+            _ln_send LN_PING 0 _ln_pulse_body
+        else 0;
+        TaskRun
+    );;
+
+fun _ln_state_name s =
+    if s == LN_IDLE then "idle"
+    else if s == LN_WAIT then "waiting"
+    else if s == LN_DIAL then "calling"
+    else "up";;
+
+// One line for ctl and /status.
+fun line_summary =
+    let time_ms -> now in
+    strcatlist "line " :: (_ln_state_name _ln_state) ::
+        (if _ln_state == LN_UP then
+            strcatlist " " :: (itoa ((now - _ln_up_ms) / 1000)) :: "s " ::
+                (if _ln_auth then "keyed" else "open") :: nil
+         else if _ln_state == LN_WAIT then
+            strcatlist " " :: (itoa ((_ln_next_ms - now) / 1000)) :: "s (" :: _ln_why :: ")" :: nil
+         else "") ::
+        " server=" :: (if CLAPIER_HOST == nil then "-" else clapier_host_header) ::
+        " key=" :: (ln_kid _ln_key) ::
+        " calls=" :: (itoa stat_ln_dials) ::
+        " orders=" :: (itoa stat_ln_orders) ::
+        " events=" :: (itoa stat_ln_events) ::
+        " dropped=" :: (itoa stat_ln_dropped) ::
+        " bad=" :: (itoa stat_ln_bad) :: nil;;
+
+// Forget the key: the next call starts without one, and a server that
+// hands one over is trusted on that first call. A LAN verb (and a
+// keyed line's): who can reach either may as well.
+fun line_unpair =
+    // The sector is erased and written whole: not for nothing.
+    if _ln_key != nil then _ln_slot_write (strcat (_ln_zeros 32) (_ln_zeros 8)) else 0;
+    set _ln_key = nil;
+    set _ln_key_prep = nil;
+    set fetch_ticket = nil;
+    if _ln_state == LN_UP then set _ln_reopen = 1 else 0;
+    0;;
+
+fun line_init =
+    if CLAPIER_HOST != nil then
+        (set _ln_key = ln_slot_key _ln_slot_read (ln_server_mark CLAPIER_HOST CLAPIER_PORT); 0)
+    else 0;
+    set _ln_tokens_ms = time_ms;
+    set log_mirror = #_ln_log;
+    task_start_ex "line" LN_TICK_MS #_ln_task;
+    0;;
+
+// ---- claim: proof of presence, over the line -------------------------
+//
+// `claim NONCE`: the body lights blink, the rabbit waits for a press on
+// its head (LN_CLAIM_MS), then answers "claim pressed", followed, when
+// it holds a key, by 16 bytes of HMAC-SHA256(K, "claim" | MAC | NONCE)
+// in hex: the press came from the rabbit holding that key, wherever it
+// sits. Over the line the answer waits for the press; on the LAN's port
+// the verb answers at once and the outcome goes to the log channel.
+
+
+fun claim_pressed_since ms =
+    (_claim_pressed_ms != nil) && ((time_ms - _claim_pressed_ms) < ms);;
+
+fun _claim_lights c =
+    led LED_BODY_LEFT c; led LED_BODY_MIDDLE c; led LED_BODY_RIGHT c;
+    0;;
+
+fun _claim_end reply =
+    set claim_nonce = nil;
+    _claim_lights RGB_BLACK;
+    log_send (strcat "claim: " reply);
+    if claim_seq != nil then
+        let claim_seq -> seq in
+        (set claim_seq = nil; _ln_send LN_ANSWER seq reply; 0)
+    else 0;;
+
+fun _claim_task task =
+    if claim_nonce == nil then TaskStop
+    else if (time_ms - _claim_until) >= 0 then (_claim_end "err claim: no press"; TaskStop)
+    else
+    (
+        set _claim_phase = 1 - _claim_phase;
+        _claim_lights (if _claim_phase then 0xffffff else 0x7c5cff);
+        TaskRun
+    );;
+
+fun claim_start nonce =
+    if ((strlen nonce) == 0) || ((strlen nonce) > 64) then "err claim NONCE, 64 characters at most"
+    else
+    (
+        if claim_nonce == nil then (task_start_ex "claim" 300 #_claim_task; 0) else 0;
+        if claim_seq != nil then
+            // a newer claim replaces the one that waited
+            let claim_seq -> seq in (set claim_seq = nil; _ln_send LN_ANSWER seq "err claim: replaced"; 0)
+        else 0;
+        set claim_nonce = nonce;
+        set _claim_until = time_ms + LN_CLAIM_MS;
+        "ok claim waiting for a press"
+    );;
+
+// A click of the head: the press a claim waits for, if one does.
+fun claim_press =
+    if claim_nonce == nil then 0
+    else
+    (
+        set _claim_pressed_ms = time_ms;
+        _claim_end (if _ln_key == nil then "claim pressed"
+            else
+            (
+                if _ln_key_prep == nil then set _ln_key_prep = hmac_prep _ln_key else nil;
+                strcat "claim pressed "
+                    (hex_str (strsub (hmac_with _ln_key_prep
+                        (strcatlist "claim" :: net_mac :: claim_nonce :: nil)) 0 16))
+            ));
+        1
+    );;

@@ -10,6 +10,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+ring.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 axum.workspace = true
 clap.workspace = true
 clapier-accounts.workspace = true
@@ -17,7 +20,7 @@ clapier-chor.workspace = true
 clapier-fleet.workspace = true
 clapier-journal.workspace = true
 clapier-pages.workspace = true
-clapier-terrier.workspace = true
+clapier-line.workspace = true
 clapier-vl.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true

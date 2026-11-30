@@ -104,7 +104,7 @@ fun ip_on_link ip =
 // resolver at the ISP, is only reached through the gateway.
 fun ip_next_hop ip = if ip_on_link ip then ip else net_gateway;;
 
-// The ticket the rabbit's key gives it (terrier.mtl), nil without a key:
+// The ticket the rabbit's key gives it (line.mtl), nil without a key:
 // with it, clapier serves the rabbit its household's files wherever it
 // sits; without, only on a home network.
 var fetch_ticket = nil;;

@@ -7,7 +7,7 @@ const LOG_PORT = 9999;;
 
 var log_enabled = 1;;
 
-// Where the line home wants a copy of each log line (terrier.mtl): the
+// Where the line home wants a copy of each log line (line.mtl): the
 // broadcast only reaches a clapier on the same LAN.
 var log_mirror = nil;;
 
@@ -21,7 +21,7 @@ fun log_send msg =
     else 0;;
 
 // The pulse: who is speaking, for how long, over which link. Broadcast
-// every two seconds on the LAN (app.mtl); the terrier's keepalive
+// every two seconds on the LAN (app.mtl); the line's keepalive
 // carries the same line up to a clapier beyond it.
 fun log_pulse_line =
     strcatlist
