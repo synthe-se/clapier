@@ -20,44 +20,72 @@ updated over the network it already lives on. Pairs with
 ## Install
 
 You need a Nabaztag:tag, a machine that stays on at home (a Raspberry
-Pi is plenty), and ten minutes.
+Pi is plenty), a phone, and ten minutes.
 
 Grab the [latest release](https://github.com/synthe-se/clapier/releases)
 for that machine: Linux (x86_64, aarch64, ARMv6 for the Raspberry Pi 1),
 macOS and Windows. Each archive carries the server, `garenne.bin` (the
-rabbit's brain), the rabbit remote, the firmware flasher and the
-choreography encoder. The release also carries **lapin**, the rabbit's
-firmware (`lapin-*.sim`). Nothing else to install.
+rabbit's brain), `lapin.sim` (**lapin**, the rabbit's new firmware), the
+rabbit remote, the firmware flasher and the choreography encoder.
+Nothing else to install.
 
-1. **Give the rabbit its firmware, once.** From an older firmware
-   (RedoXyde's nabgcc, uplg's) or from lapin itself; a rabbit that never
-   left Violet's own firmware has the same update page, but lapin has
-   not been tested from it yet
-   ([say so first](https://github.com/uplg/nabgcc/issues)):
-   - unplug the rabbit, hold the button on its head, plug it back in,
-     and let go when its lights turn blue;
-   - join the Wi-Fi network it now makes, `NabaztagXX` (no password; on
-     a phone, turn mobile data off first);
-   - open http://192.168.0.1 in a browser, follow the firmware update
-     link, choose the `lapin-*.sim` file and send it.
+1. **Start the server**, from the folder you unpacked:
+   `./clapier --bind 0.0.0.0:80 --overlay overlay` (port 80 on Linux:
+   root, or `sudo setcap 'cap_net_bind_service=+ep' ./clapier`). It
+   keeps `lapin.sim` among its firmware images as it starts.
+2. **On your phone, open `http://<server>/wake`**, with the server's
+   address in numbers (`http://192.168.1.10/wake`): the page then knows
+   the address your rabbit will need. Or open `http://<server>/` and
+   press **Wake a rabbit**.
+3. **Follow the page.** Six steps, one thing to do in each:
+   - it takes lapin into the page, while your phone is still at home;
+   - you put the rabbit in setup mode: unplug it, hold the button on its
+     head, plug it back in, let go when its lights turn blue;
+   - you join the Wi-Fi network it makes (`NabaztagXX`, no password;
+     turn mobile data off first) and press **Find my rabbit**;
+   - **Flash lapin**: the rabbit writes it and restarts by itself, in
+     about 35 seconds (do not unplug it meanwhile);
+   - you give it your Wi-Fi's name and password; the page fills in the
+     server's address for it;
+   - back on your Wi-Fi, the page waits for the rabbit to call clapier,
+     and lets you name it and ask it for a sign.
 
-   The rabbit writes it and restarts by itself: give it a minute, and do
-   not unplug it meanwhile. [lapin's guide](https://github.com/uplg/nabgcc#update-your-rabbit)
-   has the pictures in words, and what to do if it goes wrong.
-   Command-line people can run `./flash-nabaztag lapin-*.sim` instead of
-   the browser.
-2. **Start the server.** `./clapier --bind 0.0.0.0:80 --overlay overlay`
-   on your always-on machine (port 80 on Linux: root, or
-   `sudo setcap 'cap_net_bind_service=+ep' ./clapier`).
-3. **Tell the rabbit where it lives.** Setup mode again, then
-   http://192.168.0.1: pick your network, **WPA2 / WPA3**, your Wi-Fi
-   password, and your server's address (`192.168.1.10/vl` for a server
-   at 192.168.1.10). The first time the rabbit calls, clapier adopts it:
-   `garenne.bin` lands in `overlay/rabbits/<mac>/`.
-4. **Open `http://<server>/`.** Name your rabbit, make it dance.
+The first time the rabbit calls, clapier adopts it: `garenne.bin` lands
+in `overlay/rabbits/<mac>/`. It fetches its brain again at every start:
+a bad `bc.jsp` costs unplugging it once, never a dead rabbit.
 
-The rabbit fetches its brain again at every start: a bad `bc.jsp` costs
-unplugging it once, never a dead rabbit.
+Good to know:
+
+- **The rabbit needs the server's address in numbers**: it has no DNS.
+  The page uses the address you opened it at; opened by a name
+  (`clapier.local`), it uses the machine's own address on your network.
+  If clapier sits behind a proxy or in a container, say it:
+  `--advertise 192.168.1.10:8080`.
+- **A clapier on plain HTTP at home** (the usual case) lets the page
+  talk to the rabbit directly, in any browser. Over HTTPS only Chromium
+  browsers can, after asking to reach devices on your local network;
+  in the others the page sends lapin and your Wi-Fi through a new tab
+  and asks you what it showed.
+- **No `lapin.sim` beside clapier?** The page says so and takes one:
+  download `lapin-*.sim` from the release and add it there.
+- **From Violet's own firmware**, a rabbit has the same update page, but
+  lapin has not been tested from it yet
+  ([say so first](https://github.com/uplg/nabgcc/issues)).
+- **If it goes wrong**, the page and
+  [lapin's guide](https://github.com/uplg/nabgcc#if-something-goes-wrong)
+  say what to do. A network called `Nabaztag-secours-…` means the update
+  stopped halfway: the page hands you lapin's rescue image for it.
+
+### By hand
+
+Without the page, or from a computer:
+
+1. Put the rabbit in setup mode, join `NabaztagXX`, and send lapin:
+   open http://192.168.0.1, follow the firmware update link, choose the
+   `.sim` and send it, or run `./flash-nabaztag lapin.sim`.
+2. Setup mode again, then http://192.168.0.1: pick your network,
+   **WPA2 / WPA3**, your Wi-Fi password, and your server's address
+   (`192.168.1.10/vl` for a server at 192.168.1.10).
 
 ## The web app
 
@@ -74,6 +102,7 @@ it, the journal: what the rabbits asked the burrow for, newest first.
 | **Colour and ears** | Eight colours for its belly. Ears on two sliders, with a rabbit that shows where they will stand before anything is sent, and three poses one tap away. |
 | **Sound** | Every MP3 of the burrow, a volume in percent, and an MP3 dropped from the browser (4 MB at most). |
 | **Firmware** | Drop a `.sim`, have the rabbit check it, flash it. |
+| **Wake a rabbit** | At `/wake`: lapin into a new rabbit from a phone, then your Wi-Fi and this burrow's address, step by step. |
 
 **Ears that agree on "up".** No two ears have their encoder's zero at
 the same place, so position 0 can mean one ear up and the other folded.
@@ -176,9 +205,9 @@ overlay/rabbits/<mac>/ears-up where its ears stand when they are up
 ```
 
 A rabbit's own file wins over the tribe's, which wins over the base
-tree (`--root`, the original Violet tree if you serve one). The JSON
-behind the web app lives under `/api`, its files under `/assets`;
-`/health` answers `ok`.
+tree (`--root`, the original Violet tree if you serve one). The web
+app answers at `/` and `/wake`, its JSON under `/api`, its files under
+`/assets`; `/health` answers `ok`.
 
 ## From source
 

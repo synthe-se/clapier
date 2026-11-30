@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Wake a rabbit** (`/wake`, from the header and from an empty burrow):
+  the web app's front door. From a phone, in six numbered steps, it
+  puts lapin into a rabbit through the rabbit's own update page, then
+  gives it the home Wi-Fi and this clapier's address through lapin's
+  setup page: the person types the Wi-Fi name and password, never the
+  server. lapin is taken into the page before the phone joins the
+  rabbit's network, and the flow survives a reload (kept in the
+  browser; a service worker on HTTPS). Browsers that keep the page from
+  the rabbit (HTTPS outside Chromium) go through a new tab. The welcome
+  step meets the rabbit the flow brought in, lets the person name it
+  and ask it for a sign; a `Nabaztag-secours` network gets lapin's
+  rescue image from the page. In French and English.
+- `GET /api/wake` names the newest lapin of the burrow and the server
+  field to give a new rabbit (a dotted IPv4: garenne has no DNS), from
+  `--advertise`, the address the browser used, or this machine's own
+  on the way to the browser. `GET /api/wake/lapin.sim` hands that lapin
+  over as a `.sim`, byte for byte the released one.
+- `--lapin` (default `lapin.sim`): a lapin given at start joins the
+  overlay's firmware images. The release archives carry `lapin.sim`.
+- `--advertise IP[:PORT]`: the address rabbits reach this clapier at,
+  for a clapier behind a proxy or in a container.
+- `just wake-e2e lapin.sim`: the page in Chrome against a stand-in
+  rabbit, through to the welcome.
+
+### Changed
+
+- The web app's policy lets it reach `http://192.168.0.1`, where a
+  rabbit in setup mode answers, for `connect-src` and `form-action`;
+  nothing broader.
+- The README's install starts from the page; the rabbit's own pages and
+  `flash-nabaztag` are the way by hand.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
