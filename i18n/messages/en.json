@@ -524,5 +524,9 @@
 	"rabbit_unheard": "Not heard since clapier started",
 	"error_email_unverified": "Confirm your address first: open the link we sent you.",
 	"error_email_taken": "This address already serves another account.",
-	"error_conflict": "Someone did the same thing just before. Reload the page."
+	"error_conflict": "Someone did the same thing just before. Reload the page.",
+	"pair_lost": "{name} calls the clapier but can no longer prove who it is: its key was lost.",
+	"pair_how": "Until it has it back, it does nothing you ask of it. A press on its head gives it back.",
+	"pair_again": "Give its key back",
+	"claim_paired": "It has its key back."
 }

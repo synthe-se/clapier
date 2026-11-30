@@ -84,7 +84,11 @@ rabbit's key is kept whole, as the server checks HMACs with it.
   among them.
 - **The rabbits' keys are also kept in memory** (`Store::rabbit_key`),
   reloaded at each committed claim or release: the lines read them on
-  every call a rabbit makes, without a query or a wait.
+  every call a rabbit makes, without a query or a wait. If they cannot be
+  read again after a change (three tries), no key at all is served, never
+  a stale one (a released rabbit's key must not outlive its release),
+  and they are read again every second until they are. Tested:
+  `stale_keys_are_never_served`.
 - **Migrations** are the numbered files of
   `crates/clapier-accounts/migrations/`, built into the program and
   applied in order at start. A released one is never edited; a change is
@@ -104,6 +108,39 @@ rabbit's key is kept whole, as the server checks HMACs with it.
   an empty database at start, then set aside as `*.imported`, never
   deleted: remove them yourself once the clapier runs well.
 
+**Deletion, space and the database's routine.**
+- **What is deleted is overwritten** (`secure_delete = ON`): a deleted
+  account's rows, its passkeys, codes, sessions and links, a released
+  rabbit's key, are zeroed where they were, also when a whole page of them
+  goes to the free list. `FAST` would skip the overwrite whenever it costs
+  an extra write, which is exactly when a whole page goes free; `ON`
+  costs a few more page writes per deletion, which a person's gestures
+  never notice.
+- **The write-ahead log.** A commit first writes whole pages to
+  `clapier.db-wal`; the pages a deletion zeroes reach the database at the
+  next checkpoint: automatic every 256 pages (`wal_autocheckpoint`, 1 MiB),
+  and a `TRUNCATE` checkpoint every hour and at clean shutdown, which
+  empties the log file (`journal_size_limit` keeps it at 1 MiB at most
+  otherwise). So a deleted secret leaves the database's files within the
+  hour (at the next checkpoint, often sooner; one a long read keeps busy
+  waits for the next). Tested: `a_deleted_secret_is_gone_from_the_file`.
+- **What deletion does not reach**: backups already taken (they keep what
+  they held until they are deleted), the file system's or the disk's own
+  copies of old blocks (an SD card or SSD remaps writes; only an encrypted
+  disk makes those unreadable), and the operator's logs.
+- **Space comes back without stopping the server** (`auto_vacuum =
+  INCREMENTAL`, set before the first table; migration 3 converts a
+  database made before, with one `VACUUM` that is safe to interrupt and
+  to run again): the hourly chore hands free pages back to the file
+  system 256 at a time, the write lock released between steps, at most
+  64 steps an hour, then runs `PRAGMA optimize` (the planner's
+  statistics) and the `TRUNCATE` checkpoint, and records what it did
+  (the `maintenance` table, kept ninety days). Tested:
+  `space_comes_back_after_deletions_and_a_chore`.
+- **What the operator sees**: the log at start and after each chore, and
+  `clapier --overlay overlay --db-status` (size, free pages, the log's
+  size, schema, `auto_vacuum`, `secure_delete`, the last maintenance).
+
 **Backing up.** Not by copying `clapier.db` while clapier runs (a WAL
 database is more than one file, and a copy may catch it mid-commit):
 
@@ -112,7 +149,9 @@ $ ./clapier --overlay overlay --backup /backups/clapier-2026-12-01.db
 ```
 
 writes a whole, consistent copy (`VACUUM INTO`), whether clapier runs or
-not. Keep it with a copy of the overlay's other folders (`rabbits/`,
+not, then opens it and checks it whole (`integrity_check`): a copy that
+would not restore is removed and the command fails. The target must not
+exist yet. Keep it with a copy of the overlay's other folders (`rabbits/`,
 `households/`, `common/`). To restore: stop clapier, put the copy in
 place as `state/clapier.db` (and remove `clapier.db-wal` and
 `clapier.db-shm` beside it), start clapier: it checks the copy, and

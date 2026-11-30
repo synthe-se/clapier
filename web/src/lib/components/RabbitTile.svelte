@@ -4,11 +4,12 @@
 	// in a toast and its live region.
 	import { Accordion, Slider } from 'bits-ui';
 	import { m } from '#lib/paraglide/messages.js';
-	import { api, type Firmware, type Rabbit, type Sound } from '#lib/api.ts';
+	import { api, needsPairing, type Firmware, type Rabbit, type Sound } from '#lib/api.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { ago, bytes, duration } from '#lib/i18n.svelte.ts';
 	import { AWAKE_S, earPose, earTurn, ears as parseEars, mac as formatMac } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
+	import Claim from './Claim.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
@@ -210,6 +211,9 @@
 			return m.file_kept({ name: (kept.reply ?? file.name).replace(/\.bin$/, ''), size: bytes(kept.bytes ?? 0) });
 		});
 
+	// ── its key lost (its line up, not keyed): a press on its head gives it back ──
+	let pairing = $state(false);
+
 	// ── letting it go: nobody's until someone near it claims it ──
 	const release = () =>
 		gesture('release', async () => {
@@ -247,6 +251,18 @@
 			{#if rabbit.firmware}<span class="chip mono">{m.rabbit_firmware({ build: rabbit.firmware })}</span>{/if}
 		</div>
 	</div>
+
+	{#if needsPairing(rabbit)}
+		<div class="callout warn pair" role="status">
+			<p class="warn-text">{m.pair_lost({ name })}</p>
+			{#if pairing}
+				<Claim mac={rabbit.mac} button pairing onclaimed={() => (pairing = false)} />
+			{:else}
+				<p>{m.pair_how()}</p>
+				<div class="actions"><button class="btn" onclick={() => (pairing = true)}><Icon name="key" />{m.pair_again()}</button></div>
+			{/if}
+		</div>
+	{/if}
 
 	<dl class="facts">
 		{#each facts as f (f.label)}

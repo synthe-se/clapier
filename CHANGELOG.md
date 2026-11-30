@@ -38,12 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mail** through JMAP (`--jmap-url`, `--jmap-from`, a token or an app
   password from a file or the environment): address checks, recovery
   links, notices of a new passkey or a changed address, invitations.
+- **Deletion that deletes**: `secure_delete` on, free pages handed back
+  hourly (`auto_vacuum = INCREMENTAL`, converted by a migration), the
+  write-ahead log checkpointed and emptied hourly and at shutdown,
+  `PRAGMA optimize`; `--db-status` and the log at start say the
+  database's size, free pages and last maintenance; `--backup` checks
+  the copy it writes.
+- **Give its key back**: a household's rabbit whose line is up but no
+  longer keyed is offered pairing again, by a press on its head.
 - **Open doors** for a hosted clapier that sends mail: registration
   open by default, an address proven before claiming, keeping files or
   inviting, registrations limited per address and in all, a quota per
   household, accounts never proven forgotten after two days.
 - `--hosted`, `--public-origin`, `--passwords`, `--registration`,
-  `--email`, `--quota-mb`, `--state`, `--recovery-codes-for`, `--backup`.
+  `--email`, `--quota-mb`, `--state`, `--recovery-codes-for`, `--backup`,
+  `--db-status`.
 
 - **Wake a rabbit** (`/wake`, from the header and from an empty burrow):
   the web app's front door. From a phone, in six numbered steps, it

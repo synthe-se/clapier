@@ -14,9 +14,11 @@
 		/** Its button can prove it (clapier hears it). */
 		button: boolean;
 		household?: string;
+		/** One of the person's own rabbits that lost its key: paired again by its button only. */
+		pairing?: boolean;
 		onclaimed: () => void;
 	}
-	let { mac, button, household, onclaimed }: Props = $props();
+	let { mac, button, household, pairing = false, onclaimed }: Props = $props();
 	const id = $props.id();
 
 	// the six colours, in the burrow's order (claim.rs PALETTE), named: never colour alone
@@ -84,11 +86,13 @@
 		}
 	}
 
-	// the button: the burrow hears the press; the page sees the rabbit become the person's
+	// the button: the burrow hears the press; the page sees the rabbit become the person's (or,
+	// pairing, its line keyed again)
 	$effect(() => {
 		if (step !== 'button') return;
-		if (live.status?.rabbits.some((r) => r.mac === mac)) {
-			ui.toast(m.claim_done());
+		const r = live.status?.rabbits.find((r) => r.mac === mac);
+		if (r && (!pairing || r.line?.keyed)) {
+			ui.toast(pairing ? m.claim_paired() : m.claim_done());
 			onclaimed();
 		}
 	});
@@ -111,7 +115,12 @@
 </script>
 
 <div class="claim">
-	{#if step === 'choose'}
+	{#if step === 'choose' && pairing}
+		<div class="actions">
+			<button class="btn primary" disabled={busy} onclick={() => begin('button')}><Icon name="hand" busy={busy} />{m.claim_by_button()}</button>
+			<button class="btn ghost" onclick={onclaimed}>{m.cancel()}</button>
+		</div>
+	{:else if step === 'choose'}
 		<p>{m.claim_why()}</p>
 		<div class="actions">
 			<button class="btn primary" disabled={busy} onclick={() => begin('colours')}><Icon name="palette" busy={busy} />{m.claim_by_colours()}</button>

@@ -524,5 +524,9 @@
 	"rabbit_unheard": "Pas entendu depuis que clapier a démarré",
 	"error_email_unverified": "Confirme d’abord ton adresse : ouvre le lien qu’on t’a envoyé.",
 	"error_email_taken": "Cette adresse sert déjà un autre compte.",
-	"error_conflict": "Quelqu’un a fait la même chose juste avant. Recharge la page."
+	"error_conflict": "Quelqu’un a fait la même chose juste avant. Recharge la page.",
+	"pair_lost": "{name} appelle le clapier mais ne prouve plus qui il est : sa clé s’est perdue.",
+	"pair_how": "Tant qu’il ne l’a pas retrouvée, il ne fait rien de ce que tu lui demandes. Un appui sur sa tête la lui redonne.",
+	"pair_again": "Lui redonner sa clé",
+	"claim_paired": "Il a retrouvé sa clé."
 }

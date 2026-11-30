@@ -29,7 +29,25 @@ export interface Rabbit {
 	firmware: string | null;
 	/** How its last firmware fetch ended, in its own words; null before the first one. */
 	fw_last: string | null;
+	/** Its line to the burrow, while it holds one open (docs/line.md). */
+	line: Line | null;
 }
+
+export interface Line {
+	/** Seconds the line has been up. */
+	up_s: number;
+	/** Both sides proved the rabbit's key at this call. */
+	keyed: boolean;
+	said: string | null;
+	said_s: number | null;
+}
+
+/**
+ * One of the household's own rabbits calls on its line but can no longer prove its key (its
+ * setup page forgot it, or it was claimed elsewhere meanwhile): a press on its head pairs it
+ * again.
+ */
+export const needsPairing = (r: Pick<Rabbit, 'line'>): boolean => !!r.line && !r.line.keyed;
 
 /** A rabbit nobody owns, near this browser: to claim. */
 export interface Nearby {

@@ -3,9 +3,12 @@
 An inventory of the personal data a clapier holds, for the person running
 it and for the people using it. "The state" is the SQLite database
 `state/clapier.db` in the overlay (or `--state`), readable by clapier's
-user only; deleting a row there deletes it (no soft deletion), though
-SQLite may keep the bytes in free pages until they are reused, and a
-backup keeps what it held. Nothing is sent to
+user only. Deleting a row there deletes it: no soft deletion, the bytes
+overwritten with zeros (`secure_delete`), and gone from the database's
+files at the next checkpoint of its write-ahead log, within the hour.
+What deletion does not reach: backups already taken, the disk's own
+copies of old blocks (an SD card or SSD remaps writes; encrypt the disk
+where that matters), and the operator's logs. Nothing is sent to
 any third party; mail goes only through the JMAP server the operator
 configured.
 
@@ -45,8 +48,7 @@ memory, and the audit lines that name them.
 
 **Not done yet**: retention periods (two days for an unproven address,
 a year for the audit trail, 30 days for an unused session) are fixed in
-the code, not settings; deleted rows may linger in SQLite's free pages
-until reused (no `secure_delete`, no `VACUUM` on a schedule);
+the code, not settings;
 the server log is not filtered of addresses; an operator can read the
 state file (it is theirs to keep safe: hosted, encrypt the disk); a
 backup keeps what was deleted after it was made until the backup itself
