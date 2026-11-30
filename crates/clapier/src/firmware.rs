@@ -81,6 +81,69 @@ fn decode_sim(sim: &[u8]) -> Option<Vec<u8>> {
     Some(bin)
 }
 
+/// The `.sim` a rabbit's update page takes for this image: the cipher
+/// run forward, lowercase hex, as nabgcc's `mkfirmware` writes it. The
+/// cipher has no randomness, so a `.sim` decoded here and encoded back
+/// is the very file it came from.
+pub fn encode_sim(bin: &[u8]) -> Vec<u8> {
+    // the inverse of an odd byte modulo 256, by Newton's steps (every
+    // key is odd: 2v + 1)
+    let inverse = |k: u8| {
+        let mut x = k;
+        for _ in 0..3 {
+            x = x.wrapping_mul(2u8.wrapping_sub(k.wrapping_mul(x)));
+        }
+        x
+    };
+    let hex = bin.len() * 2;
+    let mut out = Vec::with_capacity(hex + 24);
+    out.extend_from_slice(b"-violet-");
+    out.extend_from_slice(format!("{hex:08x}").as_bytes());
+    let mut key: u8 = 0x47;
+    for &plain in bin {
+        let byte = 47u8.wrapping_add(plain.wrapping_mul(inverse(key)));
+        out.extend_from_slice(format!("{byte:02x}").as_bytes());
+        key = plain.wrapping_add(plain).wrapping_add(1);
+    }
+    out.extend_from_slice(b"-violet-");
+    out
+}
+
+/// lapin's rescue core: the first 20 KB of a lapin image, after which
+/// the application opens on `LAPA` (garenne's `fw_lapin_image`).
+pub const LAPIN_CORE_LEN: usize = 20480;
+
+/// An image of lapin, the Rust firmware, rather than the C one.
+pub fn is_lapin(bin: &[u8]) -> bool {
+    bin.get(LAPIN_CORE_LEN..LAPIN_CORE_LEN + 4) == Some(b"LAPA")
+}
+
+/// The version a lapin image names itself by: its build, `lapin0.1`,
+/// as its identity card and its first request say it.
+pub fn lapin_version(bin: &[u8]) -> Option<String> {
+    bin.windows(5).enumerate().find_map(|(i, w)| {
+        if w != b"lapin" {
+            return None;
+        }
+        let rest = &bin[i + 5..];
+        let len = rest
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || **b == b'.')
+            .count();
+        let version = std::str::from_utf8(&rest[..len]).ok()?;
+        let dotted = version.split('.').count() >= 2
+            && version
+                .split('.')
+                .all(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()));
+        dotted.then(|| version.to_string())
+    })
+}
+
+/// Orders dotted versions by their numbers: 0.10 comes after 0.9.
+pub fn version_key(version: &str) -> Vec<u32> {
+    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+}
+
 /// What an upload holds, as the raw image to serve: a `.sim` is
 /// decoded, a raw image is taken as it is, anything else is refused.
 pub fn image(upload: &[u8]) -> Result<Vec<u8>, Rejected> {
@@ -191,6 +254,32 @@ mod tests {
         assert_eq!(listed_name("Nab-r2.bin"), Some("Nab-r2.bin"));
         assert_eq!(listed_name("../Nab-r2.bin"), None);
         assert_eq!(listed_name("Nab-r2"), None);
+    }
+
+    #[test]
+    fn a_sim_is_encoded_as_it_is_decoded() {
+        let mut bin = firmware(MIN);
+        for (i, b) in bin.iter_mut().enumerate().skip(32) {
+            *b = (i * 7 + i / 3) as u8;
+        }
+        let sim = encode_sim(&bin);
+        assert_eq!(sim, sim_of(&bin));
+        assert_eq!(image(&sim).as_deref(), Ok(bin.as_slice()));
+        assert!(sim.starts_with(b"-violet-00002000"));
+    }
+
+    #[test]
+    fn lapin_is_told_by_its_application_and_named_by_its_build() {
+        let mut bin = firmware(LAPIN_CORE_LEN + 0x2000);
+        assert!(!is_lapin(&bin));
+        assert_eq!(lapin_version(&bin), None);
+        bin[LAPIN_CORE_LEN..LAPIN_CORE_LEN + 4].copy_from_slice(b"LAPA");
+        bin[0x6000..0x6011].copy_from_slice(b"lapin: no server\0");
+        bin[0x6100..0x6108].copy_from_slice(b"lapin0.1");
+        assert!(is_lapin(&bin));
+        assert_eq!(lapin_version(&bin).as_deref(), Some("0.1"));
+        assert!(version_key("0.10") > version_key("0.9"));
+        assert!(version_key("1.0") > version_key("0.12.3"));
     }
 
     #[test]
