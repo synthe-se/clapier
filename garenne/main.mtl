@@ -12,6 +12,7 @@ proto main 0;;
 #include /work/garenne/tasks.mtl
 #include /work/garenne/leds.mtl
 #include /work/garenne/id.mtl
+#include /work/garenne/crypto.mtl
 #include /work/garenne/net/wire.mtl
 #include /work/garenne/net/env.mtl
 #include /work/garenne/net/conf.mtl
