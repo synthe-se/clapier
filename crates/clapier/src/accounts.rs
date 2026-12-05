@@ -488,11 +488,20 @@ async fn may_set_up(app: &AppState, ip: IpAddr, code: Option<&str>) -> Result<()
 }
 
 /// Whether a new account may be made, and the address it gives.
+/// Whether this registration may go on, and the address it gives. The
+/// address's own budget is taken first, for every try; the whole
+/// clapier's budget only once the try is one the doors let in, so that
+/// strangers knocking at an invitation-only clapier cannot spend it and
+/// lock out the person who was invited.
 async fn may_register(
     app: &AppState,
+    visitor: &Visitor,
     invitation: Option<&str>,
     email: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
+    app.limits
+        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+        .map_err(too_many)?;
     match invitation {
         Some(token) => {
             if app.store.read().await?.invitation(token).await?.is_none() {
@@ -517,6 +526,9 @@ async fn may_register(
     if email.is_some() && !app.mail_ready() {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_mail"));
     }
+    app.limits
+        .take("register:all", REGISTER_ALL)
+        .map_err(too_many)?;
     Ok(email)
 }
 
@@ -655,16 +667,6 @@ pub struct RegisterRequest {
     locale: Option<String>,
 }
 
-/// Counts a registration against the address and the whole clapier.
-fn registration_limits(app: &AppState, visitor: &Visitor) -> Result<(), ApiError> {
-    app.limits
-        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
-        .map_err(too_many)?;
-    app.limits
-        .take("register:all", REGISTER_ALL)
-        .map_err(too_many)
-}
-
 async fn api_register(
     State(app): State<Arc<AppState>>,
     visitor: Visitor,
@@ -673,8 +675,13 @@ async fn api_register(
     if !app.passwords {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "passwords_off"));
     }
-    registration_limits(&app, &visitor)?;
-    let email = may_register(&app, req.invitation.as_deref(), req.email.as_deref()).await?;
+    let email = may_register(
+        &app,
+        &visitor,
+        req.invitation.as_deref(),
+        req.email.as_deref(),
+    )
+    .await?;
     let login = vet_login(&req.login)?;
     vet_password(&req.password)?;
     let hashed = hash(&app, req.password).await?;
@@ -1203,8 +1210,13 @@ async fn api_register_start(
             }
         }
         "register" => {
-            registration_limits(&app, &visitor)?;
-            let email = may_register(&app, req.invitation.as_deref(), req.email.as_deref()).await?;
+            let email = may_register(
+                &app,
+                &visitor,
+                req.invitation.as_deref(),
+                req.email.as_deref(),
+            )
+            .await?;
             Why::Register {
                 login: login.clone(),
                 locale,

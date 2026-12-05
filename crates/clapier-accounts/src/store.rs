@@ -1729,12 +1729,15 @@ impl Db {
 
     /// Accounts made with an address to verify that never was, older than
     /// `UNVERIFIED_TTL`: deleted, with what they hold. The first account
-    /// is never one of them.
+    /// is never one of them, nor an account whose address came after its
+    /// making (one that changed its address and has not verified the new
+    /// one yet keeps everything: it had a life before).
     pub async fn purge_unverified(&mut self) -> Result<Removed, Fail> {
         let horizon = sql(now().saturating_sub(crate::UNVERIFIED_TTL));
         let ids = sqlx::query_scalar!(
             r#"SELECT id AS "id!" FROM accounts
-               WHERE email IS NOT NULL AND email_verified = 0 AND admin = 0 AND created < ?1"#,
+               WHERE email IS NOT NULL AND email_verified = 0 AND admin = 0 AND created < ?1
+                 AND email_since IS NOT NULL AND email_since <= created + 60"#,
             horizon
         )
         .fetch_all(&mut *self.tx)
@@ -1900,7 +1903,10 @@ impl Db {
     /// Moves an account's creation back in time (tests of expiry).
     #[doc(hidden)]
     pub async fn backdate(&mut self, id: &str, created: i64) {
-        sqlx::query("UPDATE accounts SET created = ?2 WHERE id = ?1")
+        // its address's date moves with it, as if both were that old
+        sqlx::query(
+            "UPDATE accounts SET email_since = email_since - (created - ?2), created = ?2 WHERE id = ?1",
+        )
             .bind(id)
             .bind(created)
             .execute(&mut *self.tx)

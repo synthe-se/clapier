@@ -267,13 +267,20 @@ impl AppState {
     }
 
     /// The hourly chores: what has expired forgotten (sessions, links,
-    /// invitations, audit lines past a year), accounts whose address was
-    /// never verified removed after two days, with their files.
+    /// invitations, audit lines past a year) and, where an address is
+    /// required, accounts made with one never verified removed after two
+    /// days, with their files.
     pub async fn keep_house(&self) {
         let done = async {
             let mut d = self.store.write().await?;
             d.prune().await?;
-            let removed = d.purge_unverified().await?;
+            // only where an address is required (a hosted clapier): at
+            // home an address is a convenience, never a reason to forget
+            let removed = if self.email_required {
+                d.purge_unverified().await?
+            } else {
+                Default::default()
+            };
             d.commit().await?;
             Ok::<_, clapier_accounts::store::Fail>(removed)
         }
