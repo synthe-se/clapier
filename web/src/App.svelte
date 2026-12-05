@@ -200,7 +200,9 @@
 	.door-facts { list-style: none; margin: 0 0 0 auto; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); font: var(--t-secondary); }
 	.door-facts li { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 	.door-facts .chip { background: rgb(255 255 255 / 16%); color: inherit; }
+	/* the header names "Wake a rabbit" from 480 px on; below, its icon alone: said here in words */
 	.group-head .wake { margin-left: auto; min-height: var(--control-h); }
+	@media (min-width: 480px) { .group-head .wake { display: none; } }
 	/* a rabbit reached from the door: its tile under the sticky header */
 	.tile-at { scroll-margin-top: calc(var(--header-h) + var(--s-3)); min-width: 0; display: grid; }
 
