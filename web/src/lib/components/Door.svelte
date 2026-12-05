@@ -9,6 +9,7 @@
 	import { api } from '#lib/api.ts';
 	import { errorText } from '#lib/errors.ts';
 	import { cancelled, ways } from '#lib/passkey.ts';
+	import { route } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import Icon from './Icon.svelte';
@@ -70,12 +71,23 @@
 			if (password) return run(() => who.signIn(login.trim(), secret));
 			return run(() => who.signInPasskey());
 		}
+		// in through an invitation: it is spent, and the person goes on to its rabbits (the
+		// link's page would only say it leads nowhere now)
+		const joined = () => {
+			if (!invitation) return;
+			route.spend();
+			route.go('burrow');
+		};
 		if (password) {
-			return run(() => (mode === 'setup' ? who.setup(login.trim(), secret, code.trim() || undefined, mail) : who.register(login.trim(), secret, invitation, mail)));
+			return run(async () => {
+				await (mode === 'setup' ? who.setup(login.trim(), secret, code.trim() || undefined, mail) : who.register(login.trim(), secret, invitation, mail));
+				joined();
+			});
 		}
-		return run(() =>
-			who.registerPasskey({ why: mode === 'setup' ? 'setup' : 'register', login: login.trim(), locale: document.documentElement.lang, invitation, email: mail, code: code.trim() || undefined })
-		);
+		return run(async () => {
+			await who.registerPasskey({ why: mode === 'setup' ? 'setup' : 'register', login: login.trim(), locale: document.documentElement.lang, invitation, email: mail, code: code.trim() || undefined });
+			joined();
+		});
 	}
 
 	// ── lost: a recovery code, or a link by mail ──
