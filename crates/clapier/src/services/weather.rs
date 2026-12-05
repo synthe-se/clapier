@@ -3,11 +3,13 @@
 //! "Weather data by Open-Meteo.com"), shown in one of six patterns and
 //! said aloud with the temperature. One cache for the whole burrow, keyed
 //! by the place rounded to about a kilometre: rabbits of the same town
-//! cost one request per refresh. A failure is kept and shown, the last
+//! cost one request per refresh. It keeps [`PLACES`] places at most, the
+//! one asked about longest ago going first. A failure is kept and shown, the last
 //! good answer used meanwhile; nothing here ever stops the server.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Empty, Limited};
@@ -21,6 +23,12 @@ pub const FRESH: Duration = Duration::from_secs(15 * 60);
 pub const RETRY: Duration = Duration::from_secs(5 * 60);
 /// A last good answer older than this is no longer shown on a belly.
 pub const STALE: Duration = Duration::from_secs(3 * 3600);
+/// Places the cache keeps at most, about 100 bytes each: more towns than
+/// a clapier's rabbits live in. Beyond, the place asked about longest ago
+/// goes (asked again, it is fetched again): whoever tries places by the
+/// thousand costs the burrow 400 KiB at most, and slows nobody's belly
+/// but by a fetch.
+pub const PLACES: usize = 4096;
 
 pub const FORECAST: &str = "https://api.open-meteo.com/v1/forecast";
 pub const GEOCODING: &str = "https://geocoding-api.open-meteo.com/v1/search";
@@ -127,6 +135,8 @@ struct Entry {
     now: Option<Now>,
     tried: Option<Timestamp>,
     failed: bool,
+    /// When it was last asked about, in asks: the least recent goes first.
+    asked: u64,
 }
 
 type Client = hyper_util::client::legacy::Client<
@@ -139,6 +149,8 @@ pub struct Weather {
     geocoding: String,
     client: Option<Client>,
     cache: Mutex<HashMap<(i32, i32), Entry>>,
+    /// Asks so far: the cache's clock.
+    asks: AtomicU64,
     /// One fetch at a time: a burrow is a polite guest.
     turn: tokio::sync::Mutex<()>,
 }
@@ -173,6 +185,7 @@ impl Weather {
             geocoding: geocoding.trim_end_matches('/').to_string(),
             client,
             cache: Mutex::new(HashMap::new()),
+            asks: AtomicU64::new(0),
             turn: tokio::sync::Mutex::new(()),
         }
     }
@@ -209,6 +222,7 @@ impl Weather {
     /// [`RETRY`]).
     pub async fn report(&self, place: &Place, now: Timestamp) -> Report {
         let key = place.key();
+        let asked = self.asks.fetch_add(1, Ordering::Relaxed);
         let due = || {
             let cache = self.cache.lock().expect("weather cache");
             match cache.get(&key) {
@@ -242,6 +256,12 @@ impl Weather {
                 Err(e) => Err(e),
             };
             let mut cache = self.cache.lock().expect("weather cache");
+            if cache.len() >= PLACES && !cache.contains_key(&key) {
+                let oldest = cache.iter().min_by_key(|(_, e)| e.asked).map(|(k, _)| *k);
+                if let Some(oldest) = oldest {
+                    cache.remove(&oldest);
+                }
+            }
             let entry = cache.entry(key).or_default();
             entry.tried = Some(now);
             match fetched {
@@ -255,8 +275,11 @@ impl Weather {
                 }
             }
         }
-        let cache = self.cache.lock().expect("weather cache");
-        let entry = cache.get(&key);
+        let mut cache = self.cache.lock().expect("weather cache");
+        let entry = cache.get_mut(&key).map(|e| {
+            e.asked = asked;
+            &*e
+        });
         let now_ok = entry
             .and_then(|e| e.now.clone())
             .filter(|n| now.duration_since(n.at).as_secs() < STALE.as_secs() as i64);
@@ -444,6 +467,38 @@ mod tests {
             p("a", 48.1119, -1.6743).key(),
             p("b", 48.1101, -1.6738).key()
         );
+    }
+
+    /// The cache holds [`PLACES`] places at most: one more pushes out the
+    /// place asked about longest ago, not one asked about since.
+    #[tokio::test]
+    async fn the_cache_keeps_the_places_asked_about_last() {
+        // no client: every fetch fails at once, and is kept as a failure
+        let w = Weather {
+            client: None,
+            ..Weather::new("http://127.0.0.1:9/f", "http://127.0.0.1:9/s")
+        };
+        let place = |i: usize| Place {
+            name: format!("p{i}"),
+            lat: (i / 1000) as f64 / 100.0,
+            lon: (i % 1000) as f64 / 100.0,
+        };
+        let at = Timestamp::now();
+        for i in 0..PLACES {
+            w.report(&place(i), at).await;
+        }
+        assert_eq!(w.cache.lock().unwrap().len(), PLACES);
+        // the first is asked about again (its failure is recent: no fetch)
+        w.report(&place(0), at).await;
+        w.report(&place(PLACES), at).await;
+        let cache = w.cache.lock().unwrap();
+        assert_eq!(cache.len(), PLACES);
+        assert!(cache.contains_key(&place(0).key()), "asked about again");
+        assert!(
+            !cache.contains_key(&place(1).key()),
+            "asked about longest ago"
+        );
+        assert!(cache.contains_key(&place(PLACES).key()));
     }
 
     #[tokio::test]
