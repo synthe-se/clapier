@@ -2,15 +2,14 @@
 	// The burrow as one person sees it. First who they are (session.svelte.ts): a burrow without
 	// accounts asks for its first, someone signed out finds the door, someone recovering gives
 	// their account a new way in. Then their own: their rabbits at a glance and their gestures,
-	// the rabbits nearby that nobody owns yet (at home), the journal (for the one running the
-	// clapier); and their account, their household, "Wake a rabbit". Asked every few seconds
+	// the rabbits nearby that nobody owns yet (at home); and their account, their household, "Wake a rabbit". Asked every few seconds
 	// while looked at (live.svelte.ts).
 	import { m } from '#lib/paraglide/messages.js';
 	import '#lib/i18n.svelte.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { duration } from '#lib/i18n.svelte.ts';
-	import { AWAKE_S } from '#lib/format.ts';
+	import { isAwake } from '#lib/format.ts';
 	import type { Rabbit } from '#lib/api.ts';
 	import Account from '#lib/components/Account.svelte';
 	import Codes from '#lib/components/Codes.svelte';
@@ -18,7 +17,6 @@
 	import Header from '#lib/components/Header.svelte';
 	import Household from '#lib/components/Household.svelte';
 	import Icon from '#lib/components/Icon.svelte';
-	import Journal from '#lib/components/Journal.svelte';
 	import Linked from '#lib/components/Linked.svelte';
 	import Nearby from '#lib/components/Nearby.svelte';
 	import ClaimByHand from '#lib/components/ClaimByHand.svelte';
@@ -44,9 +42,10 @@
 	});
 
 	const linked = $derived(route.page === 'join' || route.page === 'verify' || route.page === 'recover');
+	// the door ends on its own panes, as the landing on its footer
+	const atDoor = $derived(!onLanding() && (who.state === 'setup' || (who.state === 'signed_out' && (!linked || (route.page === 'join')))));
 	const s = $derived(live.status);
 	const rabbits = $derived(s ? [...s.rabbits].sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '') || a.mac.localeCompare(b.mac)) : []);
-	const isAwake = (r: Rabbit) => r.pulse_s !== null && r.pulse_s <= AWAKE_S;
 	// rabbits nobody owns, near this browser: at home only (a hosted clapier cannot tell who is
 	// near a rabbit); first while the person has none, since one of them may be theirs
 	const nearby = $derived(s && !who.clapier?.hosted ? s.nearby : []);
@@ -58,7 +57,7 @@
 
 <nav class="skip" aria-label={m.skip_to_content()}><a href="#main">{m.skip_to_content()}</a></nav>
 <Header />
-<main id="main" tabindex="-1" class:flush={onLanding()}>
+<main id="main" tabindex="-1" class:flush={onLanding() || atDoor}>
 	{#if who.codes && who.account}
 		<Codes codes={who.codes} login={who.account.login} ondone={() => (who.codes = null)} />
 	{:else if who.state === null}
@@ -142,7 +141,7 @@
 			{/if}
 
 			{#if s}
-				<div class="cols" class:solo={!admin}>
+				<div class="cols">
 					<div class="main-col">
 						{#if nearbyFirst}<Nearby rabbits={nearby} first />{/if}
 						<section aria-labelledby="rabbits-title" class="section">
@@ -173,13 +172,6 @@
 						{#if nearby.length && !nearbyFirst}<Nearby rabbits={nearby} />{/if}
 						<ClaimByHand />
 					</div>
-
-					<!-- what the rabbits asked, request by request: for the one running the clapier -->
-					{#if admin}
-						<section aria-labelledby="journal-title" class="section journal">
-							<Journal hits={s.journal} all />
-						</section>
-					{/if}
 				</div>
 			{:else if !live.lost}
 				<p class="muted loading">{m.loading()}</p>
@@ -226,13 +218,7 @@
 	.body { display: grid; gap: var(--s-6); padding-top: var(--s-5); }
 	.section { display: grid; gap: var(--s-3); min-width: 0; }
 	.main-col { display: grid; gap: var(--s-6); min-width: 0; }
-	/* the rabbits, then the journal: stacked on a phone, side by side once there is room, the
-	   journal a quieter column that follows the page */
 	.cols { display: grid; gap: var(--s-6); align-items: start; }
-	@media (min-width: 1100px) {
-		.cols:not(.solo) { grid-template-columns: minmax(0, 1fr) minmax(20rem, 28rem); gap: var(--s-6); }
-		.journal { position: sticky; top: calc(56px + var(--s-4)); max-height: calc(100dvh - 56px - var(--s-5)); overflow: auto; }
-	}
 	.empty { display: grid; gap: var(--s-2); justify-items: center; }
 	.empty .btn { min-height: var(--control-h); margin-top: var(--s-2); }
 	.empty-title { font: var(--t-group); color: var(--ink); margin-bottom: var(--s-2); }

@@ -48,5 +48,11 @@ export function ears(raw: string | null): [number, number] | null {
 /** A position counted from another one, around the 17 holes of the turn. */
 export const earTurn = (position: number, from: number): number => (((position - from) % 17) + 17) % 17;
 
-/** A rabbit is awake while its 2 s pulse keeps coming (a few missed ones forgiven). */
+/** At home a rabbit's pulse comes every 2 s (a few missed ones forgiven). */
 export const AWAKE_S = 10;
+
+/**
+ * A rabbit is awake while it holds its line open (over a line its signs are 50 s apart: the
+ * line itself is the proof, clapier drops one that went quiet), or while its pulse keeps coming.
+ */
+export const isAwake = (r: { line: unknown; pulse_s: number | null }): boolean => !!r.line || (r.pulse_s !== null && r.pulse_s <= AWAKE_S);

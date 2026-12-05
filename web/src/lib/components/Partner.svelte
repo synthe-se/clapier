@@ -1,5 +1,6 @@
 <script lang="ts">
-	// A rabbit's partner ("mariage d'oreilles"): who it is, whether a move would reach it, and the
+	// A rabbit's partner ("mariage d'oreilles"), one fold of its tile's accordion, closed until
+	// asked for: its heading says who the partner is and whether it can be reached. Inside: who it is, whether a move would reach it, and the
 	// live hint when either one's ears move by hand. To an owner of the household: pairing it with
 	// another of its rabbits, or ending the pair (with a friend's rabbit: the household's relations
 	// page). To anyone who drives it: a voice or a sound sent to its partner. Every outcome is said
@@ -11,6 +12,7 @@
 	import { canRecord, hint, partnersApi, record, voiceOf, wav, VOICE_MAX_S } from '#lib/partners.ts';
 	import { route } from '#lib/route.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
+	import { Accordion } from 'bits-ui';
 	import ConfirmDialog from './ConfirmDialog.svelte';
 	import Icon from './Icon.svelte';
 	import Select from './Select.svelte';
@@ -136,21 +138,33 @@
 		});
 </script>
 
-<section class="partner" aria-labelledby="{id}-title">
-	<h4 class="label" id="{id}-title"><Icon name="heart" size={16} />{m.partner_title()}</h4>
-	{#if partner}
-		<p class="with">
-			<span class="dot" class:on={partner.awake} aria-hidden="true"></span>
-			<span>
-				{partner.household ? m.partner_with_friend({ partner: partnerName, household: partner.household }) : m.partner_with({ partner: partnerName })}
-				<span class="muted">· {partner.awake ? m.rabbit_awake() : m.partner_asleep()}</span>
+<Accordion.Item value="partner" class="more-item">
+	<Accordion.Header level={4}>
+		<Accordion.Trigger class="more-trigger">
+			<Icon name="heart" />
+			<span class="heading">
+				<span>{m.partner_title()}</span>
+				{#if partner}
+					<span class="with">
+						<span class="dot" class:on={partner.awake} aria-hidden="true"></span>
+						{partnerName}<span class="sr-only">, {partner.awake ? m.rabbit_awake() : m.partner_asleep()}</span>
+					</span>
+				{/if}
 			</span>
+			<Icon name="chevron-down" class="chev" />
+		</Accordion.Trigger>
+	</Accordion.Header>
+	<!-- always there, open or closed, so that a screen reader hears what it comes to say -->
+	<p class="news" class:quiet={!said} role="status">{#if said}<Icon name="ear" size={16} />{said}{/if}</p>
+	<Accordion.Content class="more-body">
+	{#if partner}
+		<p class="hint">
+			{partner.household ? m.partner_with_friend({ partner: partnerName, household: partner.household }) : m.partner_with({ partner: partnerName })}
+			· {partner.awake ? m.rabbit_awake() : m.partner_asleep()}
 		</p>
 	{:else if pair}
 		<p class="hint">{m.partner_none({ name })}</p>
 	{/if}
-	<!-- always there, so that a screen reader hears what it comes to say -->
-	<p class="news" class:quiet={!said} role="status">{#if said}<Icon name="ear" size={16} />{said}{/if}</p>
 
 	{#if partner}
 		<div class="block" role="group" aria-labelledby="{id}-msg">
@@ -205,16 +219,16 @@
 			<p class="hint"><a href="/friends" onclick={(e) => route.follow(e, 'friends')}>{m.partner_friends_link()}</a></p>
 		{/if}
 	{/if}
-</section>
+	</Accordion.Content>
+</Accordion.Item>
 
 <style>
-	.partner { display: grid; gap: var(--s-2); padding-top: var(--s-3); border-top: 1px solid var(--line); }
-	.partner .label { display: inline-flex; align-items: center; gap: 6px; margin: 0; }
-	.with { margin: 0; display: flex; align-items: baseline; gap: var(--s-2); font: var(--t-body); overflow-wrap: anywhere; }
+	.heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s-3); min-width: 0; }
+	.with { display: inline-flex; align-items: baseline; gap: 6px; font: var(--t-secondary); color: var(--ink-muted); overflow-wrap: anywhere; }
 	/* awake: a filled disc; otherwise an empty ring (two shapes, never colour alone) */
 	.dot { width: 8px; height: 8px; border-radius: var(--radius-pill); border: 1.5px solid currentColor; flex: none; transform: translateY(-1px); }
 	.dot.on { background: var(--status-ok); border-color: var(--status-ok); }
-	.news { margin: 0; display: inline-flex; align-items: center; gap: 6px; padding: var(--s-1) var(--s-2); border-radius: var(--radius); background: var(--accent-wash); font: var(--t-secondary); font-weight: 600; color: var(--ink); }
+	.news { margin: 0 var(--s-1) var(--s-2); display: flex; align-items: center; gap: 6px; padding: var(--s-1) var(--s-2); border-radius: var(--radius); background: var(--accent-wash); font: var(--t-secondary); font-weight: 600; color: var(--ink); }
 	.news.quiet { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); }
 	.block { display: grid; gap: var(--s-2); }
 	.inline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: end; }
@@ -225,5 +239,4 @@
 	label.btn { cursor: pointer; }
 	label.btn.disabled { opacity: 0.55; pointer-events: none; }
 	input.sr-only:focus-visible + label.btn { outline: 2px solid var(--accent); outline-offset: 2px; }
-	.muted { color: var(--ink-muted); }
 </style>

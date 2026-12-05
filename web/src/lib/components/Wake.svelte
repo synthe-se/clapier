@@ -7,7 +7,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '#lib/api.ts';
 	import { bytes, duration } from '#lib/i18n.svelte.ts';
-	import { AWAKE_S, mac as formatMac } from '#lib/format.ts';
+	import { isAwake, mac as formatMac } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import { keepOffline } from '#lib/offline.ts';
 	import { route } from '#lib/route.svelte.ts';
@@ -212,7 +212,7 @@
 	const met = $derived(s.rabbit ? live.status?.rabbits.find((r) => r.mac === s.rabbit) : undefined);
 	// the rabbit met, still nobody's: it is claimed here first
 	const unclaimed = $derived(s.rabbit && !met ? live.status?.nearby.find((r) => r.mac === s.rabbit) : undefined);
-	const metAwake = $derived(!!met && met.pulse_s !== null && met.pulse_s <= AWAKE_S);
+	const metAwake = $derived(!!met && isAwake(met));
 	const waited = $derived(s.sentAt ? Math.max(0, (now - s.sentAt) / 1000) : 0);
 	const home = $derived(!!live.status && !live.lost);
 	let name = $state('');

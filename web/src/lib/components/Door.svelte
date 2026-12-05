@@ -3,7 +3,9 @@
 	// account (with an invitation, or where anyone may register). Each shows the ways that work
 	// from this very page and none other: a passkey where the page is a secure context at the
 	// burrow's public origin, a password where the burrow allows them (a home clapier on plain
-	// HTTP), else a link to where passkeys work.
+	// HTTP), else a link to where passkeys work. Two panes: the brand's violet, saying where one
+	// is (the title, the rabbit at its door, as the landing's promise), and the form on the
+	// ground; one above the other on a phone, side by side from a tablet up.
 	import { tick } from 'svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '#lib/api.ts';
@@ -13,6 +15,7 @@
 	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import Icon from './Icon.svelte';
+	import Stage from './Stage.svelte';
 
 	interface Props {
 		mode: 'setup' | 'signin' | 'register';
@@ -63,7 +66,7 @@
 		tried = true;
 		if (mode !== 'signin' && (loginProblem || passwordProblem || emailProblem)) {
 			// the first field to put right, its problem read with it (WCAG 3.3.1)
-			void tick().then(() => document.querySelector<HTMLElement>('.narrow form [aria-invalid="true"]')?.focus());
+			void tick().then(() => document.querySelector<HTMLElement>('.entry form [aria-invalid="true"]')?.focus());
 			return;
 		}
 		const mail = email.trim() || undefined;
@@ -128,12 +131,16 @@
 	);
 </script>
 
-<div class="page narrow">
-	<div class="card">
-		<div class="head">
+<div class="entry">
+	<div class="art">
+		<div class="words">
 			<h1 id="door-title">{title}</h1>
-			<p class="sub">{lead}</p>
+			<p class="lead">{lead}</p>
 		</div>
+		<div class="stage"><Stage ears={mode === 'signin' ? [0, 2] : [1, 16]} /></div>
+	</div>
+	<div class="main">
+	<div class="box">
 
 		{#if mode === 'setup' && c && !c.setup_here}
 			<p class="callout warn"><span class="warn-text">{m.door_setup_far()}</span></p>
@@ -191,11 +198,9 @@
 				{/if}
 				{#if mode === 'setup'}<p class="hint">{m.door_setup_rabbits()}</p>{/if}
 				{#if error}<p class="form-error" role="alert">{error}</p>{/if}
-				<div class="actions">
-					<button class="btn primary big" disabled={busy}><Icon name={password ? 'check' : 'key'} busy={busy} />{go}</button>
-				</div>
+				<button class="btn primary big go" disabled={busy}><Icon name={password ? 'check' : 'key'} busy={busy} />{go}</button>
 				{#if w.passkey && w.password}
-					<button type="button" class="link-btn quiet" onclick={() => (usePassword = !usePassword)}>{usePassword ? m.door_use_passkey() : m.door_use_password()}</button>
+					<button type="button" class="link-btn quiet other" onclick={() => (usePassword = !usePassword)}>{usePassword ? m.door_use_passkey() : m.door_use_password()}</button>
 				{/if}
 			</form>
 		{/if}
@@ -239,5 +244,39 @@
 			<p class="hint more">{m.door_have_account()} <button class="link-btn" onclick={() => ((mode = 'signin'), (error = ''))}>{m.door_signin_go()}</button></p>
 		{/if}
 	</div>
+	</div>
 </div>
 
+<style>
+	/* the whole page under the header, no margin of its own: the violet goes to the edges */
+	.entry { display: grid; min-height: calc(100dvh - var(--header-h)); grid-template-rows: auto 1fr; }
+	.entry :global(p) { margin: 0; }
+
+	/* ── where one is, on the brand's violet (the same in both themes) ── */
+	.art { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--s-4); background: var(--brand); color: var(--on-brand); padding: var(--s-5) var(--page-margin) 0; overflow: hidden; }
+	.words { display: grid; gap: var(--s-2); padding-bottom: var(--s-5); }
+	.art h1 { font: 500 clamp(1.875rem, 1.3rem + 2.6vw, 3.25rem) / 1.06 var(--font-display); letter-spacing: -0.02em; text-wrap: balance; }
+	.lead { font-size: 1.0625rem; line-height: 1.55; color: var(--raw-violet-wash); max-width: 26rem; text-wrap: pretty; }
+	.stage { width: 8.5rem; }
+
+	/* ── the way in, on the ground ── */
+	.main { display: grid; justify-items: center; align-content: start; padding: var(--s-6) var(--page-margin) var(--s-7); }
+	.box { width: 100%; max-width: 25rem; display: grid; gap: var(--s-5); }
+	.form { display: grid; gap: var(--s-4); }
+	.form .field input { width: 100%; }
+	.form.inset { padding: var(--s-4); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-l); }
+	.go { width: 100%; min-height: 52px; font-size: 1.0625rem; }
+	.other { justify-self: center; min-height: var(--control-h-xs); }
+	.more { display: grid; gap: var(--s-3); padding-top: var(--s-5); border-top: 1px solid var(--line); }
+	.more > .hint { font: var(--t-body); }
+	.actions { justify-content: flex-end; }
+
+	@media (min-width: 840px) {
+		.entry { grid-template-rows: none; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); }
+		.art { grid-template-columns: none; grid-template-rows: 1fr auto; align-items: stretch; padding: var(--s-7) var(--s-7) 0; }
+		.words { align-content: center; gap: var(--s-4); padding-bottom: var(--s-6); }
+		.lead { font-size: 1.125rem; }
+		.stage { width: min(100%, 30rem); justify-self: center; }
+		.main { align-content: center; padding-block: var(--s-7); }
+	}
+</style>

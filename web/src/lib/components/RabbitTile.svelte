@@ -7,7 +7,7 @@
 	import { api, needsPairing, type Firmware, type Rabbit, type Sound } from '#lib/api.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { ago, bytes, duration } from '#lib/i18n.svelte.ts';
-	import { AWAKE_S, earPose, earTurn, ears as parseEars, mac as formatMac } from '#lib/format.ts';
+	import { isAwake, earPose, earTurn, ears as parseEars, mac as formatMac } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import Claim from './Claim.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
@@ -31,7 +31,7 @@
 	const sounds = $derived(shelf.map((x) => x.path));
 
 	const name = $derived(rabbit.name ?? m.rabbit_unnamed());
-	const awake = $derived(rabbit.pulse_s !== null && rabbit.pulse_s <= AWAKE_S);
+	const awake = $derived(isAwake(rabbit));
 	// what the rabbit reports, then the same counted from where each ear is up (once told):
 	// everything shown and asked below speaks the second, 0 being up for both
 	const reported = $derived(parseEars(rabbit.ears));
@@ -58,7 +58,9 @@
 			{ icon: 'music', label: m.fact_audio(), value: audio(rabbit.audio) },
 			{ icon: 'sparkles', label: m.fact_choreo(), value: audio(rabbit.choreo) },
 			{ icon: 'refresh-cw', label: m.fact_boot(), value: rabbit.boot_s === null ? null : ago(rabbit.boot_s) }
-		] satisfies { icon: IconName; label: string; value: string | null }[]
+		]
+			// only what this rabbit says: over a line alone (no status page to ask) most stay unsaid
+			.flatMap((f) => (f.value === null ? [] : [{ icon: f.icon as IconName, label: f.label, value: f.value }]))
 	);
 
 	// ── gestures ──
@@ -266,16 +268,16 @@
 		</div>
 	{/if}
 
-	<dl class="facts">
-		{#each facts as f (f.label)}
-			<div class="fact">
-				<dt><Icon name={f.icon} size={16} />{f.label}</dt>
-				<dd>{f.value ?? m.fact_unknown()}</dd>
-			</div>
-		{/each}
-	</dl>
-
-	<Partner {rabbit} {owner} {name} sounds={shelf} />
+	{#if facts.length}
+		<dl class="facts">
+			{#each facts as f (f.label)}
+				<div class="fact">
+					<dt><Icon name={f.icon} size={16} />{f.label}</dt>
+					<dd>{f.value}</dd>
+				</div>
+			{/each}
+		</dl>
+	{/if}
 
 	<div class="gestures">
 			{#each quick as q (q.key)}
@@ -298,6 +300,8 @@
 		</div>
 
 		<Accordion.Root type="multiple" class="more">
+			<Partner {rabbit} {owner} {name} sounds={shelf} />
+
 			<Accordion.Item value="dance" class="more-item">
 				<Accordion.Header level={4}>
 					<Accordion.Trigger class="more-trigger"><Icon name="music" />{m.section_dance()}<Icon name="chevron-down" class="chev" /></Accordion.Trigger>

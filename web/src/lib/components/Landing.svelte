@@ -12,9 +12,9 @@
 	import { route, type Page } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
 	import Icon from './Icon.svelte';
-	import RabbitAvatar from './RabbitAvatar.svelte';
 	import Scene, { type SceneName } from './Scene.svelte';
 	import Signature from './Signature.svelte';
+	import Stage from './Stage.svelte';
 
 	const CLAPIER = 'https://github.com/synthe-se/clapier';
 	const LAPIN = 'https://github.com/uplg/nabgcc';
@@ -23,6 +23,8 @@
 	const THREATS = `${LAPIN}/blob/modern/docs/lapin-tls-audit.md`;
 	const VIOLET = 'https://code.google.com/archive/p/nabaztag-source-code/';
 	const NABGCC = 'https://github.com/RedoXyde/nabgcc';
+	// our fixes there, by their author's name
+	const WPA2 = `${NABGCC}/commits/wpa2`;
 
 	const c = $derived(who.clapier);
 	const signedIn = $derived(who.state === 'signed_in');
@@ -118,17 +120,7 @@
 				{/if}
 			</div>
 			<!-- the brand mark, large: the rabbit at the door of its burrow, on the band's floor -->
-			<div class="stage" aria-hidden="true">
-				<svg class="burrow" viewBox="-12 0 72 44" focusable="false">
-					<path class="ring r3" d="M-11 44V36a35 35 0 0 1 70 0v8" />
-					<path class="ring r2" d="M-5 44V36a29 29 0 0 1 58 0v8" />
-					<path class="ring r1" d="M1 44V36a23 23 0 0 1 46 0v8" />
-					<path class="door" d="M7 44V36a17 17 0 0 1 34 0v8Z" />
-				</svg>
-				<div class="rabbit">
-					<RabbitAvatar ears={POSES[pose]} awake size={240} />
-				</div>
-			</div>
+			<div class="stage"><Stage ears={POSES[pose]} /></div>
 		</div>
 	</section>
 
@@ -230,6 +222,10 @@
 					<dt>{m.landing_rescue_title()}</dt>
 					<dd>{m.landing_rescue_body()}</dd>
 				</div>
+				<div class="wide">
+					<dt>{m.landing_wifi_title()}</dt>
+					<dd>{m.landing_wifi_body()} <a href={WPA2}>{m.landing_thanks_wpa2()}</a></dd>
+				</div>
 			</dl>
 			<p class="audit">{m.landing_audit()} <a href={THREATS}>{m.landing_threat_link()}</a></p>
 			<ul class="repos">
@@ -258,6 +254,7 @@
 			<ul class="thanks-links">
 				<li><a href={VIOLET}>{m.landing_violet_sources()}</a></li>
 				<li><a href={NABGCC}>RedoXyde/nabgcc</a></li>
+				<li><a href={WPA2}>{m.landing_thanks_wpa2()}</a></li>
 			</ul>
 		</div>
 	</section>
@@ -316,22 +313,7 @@
 	/* the accent is the band itself: focus shows in the band's light */
 	.hero :focus-visible { outline-color: var(--raw-cloud); }
 
-	/* the stage: 72 × 44 of the mark's units, the rabbit's 48 in the middle, its last 4 below
-	   the floor (the band's edge), so it stands at its door as in the mark */
-	.stage { position: relative; justify-self: center; width: min(100%, 26rem); aspect-ratio: 72 / 44; overflow: hidden; }
-	.burrow { position: absolute; inset: 0; width: 100%; height: 100%; }
-	.door { fill: #3b2789; }
-	.ring { fill: none; stroke: var(--raw-cloud); stroke-width: 1px; vector-effect: non-scaling-stroke; opacity: 0.14; }
-	.r2 { opacity: 0.1; }
-	.r3 { opacity: 0.06; }
-	/* the burrow's rings breathe outwards, as its lights do */
-	.ring { animation: ring 4.8s ease-in-out infinite; }
-	.r2 { animation-delay: 0.5s; }
-	.r3 { animation-delay: 1s; }
-	@keyframes ring { 40% { opacity: 0.3; } }
-	.rabbit { position: absolute; top: 0; left: calc(100% / 6); width: calc(200% / 3); }
-	.rabbit :global(svg) { width: 100%; height: auto; }
-	.rabbit :global(.ear) { transition-duration: 0.9s; }
+	.stage { justify-self: center; width: min(100%, 26rem); }
 
 	@media (min-width: 840px) {
 		.hero-inner { grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr); gap: var(--s-6); padding-top: var(--band-y); }
@@ -344,11 +326,29 @@
 	.band .wrap { display: grid; gap: var(--s-6); }
 	.band.raised { background: var(--ground-raised); }
 
-	.steps { display: grid; gap: var(--s-6); }
-	.steps li { display: grid; gap: var(--s-2); align-content: start; padding-top: var(--s-4); border-top: 2px solid var(--accent); }
-	.num { font: 500 2.5rem/1 var(--font-display); color: var(--accent); margin-bottom: var(--s-2); }
+	/* a path of three stations: each number in its disc, a dotted line to the next (down the
+	   side on a phone, across from a tablet up) */
+	.steps { --disc: 3.5rem; display: grid; gap: var(--s-6); }
+	.steps li { position: relative; display: grid; grid-template-columns: var(--disc) minmax(0, 1fr); gap: var(--s-1) var(--s-4); align-content: start; }
+	.num {
+		grid-row: 1 / span 2; display: grid; place-items: center; width: var(--disc); height: var(--disc); border-radius: var(--radius-pill);
+		background: var(--accent-wash); color: var(--accent); font: 500 1.625rem/1 var(--font-display); font-variant-numeric: lining-nums;
+	}
+	.steps h3 { align-self: end; }
+	.steps li:not(:last-child)::before {
+		content: ''; position: absolute; left: calc(var(--disc) / 2); top: calc(var(--disc) + var(--s-2)); bottom: calc(-1 * var(--s-6) + var(--s-2));
+		border-left: 2px dotted var(--accent-soft);
+	}
 	.steps p, .feature p, .point p { color: var(--ink-muted); }
-	@media (min-width: 840px) { .steps { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+	@media (min-width: 840px) {
+		.steps { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+		.steps li { grid-template-columns: none; gap: var(--s-2); }
+		.num { grid-row: auto; margin-bottom: var(--s-3); }
+		.steps li:not(:last-child)::before {
+			left: calc(var(--disc) + var(--s-3)); right: calc(-1 * var(--s-6) + var(--s-3)); top: calc(var(--disc) / 2); bottom: auto;
+			border-left: 0; border-top: 2px dotted var(--accent-soft);
+		}
+	}
 
 	.grid { display: grid; gap: var(--s-4); }
 	@media (min-width: 600px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-5); } }
@@ -380,6 +380,7 @@
 	.facts { display: grid; gap: var(--s-5); margin: 0; }
 	@media (min-width: 840px) { .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-6); } }
 	.facts div { display: grid; gap: var(--s-2); align-content: start; padding-left: var(--s-4); border-left: 2px solid var(--raw-violet-dim); }
+	@media (min-width: 840px) { .facts .wide { grid-column: 1 / -1; } .facts .wide dd { max-width: 46rem; } }
 	.facts dt { font: var(--t-group); color: #fff; }
 	.facts dd { margin: 0; color: var(--raw-muted-dark); }
 	.audit { color: var(--raw-muted-dark); }
