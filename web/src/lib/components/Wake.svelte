@@ -14,7 +14,7 @@
 	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
-	import { newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
+	import { claimField, newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
 	import Claim from './Claim.svelte';
 	import Icon from './Icon.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
@@ -120,8 +120,19 @@
 		}
 	}
 
-	// the rabbits known when the flow begins: the person's, and those waiting nearby
-	const begin = () => wake.go({ type: 'begin', known: [...(live.status?.rabbits ?? []), ...(live.status?.nearby ?? [])].map((r) => r.mac) });
+	// the rabbits known when the flow begins: the person's, and those waiting nearby; and the
+	// claim token the rabbit will be given, asked while the phone is still at home
+	let beginning = $state(false);
+	async function begin() {
+		beginning = true;
+		try {
+			await wake.begin([...(live.status?.rabbits ?? []), ...(live.status?.nearby ?? [])].map((r) => r.mac));
+		} catch (e) {
+			ui.fail(e);
+		} finally {
+			beginning = false;
+		}
+	}
 	const ready = $derived(wake.carry === 'ready' && serverOk(s.server) && !editing);
 
 	// ── steps 3 to 5 by forms sent from a new tab, for browsers that keep the page from the rabbit ──
@@ -146,7 +157,10 @@
 	let security = $state<Security>(wake.s.security);
 	let showKey = $state(false);
 	let wifiTried = $state(false);
-	const problems = $derived(wifiProblems(ssid, key, security, s.server));
+	// the field the rabbit is given: the server's, with the claim token in it when there is one
+	// (an address edited here must still leave it room)
+	const field = $derived(s.claim ? claimField(s.server, s.claim) : s.server);
+	const problems = $derived(wifiProblems(ssid, key, security, field ?? ''));
 	const PROBLEM: Record<WifiProblem, () => string> = {
 		ssid_empty: m.wake_err_ssid_empty,
 		ssid_long: m.wake_err_ssid_long,
@@ -181,7 +195,7 @@
 		void wake.sendWifi(ssid, key, security);
 	}
 	// the form a new tab sends: exactly the fields the direct road sends
-	const hidden = $derived(setupFields(ssid, key, security, s.server).filter(([k]) => !['k', 'n'].includes(k)));
+	const hidden = $derived(setupFields(ssid, key, security, field ?? s.server).filter(([k]) => !['k', 'n'].includes(k)));
 
 	// ── step 6: the rabbit at home ──
 	let now = $state(Date.now());
@@ -192,9 +206,21 @@
 	});
 	$effect(() => {
 		if (s.step !== 'welcome' || s.rabbit || !live.status) return;
+		// with a token, the rabbit is the one that called with it, and nothing else says so
+		if (s.claim) return;
 		const mac = newcomer([...live.status.rabbits, ...live.status.nearby], s.known, s.sentAt, Date.now());
 		if (mac) wake.go({ type: 'met', mac });
 	});
+	// the token's rabbit: claimed on its line the moment it calls
+	$effect(() => {
+		if (s.step !== 'welcome' || s.rabbit || !s.claim) return;
+		void wake.checkClaim();
+		const tick = setInterval(() => {
+			void wake.checkClaim().then(() => (wake.s.rabbit ? live.refresh() : undefined));
+		}, 3000);
+		return () => clearInterval(tick);
+	});
+	const claimSaid = $derived(s.claim && !s.rabbit ? wake.claimState?.state : undefined);
 	const met = $derived(s.rabbit ? live.status?.rabbits.find((r) => r.mac === s.rabbit) : undefined);
 	// the rabbit met, still nobody's: it is claimed here first
 	const unclaimed = $derived(s.rabbit && !met ? live.status?.nearby.find((r) => r.mac === s.rabbit) : undefined);
@@ -341,7 +367,7 @@
 						{/if}
 						<p class="hint">{m.wake_prepare_note()}</p>
 						<div class="actions">
-							<button class="btn primary big" disabled={!ready} onclick={begin}>{m.wake_prepare_go()}</button>
+							<button class="btn primary big" disabled={!ready || beginning} onclick={begin}>{#if beginning}<Icon name="loader-circle" busy />{/if}{m.wake_prepare_go()}</button>
 						</div>
 					</div>
 				{:else if now && step === 'setup'}
@@ -594,9 +620,21 @@
 							<Claim mac={unclaimed.mac} button={unclaimed.button} onclaimed={() => {}} />
 						{:else}
 							<p>{m.wake_welcome_back()}</p>
-							<p class="status" role="status">
-								<Icon name="loader-circle" busy />{home ? m.wake_welcome_waiting() : m.wake_welcome_waiting_home()}
-							</p>
+							{#if claimSaid === 'taken'}
+								<p class="banner warn" role="alert"><Icon name="circle-alert" /><span>{m.wake_claim_taken()}</span></p>
+							{:else if claimSaid === 'expired'}
+								<div class="banner warn" role="alert">
+									<Icon name="circle-alert" />
+									<p>{m.wake_claim_expired()}</p>
+									<button class="btn" onclick={() => wake.again()}>{m.wake_welcome_redo()}</button>
+								</div>
+							{:else if claimSaid === 'press'}
+								<p class="status" role="status"><Icon name="hand" />{m.wake_claim_press()}</p>
+							{:else}
+								<p class="status" role="status">
+									<Icon name="loader-circle" busy />{claimSaid === 'booted' ? m.wake_claim_booted() : home ? m.wake_welcome_waiting() : m.wake_welcome_waiting_home()}
+								</p>
+							{/if}
 							{#if s.sentAt}<p class="hint clock">{m.wake_welcome_clock({ elapsed: duration(waited) })}</p>{/if}
 							{#if waited > 240}
 								<div class="inset">

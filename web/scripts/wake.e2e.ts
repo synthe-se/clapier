@@ -8,19 +8,23 @@
 // it answers /u.htm, takes a POST to /c and checks the -violet- frame inside is lapin whole,
 // then goes away (it took it) or answers a page (it refused, with `refuse`); it comes back in
 // setup mode, takes /b.htm, says "Saved" and goes away; then it calls clapier as a rabbit
-// would (bc.jsp with its MAC, a pulse, a control port that answers). The test checks what the
-// rabbit was sent, and what the page showed at each step (screenshots beside the script's
-// output directory, WAKE_SHOTS, if set).
+// would, under the server field it was given (bc.jsp with its MAC, its line as garenne opens
+// it, a pulse, a control port that answers). The test checks what the rabbit was sent, and what
+// the page showed at each step (screenshots beside the script's output directory, WAKE_SHOTS,
+// if set).
 //
 // The person first makes the burrow's first account with a passkey (Chrome's virtual
-// authenticator stands in for the phone's), keeps their recovery codes, and at the last step
-// claims the rabbit by the colours its lights show (read from what the stand-in was told).
-// At the end they sign out and back in with the same passkey.
+// authenticator stands in for the phone's), keeps their recovery codes, and the page asks a
+// claim token at the first step: the field the rabbit is given carries it, and the rabbit that
+// calls its line with it is claimed for her, its key handed over that line (docs/accounts.md,
+// "Proof of presence"). At the end they sign out and back in with the same passkey.
 
 import { mkdtempSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createHash } from 'node:crypto';
 import { createSocket } from 'node:dgram';
+import { connect } from 'node:net';
 import type { Socket } from 'bun';
 
 const [binaryArg, simArg, mode] = Bun.argv.slice(2);
@@ -134,11 +138,65 @@ function down(backAfter: number, home = false) {
 	}, 50);
 }
 
-// at home: it asks clapier for its bytecode, pulses, and answers its control port
+// at home: it asks clapier for its bytecode and opens its line, both under the server field it
+// was given (the boot appends /bc.jsp to it, garenne /line when it carries a claim token), pulses,
+// and answers its control port
 const ctl = createSocket('udp4');
 const ctlHeard: string[] = [];
+const lineHeard: string[] = [];
+let keyed = false;
+function frame(type: number, seq: number, refn: number, body: Buffer): Buffer {
+	const h = Buffer.alloc(8);
+	h.writeUInt8(type, 0);
+	h.writeUInt8(0, 1);
+	h.writeUInt16BE(body.length, 2);
+	h.writeUInt16BE(seq, 4);
+	h.writeUInt16BE(refn, 6);
+	return Buffer.concat([h, body]);
+}
+function openLine(path: string) {
+	const sock = connect(CLAPIER, '127.0.0.1');
+	let buf = Buffer.alloc(0);
+	let upgraded = false;
+	let seq = 0;
+	const say = (type: number, refn: number, body: string | Buffer) => sock.write(frame(type, ++seq, refn, Buffer.from(body)));
+	sock.on('connect', () =>
+		sock.write(`GET ${path}?m=${MAC}&v=0.16.0&n=0011223344556677&k=0 HTTP/1.1\r\nHost: 192.168.1.10\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n`)
+	);
+	sock.on('error', () => {});
+	sock.on('data', (chunk) => {
+		buf = Buffer.concat([buf, chunk]);
+		if (!upgraded) {
+			const end = buf.indexOf('\r\n\r\n');
+			if (end < 0) return;
+			upgraded = buf.subarray(0, 12).toString() === 'HTTP/1.1 101';
+			buf = buf.subarray(end + 4);
+			if (!upgraded) return sock.destroy();
+		}
+		while (buf.length >= 8 && buf.length >= 8 + buf.readUInt16BE(2)) {
+			const [type, len, fseq] = [buf.readUInt8(0), buf.readUInt16BE(2), buf.readUInt16BE(4)];
+			const body = buf.subarray(8, 8 + len);
+			buf = buf.subarray(8 + len);
+			if (type === 1) say(2, 0, 'garenne 0.16.0'); // WELCOME: our HELLO
+			else if (type === 3) {
+				// an ORDER: done, as garenne answers
+				lineHeard.push(body.toString());
+				say(4, fseq, 'ok');
+			} else if (type === 9) {
+				// its KEY: kept, said so
+				const id = createHash('sha256').update(body).digest('hex').slice(0, 8);
+				lineHeard.push(`key ${id}`);
+				keyed = true;
+				say(4, fseq, `ok key ${id}`);
+			}
+		}
+	});
+}
 async function callHome() {
-	await fetch(`http://127.0.0.1:${CLAPIER}/vl/bc.jsp?v=0.0.0.13&m=${MAC}&b=lapin0.1`).catch(() => {});
+	const field = setup?.get('a') ?? '';
+	const path = field.slice(field.indexOf('/'));
+	await fetch(`http://127.0.0.1:${CLAPIER}${path}/bc.jsp?v=0.0.0.13&m=${MAC}&b=lapin0.1`).catch(() => {});
+	openLine(`${path}/line`);
 	const pulse = createSocket('udp4');
 	const beat = () => pulse.send(`garenne 0.15.0 up=3s link=1 mac=${MAC}`, PULSE, '127.0.0.1');
 	beat();
@@ -278,31 +336,15 @@ try {
 		expect(q?.get('k') === 'Maison Lapin', 'the rabbit got the Wi-Fi name');
 		expect(q?.get('n') === 'carotte+42&=', 'the rabbit got the password, whole');
 		expect(q?.get('m') === '64', 'WPA2 / WPA3 (m=64)');
-		expect(q?.get('a') === `192.168.1.10:${CLAPIER}/vl`, 'the server, filled in by the page');
+		const field = q?.get('a') ?? '';
+		expect(new RegExp(`^192\\.168\\.1\\.10:${CLAPIER}/vl/c/[a-z2-7]{14}$`).test(field), `the server, with a claim token in it, filled in by the page (${field})`);
+		expect(field.length <= 39, 'in the 39 characters the setup page keeps');
 		expect(q?.get('z') === '1', 'save and start (z=1)');
 		await shot('waiting');
-		await waitFor(async () => (await text()).includes('Make it yours'), 30_000, 'the new rabbit met');
-		expect(true, 'step 6 meets the rabbit this flow brought in, nobody’s yet');
-		await shot('claim');
-		// the person reads its lights: what the stand-in was told, left to right as one faces it
-		const NAMES: Record<string, string> = { ff0000: 'Red', '00ff00': 'Green', '0000ff': 'Blue', ffcc00: 'Yellow', ff00ff: 'Pink', ffffff: 'White' };
-		const lights = () =>
-			['3', '2', '1'].map((n) => {
-				const line = [...ctlHeard].reverse().find((l) => l.startsWith(`grn1 led ${n} `) && !l.endsWith('000000'))!;
-				return NAMES[line.split(' ').pop()!];
-			});
-		const pick = (names: string[]) =>
-			js(`(() => { const sets = [...document.querySelectorAll('.step.now fieldset.place')]; ${JSON.stringify(names)}.forEach((n, i) => [...sets[i].querySelectorAll('label')].find(l => l.innerText.trim() === n).querySelector('input').click()); })()`);
-		expect(await click('Read its colours'), 'step 6: claim it by its colours');
-		await waitFor(async () => (await text()).includes('Its colours, 1 of 2'), 8000, 'first round');
-		await shot('colours');
-		await pick(lights());
-		expect(await click('Next'), 'the first three colours');
-		await waitFor(async () => (await text()).includes('Its colours, 2 of 2'), 8000, 'second round');
-		await pick(lights());
-		expect(await click('These are its colours'), 'the last three colours');
-		await waitFor(async () => (await text()).includes('Ask it for a sign'), 10_000, 'claimed');
-		expect(ctlHeard.some((c) => c === 'grn1 led 1 000000'), 'the lights went out');
+		await waitFor(async () => (await text()).includes('Ask it for a sign'), 30_000, 'the new rabbit met');
+		expect(true, 'step 6 meets the rabbit that called with the token, claimed for her');
+		expect(keyed, 'its key came over the line it called with the token');
+		expect(lineHeard.every((o) => !o.startsWith('led ')), 'no lights to read, no button to press');
 		await js(`(() => { const el = document.getElementById('wake-name'); el.value = 'Garen'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 		expect(await click('Keep'), 'step 6: name it');
 		await waitFor(async () => (await text()).includes('Garen is home'), 8000, 'named');

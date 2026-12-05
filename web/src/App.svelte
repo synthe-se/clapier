@@ -19,6 +19,7 @@
 	import Journal from '#lib/components/Journal.svelte';
 	import Linked from '#lib/components/Linked.svelte';
 	import Nearby from '#lib/components/Nearby.svelte';
+	import ClaimByHand from '#lib/components/ClaimByHand.svelte';
 	import RabbitTile from '#lib/components/RabbitTile.svelte';
 	import Recovering from '#lib/components/Recovering.svelte';
 	import Toasts from '#lib/components/Toasts.svelte';
@@ -121,6 +122,7 @@
 							{/if}
 						</section>
 						{#if s.nearby.length}<Nearby rabbits={s.nearby} />{/if}
+						<ClaimByHand />
 					</div>
 
 					<section aria-labelledby="journal-title" class="section journal">

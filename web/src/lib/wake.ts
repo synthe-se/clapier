@@ -55,6 +55,12 @@ export interface State {
 	security: Security;
 	/** The new rabbit, once the burrow heard it. */
 	rabbit: string | null;
+	/**
+	 * The claim token asked at the first step (`POST /api/claim/token`): it rides in the server
+	 * field the rabbit is given, and the rabbit that calls with it is the person's. Null where
+	 * none was given (a clapier at home whose field has no room for it).
+	 */
+	claim: string | null;
 }
 
 export const fresh = (road: Road = 'direct'): State => ({
@@ -70,13 +76,14 @@ export const fresh = (road: Road = 'direct'): State => ({
 	sentAt: null,
 	ssid: '',
 	security: 'wpa2',
-	rabbit: null
+	rabbit: null,
+	claim: null
 });
 
 export type Event =
 	| { type: 'carried'; image: Image }
 	| { type: 'server'; server: string }
-	| { type: 'begin'; known: string[] }
+	| { type: 'begin'; known: string[]; claim?: string | null }
 	| { type: 'next' }
 	| { type: 'back' }
 	| { type: 'road'; road: Road }
@@ -107,7 +114,7 @@ export function next(s: State, e: Event): State {
 		case 'begin':
 			// the image is in the page and the address is one a rabbit can use: off we go
 			if (s.step !== 'prepare' || !s.image || !serverOk(s.server)) return s;
-			return { ...s, step: 'setup', known: e.known, probe: 'idle' };
+			return { ...s, step: 'setup', known: e.known, probe: 'idle', claim: e.claim ?? null };
 		case 'next':
 			if (s.step === 'setup') return { ...s, step: 'join', probe: 'idle' };
 			if (s.step === 'flash' && s.flash === 'done') return { ...s, step: 'wifi', wifi: 'waiting', probe: 'idle' };
@@ -169,6 +176,7 @@ export function next(s: State, e: Event): State {
 		case 'met':
 			return s.step === 'welcome' ? { ...s, rabbit: e.mac } : s;
 		case 'again':
+			// a new rabbit, a new token: the last one served the last rabbit
 			return { ...fresh(s.road), server: s.server, image: s.image };
 	}
 }
@@ -182,6 +190,7 @@ export function resume(raw: unknown): State | null {
 	const s = { ...fresh(), ...(raw as Partial<State>) } as State;
 	if (!STEPS.includes(s.step) || !(s.security in SECURITY) || (s.road !== 'direct' && s.road !== 'form')) return null;
 	if (!Array.isArray(s.known) || !s.known.every((k) => typeof k === 'string')) s.known = [];
+	if (typeof s.claim !== 'string') s.claim = null;
 	if (s.probe === 'looking') s.probe = 'idle';
 	if (s.flash === 'sending' || s.flash === 'checking') s.flash = 'interrupted';
 	if (s.wifi === 'sending') s.wifi = 'form';
@@ -210,13 +219,52 @@ export function road(protocol: string, chromium: boolean): Road {
 	return protocol === 'http:' || chromium ? 'direct' : 'form';
 }
 
-/** `IP[:PORT][/PATH]` in 40 characters, as the rabbit's config sector keeps it (and as garenne, without DNS, reads it). */
+/**
+ * The server field as the rabbit's setup page keeps it: lapin's boot writes at most 39
+ * characters of it, then its end (`confSetstr CONF_SERVERURL val 40`, mtl/boot/boot.0.0.0.13.mtl).
+ * A 40th character would be cut off, and the rabbit would call an address nobody gave it.
+ */
+export const FIELD_MAX = 39;
+
+/** A host name the rabbit resolves (garenne/net/dns.mtl): DNS labels, not all digits, not `.local`. */
+function hostNameOk(host: string): boolean {
+	return (
+		host.length <= 253 &&
+		host.split('.').every((l) => /^[A-Za-z0-9_-]{1,63}$/.test(l)) &&
+		!/^[\d.]+$/.test(host) &&
+		!/\.local$/i.test(host) &&
+		host.toLowerCase() !== 'localhost'
+	);
+}
+
+/** `HOST[:PORT][/PATH]` in 39 characters, HOST a dotted IPv4 or a name: what the rabbit's setup page keeps, and garenne reads. */
 export function serverOk(server: string): boolean {
-	const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?::(\d{1,5}))?(\/[\x21-\x7e]*)?$/.exec(server);
-	if (!m || server.length > 40) return false;
-	const octets = m.slice(1, 5).map(Number);
-	const port = m[5] === undefined ? 80 : Number(m[5]);
-	return octets.every((o) => o <= 255) && octets.some((o) => o > 0) && port > 0 && port < 65536;
+	const m = /^([^:/]+)(?::(\d{1,5}))?(\/[\x21-\x7e]*)?$/.exec(server);
+	if (!m || server.length > FIELD_MAX) return false;
+	const port = m[2] === undefined ? 80 : Number(m[2]);
+	if (!(port > 0 && port < 65536)) return false;
+	const quad = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(m[1]);
+	if (quad) {
+		const octets = quad.slice(1, 5).map(Number);
+		return octets.every((o) => o <= 255) && octets.some((o) => o > 0);
+	}
+	return hostNameOk(m[1]);
+}
+
+/**
+ * The server field carrying a claim token: `HOST[:PORT]/vl/c/TOKEN`, the rabbit then fetches and
+ * calls under it (crates/clapier/src/claim_token.rs). Null when the field is not one rabbits ask
+ * under `/vl`, or the token leaves it past the setup page's 39 characters.
+ */
+export function claimField(server: string, token: string): string | null {
+	const base = server.replace(/\/+$/, '');
+	const field = `${base}/c/${token}`;
+	return base.endsWith('/vl') && serverOk(field) ? field : null;
+}
+
+/** The field the rabbit is given at step 5: the claim's when there is one, else the server's. */
+export function fieldOf(s: Pick<State, 'server' | 'claim'>): string {
+	return (s.claim && claimField(s.server, s.claim)) || s.server;
 }
 
 /** What the person typed as a server, made a server field: `192.168.1.10:8080` → `192.168.1.10:8080/vl`. */

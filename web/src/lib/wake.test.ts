@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+	claimField,
 	decodeSim,
+	fieldOf,
+	FIELD_MAX,
 	flashOutcome,
 	fresh,
 	isSim,
@@ -204,17 +207,51 @@ describe('the setup form', () => {
 });
 
 describe('the server field', () => {
-	it('is a dotted address a rabbit without DNS can use, in 40 characters', () => {
+	it('is an address the rabbit can use, a dotted one or a name, in 39 characters', () => {
 		expect(serverOk('192.168.1.10/vl')).toBe(true);
 		expect(serverOk('192.168.1.10:8080/vl')).toBe(true);
 		expect(serverOk('192.168.1.10')).toBe(true);
+		expect(serverOk('clapier.synthe.se/vl')).toBe(true);
+		expect(serverOk('clapier.example.org:8080/vl')).toBe(true);
 		expect(serverOk('clapier.local/vl')).toBe(false);
+		expect(serverOk('localhost/vl')).toBe(false);
+		expect(serverOk('1.2.3/vl')).toBe(false);
+		expect(serverOk('clap!er/vl')).toBe(false);
 		expect(serverOk('0.0.0.0/vl')).toBe(false);
 		expect(serverOk('192.168.1.256/vl')).toBe(false);
 		expect(serverOk('192.168.1.10:0/vl')).toBe(false);
 		expect(serverOk('192.168.1.10:70000/vl')).toBe(false);
 		expect(serverOk(`192.168.1.10/${'v'.repeat(30)}`)).toBe(false);
 		expect(serverOk('192.168.1.10/v l')).toBe(false);
+	});
+
+	it('stops at the 39 characters the setup page keeps', () => {
+		// lapin's boot writes 39 characters and its end: a 40th is cut off
+		expect(FIELD_MAX).toBe(39);
+		const at = (n: number) => `192.168.1.10/${'v'.repeat(n - '192.168.1.10/'.length)}`;
+		expect(at(39).length).toBe(39);
+		expect(serverOk(at(39))).toBe(true);
+		expect(serverOk(at(40))).toBe(false);
+		expect(wifiProblems('Maison', 'longenough', 'wpa2', at(40))).toEqual(['server']);
+	});
+
+	it('carries a claim token when it has room for it', () => {
+		const token = 'abcdefghijklmn';
+		expect(claimField('clapier.synthe.se/vl', token)).toBe('clapier.synthe.se/vl/c/abcdefghijklmn');
+		expect(claimField('192.168.1.103:8080/vl/', token)).toBe('192.168.1.103:8080/vl/c/abcdefghijklmn');
+		// 25 characters and the token's 17 do not fit in 39
+		expect(claimField('255.255.255.255:65535/vl', token)).toBeNull();
+		expect(claimField('192.168.1.10', token)).toBeNull();
+		expect(fieldOf({ server: 'clapier.synthe.se/vl', claim: token })).toBe('clapier.synthe.se/vl/c/abcdefghijklmn');
+		expect(fieldOf({ server: 'clapier.synthe.se/vl', claim: null })).toBe('clapier.synthe.se/vl');
+		expect(fieldOf({ server: '255.255.255.255:65535/vl', claim: token })).toBe('255.255.255.255:65535/vl');
+	});
+
+	it('keeps the token the flow began with, and a new rabbit gets a new one', () => {
+		const s = run(fresh(), { type: 'carried', image }, { type: 'server', server: 'clapier.synthe.se/vl' }, { type: 'begin', known: [], claim: 'abcdefghijklmn' });
+		expect(s.claim).toBe('abcdefghijklmn');
+		expect(fieldOf(s)).toBe('clapier.synthe.se/vl/c/abcdefghijklmn');
+		expect(next(s, { type: 'again' }).claim).toBeNull();
 	});
 
 	it('is made from what the person typed', () => {
