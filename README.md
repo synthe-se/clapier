@@ -17,6 +17,18 @@ updated over the network it already lives on. Pairs with
   <img src="docs/screenshot.png" alt="Clapier's web app: Garen, awake, the garenne and the firmware it runs, its state and its gestures">
 </picture>
 
+## No machine at home? The community clapier
+
+**[clapier.synthe.se](https://clapier.synthe.se)** is a clapier open to
+everyone, free, run by the people who write it: this same program, on a
+server in France. Make an account there, open **Wake a rabbit** on your
+phone, and your rabbit calls home to it from your Wi-Fi, inside TLS.
+Your rabbits are yours alone, and you can take everything away or
+delete it whenever you like ([what is kept](docs/privacy.md)).
+
+Running your own is just as good, and all of this page: the two are the
+same program.
+
 ## Install
 
 You need a Nabaztag:tag, a machine that stays on at home (a Raspberry
@@ -224,6 +236,10 @@ previous `garenne.bin` back and restart clapier.
 
 `garenne-ctl` speaks to a rabbit's control port (UDP 9998, LAN only);
 the web app sends the same verbs through clapier's gate.
+Your own programs can speak to it too, in a few lines of any language,
+whichever clapier the rabbit calls home to: **[Talk to your rabbit at
+home](docs/local.md)** shows how (orders, its state, its button and
+ears as events, a worked example).
 
 | Verb | |
 |---|---|

@@ -30,6 +30,8 @@
 	import { route } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
 
+	const LOCAL_DOC = 'https://github.com/synthe-se/clapier/blob/main/docs/local.md';
+
 	$effect(() => void who.refresh());
 	const signedIn = $derived(who.state === 'signed_in');
 	// in: the door's own address gives way to the burrow's
@@ -169,6 +171,9 @@
 								</div>
 							{/if}
 						</section>
+						{#if rabbits.length}
+							<p class="hint local"><Icon name="cpu" size={16} /><span>{m.local_doc_lead()} <a href={LOCAL_DOC}>{m.local_doc_link()}</a></span></p>
+						{/if}
 						{#if nearby.length && !nearbyFirst}<Nearby rabbits={nearby} />{/if}
 						<ClaimByHand />
 					</div>
@@ -219,6 +224,8 @@
 	.section { display: grid; gap: var(--s-3); min-width: 0; }
 	.main-col { display: grid; gap: var(--s-6); min-width: 0; }
 	.cols { display: grid; gap: var(--s-6); align-items: start; }
+	.local { display: flex; align-items: flex-start; gap: var(--s-2); }
+	.local :global(svg) { flex: none; margin-top: 2px; }
 	.empty { display: grid; gap: var(--s-2); justify-items: center; }
 	.empty .btn { min-height: var(--control-h); margin-top: var(--s-2); }
 	.empty-title { font: var(--t-group); color: var(--ink); margin-bottom: var(--s-2); }

@@ -27,6 +27,8 @@
 	"rabbits_empty": "Pas encore de lapin à toi",
 	"rabbits_empty_hint": "Réveille un lapin : étape par étape depuis ton téléphone, il reçoit son nouveau logiciel, ton Wi-Fi, et devient le tien.",
 	"rabbit_unnamed": "Lapin sans nom",
+	"local_doc_lead": "Ton lapin est sur ton Wi-Fi : quelques lignes de code suffisent pour lui apprendre de nouveaux tours.",
+	"local_doc_link": "Programmer ton lapin depuis chez toi",
 	"rabbit_awake": "Éveillé",
 	"rabbit_silent": "Silencieux, dernier signe {ago}",
 	"rabbit_booted": "Démarré {ago}",

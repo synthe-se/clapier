@@ -27,6 +27,8 @@
 	"rabbits_empty": "No rabbit of yours yet",
 	"rabbits_empty_hint": "Wake a rabbit: step by step from your phone, it gets its new firmware, your Wi-Fi, and becomes yours.",
 	"rabbit_unnamed": "Nameless rabbit",
+	"local_doc_lead": "Your rabbit is on your Wi-Fi: a few lines of code are enough to teach it new tricks.",
+	"local_doc_link": "Program your rabbit from home",
 	"rabbit_awake": "Awake",
 	"rabbit_silent": "Silent, last sign {ago}",
 	"rabbit_booted": "Booted {ago}",
