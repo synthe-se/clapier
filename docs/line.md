@@ -116,7 +116,10 @@ second.
 ## Names
 
 The settings' server may be a name (`clapier.example.org/vl`), as the
-boot always allowed. garenne asks the resolver the boot's DHCP lease
+boot always allowed. Its path may carry a claim token
+(`clapier.example.org/vl/c/<token>`): the boot fetches its bytecode
+under it, and garenne calls its line there too (`/vl/c/<token>/line`),
+everything else at `/vl/...` as always. garenne asks the resolver the boot's DHCP lease
 handed over, then the gateway if it is another machine; each three
 times, one, two then four seconds apart. Answers are kept for their TTL
 held between a minute and an hour. When no resolver answers, an expired
@@ -167,12 +170,14 @@ rabbit knows it talks to the server that gave it its key.
   the rabbit draws from a generator each call reseeds. A keyed call
   costs about eleven blocks (1.5 s) once, nine (1.2 s) after; the rabbit
   makes none while it speaks.
-- **When keys are given.** After a claim, on the line that proved it
-  (`claim` then `line::hand_key`). At home, also to an owned rabbit
-  that calls without its key (claimed while away, or taken over by the
-  first account): trust on first contact, right where a stranger cannot
-  call first. A hosted clapier (`--hosted`) gives keys after a claim
-  only.
+- **When keys are given.** After a claim, on the line that proved it,
+  by that line's id (`Hub::give_key_on`, `line::hand_key_on`): a line
+  that took over the MAC since gets nothing. At home, also to an owned
+  rabbit that calls without its key (claimed while away, or taken over by
+  the first account), only from a private address and only when no other
+  open line disputes its MAC (`line::first_contact_ok`). A hosted
+  clapier (`--hosted`) gives keys after a claim only, and claims there
+  are by token only (`docs/accounts.md`, "Proof of presence").
 - **A rabbit nobody owns** has no key: its line is open, as the LAN's
   control port always was. The accounts send it nothing but a claim's
   lights and the `claim` verb; it pulses, says its presses and events,
@@ -184,15 +189,19 @@ rabbit knows it talks to the server that gave it its key.
   on its head during a `claim`. clapier, on its side, sends an owned
   rabbit on a line its key did not open nothing but those. Letting a
   rabbit go first tells it, over its keyed line, to `unpair`.
-- **Proof of presence.** `claim NONCE`: the body lights blink, the
-  rabbit waits 45 s for a press on its head, then answers `claim
-  pressed`, followed when it holds a key by 16 bytes of
-  `HMAC-SHA256(K, "claim" ‖ MAC ‖ NONCE)`. A rabbit claimable has no key
-  on the server's side, so today the press stands on two things: it is
-  said by the line the rabbit opened, and the accounts require the
-  person near the rabbit (the same public address: the household's
-  router). Someone calling in the rabbit's name from elsewhere is not
-  near; someone on the same network is within the household's walls.
+- **Proof of presence.** A rabbit claimable has no key on the server's
+  side: nothing on its open line tells it from someone calling in its
+  name, and an address proves nothing on the internet (anyone may call
+  in a MAC's name from their own address, then sign in from it). The
+  proof is a **claim token** its own setup page was given, in its server
+  field: the rabbit calls `/vl/c/<token>/line`, and that line, by its
+  id, is the one claimed and handed the key (`docs/accounts.md`). At
+  home, a claim by the button also works: `claim NONCE` over the line
+  that was up when the claim began, the body lights blink, the rabbit
+  waits 45 s for a press on its head, then answers `claim pressed`
+  (followed, when it holds a key, by 16 bytes of
+  `HMAC-SHA256(K, "claim" ‖ MAC ‖ NONCE)`); the answer counts on that
+  line only, and a `button click` event counts for nothing.
 - **Its files.** A rabbit with its key adds to every fetch the ticket
   it gives (`&t=`, 16 bytes of `HMAC-SHA256(K, "clapier ticket")`).
   From outside a home network, clapier serves a household's files only
@@ -205,8 +214,8 @@ What an attacker can do, honestly:
 | Who | Can | Cannot |
 |---|---|---|
 | Anyone on the internet, off the path | call in a rabbit's name (its MAC is printed under it) | get a line in the name of a keyed rabbit, nor push it aside; inject into a line (the TCP sequence numbers are unguessable from afar); order a keyed rabbit |
-| Anyone, on the internet, knowing a rabbit's MAC | fetch the tribe's files and the rabbit's bytecode; hold an open line in the name of a rabbit nobody owns | claim it (they are not near the person); fetch its household's files (no ticket); take its key |
-| A passive observer on the path (the Wi-Fi, the ISP) | read everything: orders, statuses, events, the rabbit's MAC, its ticket, its sounds, and the key when it is handed over | forge a call or an order without having seen the key's handover |
+| Anyone, on the internet, knowing a rabbit's MAC | fetch the tribe's files and the rabbit's bytecode; hold an open line in the name of a rabbit nobody owns (two such lines make the MAC contested: logged, no claim by button or colours for 15 min); send it at most 4 frames a second | claim it (only a token proves presence, and it never left the household's phone and the rabbit's setup page); move its address while its line is up; speak for another MAC through a pulse; fetch its household's files (no ticket); take its key, or the key of a household re-pairing it |
+| A passive observer on the path (the Wi-Fi, the ISP) | read everything: orders, statuses, events, the rabbit's MAC, its ticket, its sounds, a live claim token in its path, and the key when it is handed over | forge a call or an order without having seen the key's handover |
 | An active attacker on the path | everything: the rabbit fetches its bytecode over plain HTTP at every start, so whoever can rewrite that fetch runs their own code on the rabbit; until then, drop or delay the line, and inject frames the rabbit does not check (pings, byes) | inject an order on a keyed line between two starts without the key |
 
 The last row is the real ceiling, and it is not the line's: it is the
@@ -228,12 +237,15 @@ From the interfaces, never by a gesture on the rabbit.
   line restricted to a claim, and its new key after a press.
 - **The rabbit's own setup page** (lapin, coming) will forget the key
   on the rabbit's side. A rabbit that calls without the key its
-  household holds: at home, it is given that key again at once; hosted,
-  its line is open and takes nothing but a claim, `/api/status` shows
-  its `line` as not keyed, and its household pairs it again by its
-  button (`POST /api/claim` with `proof: "button"` works for a
-  household's own rabbit whose line is up and not keyed): it blinks, a
-  press, and the key it already had is handed back.
+  household holds: at home, from the home network and its MAC not
+  contested, it is given that key again at once, or its household pairs
+  it again by its button (`POST /api/claim` with `proof: "button"` works
+  for a household's own rabbit whose line is up and not keyed: it
+  blinks, a press answers on that line, and the key it already had goes
+  back over that line). Hosted, its line is open and takes nothing but a
+  claim, `/api/status` shows its `line` as not keyed, and its household
+  pairs it again with a claim token (set up again through its setup
+  page): the line that calls with the token gets the key back.
 
 ## Its brain, kept current
 
@@ -347,9 +359,18 @@ path, the signature keeps the path from replacing the brain.
   a private network, and nothing else.
 - `line::StoreKeyring` reads the rabbits' keys from the accounts'
   store and never makes one; `Hub::give_key` hands one over a line.
-- `claim.rs`: a claim by the button sends `claim NONCE` over the line
-  and settles on the rabbit's answer, or on a press said as an event or
-  on the LAN's log channel; a settled claim hands the new key over.
+- `claim_token.rs`: a line that comes up with a live claim token in its
+  path (`Event::Up { via, id, .. }`) is claimed, the key handed over
+  that line by its id (`Hub::give_key_on`).
+- `claim.rs` (home only): a claim by the button sends `claim NONCE` over
+  the line that was up when it began (`Hub::order_on`, by id) and
+  settles on that line's answer only, or on a press heard on the LAN's
+  log channel from the rabbit's private address; a settled claim hands
+  the new key over that same line.
+- `line.rs`: two open lines in one name from two addresses make the MAC
+  contested (`Event::Up { replaced, .. }`); a line's pulses speak for its
+  own MAC only; a line says at most what `Config::open_burst` and
+  `open_per_s` let it (`keyed_*` once keyed), and is closed beyond.
   `leave.rs`: a release first has the rabbit `unpair`.
 - `serve_content`: a household's files need the ticket from outside a
   home network.

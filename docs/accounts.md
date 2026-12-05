@@ -303,28 +303,123 @@ carries it. On a home network the MAC still suffices, as before.
 
 A rabbit nobody owns gets garenne at its first call and the tribe's files,
 and takes no order but a claim's lights. To make it one's own, a person
-signed in and *near it* (the same address, or both on a local network)
-proves having it at hand:
+signed in proves having it at hand.
 
-- **by its colours**, anywhere the rabbit takes orders: its three body
-  lights (which garenne's breathing leaves alone) show three colours out of
-  six, the person picks them out, then three more. 6⁶ = 46 656 answers,
-  one try per challenge, five failed tries per rabbit an hour: guessing
-  would take years. The answer for the first round is not judged before the
-  second, so neither can be guessed alone. The lights go out whatever the
-  outcome; the rabbit salutes when it is claimed. The six colours are named
-  in the page, never shown by colour alone.
-- **by its button**, where clapier hears the rabbit's log channel (a home
-  network): one short press while the claim waits. garenne already says
-  `button: click` on that channel.
+### Proof of presence: what proves it, and what does not
 
-Both work wherever orders reach the rabbit: since garenne 0.16, over the
-line the rabbit opens to its clapier (`docs/line.md`), so a hosted
-clapier claims a rabbit behind a household's router too. By the button,
-over a line, clapier sends `claim NONCE`: the rabbit blinks, waits for a
-press, and answers (with an HMAC of the nonce under its key when it holds
-one); a press the line reports as an event counts as well. The claim
-settled, the new key is handed to the rabbit over that same line.
+A rabbit nobody owns has **no key**. Its MAC is printed under it, and
+anything it sends can be sent by anyone in its name: a fetch with `?m=`,
+a line opened in its name, a pulse, a press said on that line. So none of
+those prove anything about who holds the rabbit, and neither does an
+address: on the internet, anyone can fetch or call in a MAC's name from
+their own address and then sign in from it. Before this was understood, a
+stranger who knew a MAC could open a line in its name, start a claim by
+the button from the same address, answer `claim pressed` on that line,
+and be handed the rabbit and its key (or read a colour claim's lights on
+it, or swap their line in during a household's re-pair and take its
+existing key). That is closed, and the tests in
+`crates/clapier/tests/presence.rs` keep it closed.
+
+What a stranger on the internet cannot see is the person's phone on the
+**rabbit's own Wi-Fi**, in setup mode (its head held down at power-on,
+blue lights): only someone at the rabbit gets there. That is where the
+proof goes.
+
+**A claim token** (`crates/clapier/src/claim_token.rs`), on every clapier,
+and **the only proof on a hosted one** (`--hosted`):
+
+1. Signed in (and, hosted, with a verified address), the person asks for a
+   token: `POST /api/claim/token`. 14 characters of base32, 70 bits, for
+   them and a household, good for 30 minutes, three at a time per account
+   at most, ten an hour. Only its digest is kept, in memory: a restart of
+   clapier forgets the tokens under way (the person asks again).
+2. The phone writes into the rabbit's setup page the server field with
+   the token in its path: `clapier.example.org/vl/c/<token>`. "Wake a
+   rabbit" does it at step 5; a rabbit set up by hand gets it typed in
+   ("A rabbit set up by hand", which shows the field to type). The setup
+   page keeps **39 characters** (lapin's boot writes 39 and its end), so
+   the server's own field may be 22 characters at most for the token to
+   fit (`clapier.synthe.se/vl` is 20).
+3. The rabbit fetches its bytecode at `/vl/c/<token>/bc.jsp` and calls
+   its line at `/vl/c/<token>/line` (garenne takes the line's path from
+   its server field when it carries a token, `url_line_path` in
+   `garenne/net/conf.mtl`). clapier serves both exactly as `/vl/...`.
+4. The line that comes with a live token is the rabbit's. Nobody's, it
+   is claimed for the token's household, and the key goes over **that
+   line, by its id**, never to whatever line holds the MAC a moment later.
+   Already that household's (its setup page forgot its key), it is handed
+   its key back the same way. Another household's: refused, said to the
+   person, nothing changes.
+5. A token serves **one rabbit**: the first MAC whose line brings it.
+   Another MAC calling with it gets nothing (and the audit trail says so).
+   It is **spent** when that rabbit confirms its key; it expires anyway.
+
+After that the token stays in the rabbit's settings: its every boot
+fetches `/vl/c/<spent token>/bc.jsp` and calls `/vl/c/<spent
+token>/line`, which clapier serves as `/vl/...`, granting nothing. A spent
+token in a rabbit's settings, seen by anyone, is worth nothing. Setting
+the rabbit up again (another token, or the plain field) changes nothing
+else.
+
+What a token does not protect against: someone on the path between the
+rabbit and the clapier (the household's Wi-Fi, its ISP) reads the token
+in the clear while it is live, as they read everything a rabbit says
+until its line runs over TLS; they could then race the rabbit's line with
+it. The same attacker can already replace the rabbit's bytecode at boot
+(`docs/line.md`, the last row of the table); the token is not the weak
+point there.
+
+**At home** (a clapier on a home network, not `--hosted`), two more
+proofs remain, for a person *near* the rabbit (the same address, or both
+on a local network):
+
+- **by its colours**: its three body lights (which garenne's breathing
+  leaves alone) show three colours out of six, the person picks them out,
+  then three more. 6⁶ = 46 656 answers, one try per challenge, five failed
+  tries per rabbit an hour: guessing would take years. The answer for the
+  first round is not judged before the second, so neither can be guessed
+  alone. The lights go out whatever the outcome; the rabbit salutes when
+  it is claimed. The six colours are named in the page, never shown by
+  colour alone.
+- **by its button**: one short press while the claim waits.
+
+A claim at home picks **one road** when it starts (`orders::Road`): the
+rabbit's line as it is then (by its id), its caller near the person; or,
+with no line up, the LAN control port at the rabbit's private address. Its
+lights, its `claim NONCE` order, the press that answers it and the key
+that follows all keep to that road: a line that takes over meanwhile gets
+nothing, and the claim fails rather than follow it. Over a line the press
+is the rabbit's answer to `claim NONCE`, on the very line it went to; a
+`button click` said as an event proves nothing (anyone may say it on an
+open line). Without a line, the press is heard on the LAN's log channel
+from the rabbit's own private address.
+
+Two open lines in one MAC's name, from two addresses, mean one is not the
+rabbit and nothing says which: the MAC is **contested** for 15 minutes
+(logged, and `rabbit.line_contested` in the audit trail). Meanwhile it is
+not listed nearby, takes no claim by its colours or its button, and is
+given no key on first contact. A token claim still works: the token, not
+the line, proves it.
+
+**Who gets a key back without a claim.** At home only, a household's own
+rabbit that calls without its key (claimed while it was away, by its
+colours over the LAN) is handed it at once, if it calls from the home
+network (a private address, where the LAN's control port already obeys
+anyone) and its MAC is not contested. Never from the internet, and never
+on a hosted clapier: there a rabbit that lost its key gets it back through
+a token of its household, nothing else.
+
+**What else a stranger cannot do any more.** A fetch in a MAC's name
+(`/vl/...?m=`) does not move the rabbit's address while a line speaks
+for it. A line's pulse speaks for the MAC the line was opened for only,
+whatever MAC its text names. A hosted clapier does not listen to the
+LAN's log channel (UDP 9999) at all. An open line may send 40 frames at
+once and 4 a second after that, a keyed one 120 and 20: beyond, it is
+closed with a BYE asking for ten minutes. Its log lines go to the server's
+debug log only. A fetch in an unknown MAC's name makes no folder on the
+disk; the fleet register keeps 4096 rabbits at most, forgetting the
+oldest that are neither owned nor on a line, and a hosted clapier keeps
+none that are neither.
 
 **Letting go.** An owner lets a rabbit go: its ownership and key, its name,
 ear setting, choreographies and lines of the journal are removed; its
