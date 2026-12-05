@@ -190,7 +190,7 @@
 	.glance-rabbit:hover { background: rgb(255 255 255 / 24%); }
 	.glance-rabbit:focus-visible { outline-color: var(--on-brand); }
 	.glance-name { font: var(--t-label); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.glance-state { font: var(--t-meta); }
+	.glance-state { font: var(--t-meta); padding-left: var(--s-2); border-left: 1px solid var(--line-on-ink); }
 	/* awake: a filled disc; otherwise an empty ring (two shapes, never colour alone) */
 	.glance .dot { width: 10px; height: 10px; flex: none; border-radius: var(--radius-pill); border: 2px solid currentColor; }
 	.glance .dot.on { background: currentColor; }
