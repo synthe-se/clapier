@@ -135,6 +135,70 @@ fn attempts(w: &Wall) -> Vec<(&'static str, String, serde_json::Value, u16, &'st
             404,
             "unknown_household",
         ),
+        // what Garen does by itself: seen, set, tried, said, put to sleep
+        (
+            "GET",
+            format!("/api/rabbits/{GAREN}/services"),
+            json!({}),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "PUT",
+            format!("/api/rabbits/{GAREN}/clock"),
+            json!({ "tz": "Europe/Paris", "lang": "fr" }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "PUT",
+            format!("/api/rabbits/{GAREN}/services/sleep"),
+            json!({ "enabled": true, "settings": { "days": vec![json!({ "wake": "07:00", "sleep": "22:00" }); 7] } }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "PUT",
+            format!("/api/rabbits/{GAREN}/services/weather"),
+            json!({ "enabled": true, "settings": { "place": { "name": "Rennes", "lat": 48.11, "lon": -1.67 } } }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "PUT",
+            format!("/api/rabbits/{GAREN}/services/clock"),
+            json!({ "enabled": true }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "POST",
+            format!("/api/rabbits/{GAREN}/sleep"),
+            json!({ "asleep": true }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "POST",
+            format!("/api/rabbits/{GAREN}/try/weather"),
+            json!({}),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "POST",
+            format!("/api/rabbits/{GAREN}/try/clock"),
+            json!({}),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "POST",
+            format!("/api/rabbits/{GAREN}/say"),
+            json!({ "text": "Bonjour Léa" }),
+            404,
+            "unknown_rabbit",
+        ),
         (
             "POST",
             "/api/claim".to_string(),
@@ -209,6 +273,10 @@ async fn nothing_crosses_the_wall() {
         "Garen\n"
     );
     assert!(common::owned(&w.b, GAREN).await);
+    // nor any of Garen's services
+    let mut d = w.b.app.store.read().await.unwrap();
+    assert!(d.services_of(GAREN).await.unwrap().is_empty());
+    assert!(d.clock_of(GAREN).await.unwrap().is_none());
 }
 
 #[tokio::test]

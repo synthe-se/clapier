@@ -54,6 +54,7 @@ pub async fn clean(app: &AppState, removed: &Removed) {
 /// bytecode stays: the rabbit keeps working.
 async fn forget_rabbit(app: &AppState, mac: &str) {
     app.journal.forget(mac);
+    app.services.forget(mac);
     let Some(overlay) = &app.tree.overlay else {
         return;
     };
@@ -163,12 +164,30 @@ async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Resp
                 "since": m.since,
             }));
         }
-        let rabbits: Vec<serde_json::Value> = d
-            .rabbits_in(&h.id)
-            .await?
-            .iter()
-            .map(|o| serde_json::json!({ "mac": o.mac, "claimed": o.claimed }))
-            .collect();
+        let mut rabbits: Vec<serde_json::Value> = Vec::new();
+        for o in d.rabbits_in(&h.id).await? {
+            // what it does by itself: its clock, its services and their settings
+            let clock = d.clock_of(&o.mac).await?;
+            let services: Vec<serde_json::Value> = d
+                .services_of(&o.mac)
+                .await?
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "kind": s.kind,
+                        "enabled": s.enabled,
+                        "settings": serde_json::from_str::<serde_json::Value>(&s.settings).unwrap_or_default(),
+                        "last_run": s.last_run,
+                    })
+                })
+                .collect();
+            rabbits.push(serde_json::json!({
+                "mac": o.mac,
+                "claimed": o.claimed,
+                "clock": clock.map(|c| serde_json::json!({ "tz": c.tz, "lang": c.lang })),
+                "services": services,
+            }));
+        }
         households.push(serde_json::json!({
             "id": h.id,
             "name": h.name,

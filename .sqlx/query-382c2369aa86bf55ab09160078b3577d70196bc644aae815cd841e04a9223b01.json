@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO rabbit_clock (mac, tz, lang) VALUES (?1, ?2, ?3)\n             ON CONFLICT (mac) DO UPDATE SET tz = ?2, lang = ?3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "382c2369aa86bf55ab09160078b3577d70196bc644aae815cd841e04a9223b01"
+}

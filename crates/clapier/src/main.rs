@@ -145,6 +145,30 @@ struct Args {
     /// write-ahead log, settings, last maintenance), then exits
     #[arg(long)]
     db_status: bool,
+
+    /// Where the weather comes from: Open-Meteo's forecast API (no key,
+    /// free for non-commercial use, data CC BY 4.0), or `off`
+    #[arg(long, env = "CLAPIER_WEATHER_URL", default_value = clapier::services::weather::FORECAST)]
+    weather_url: String,
+
+    /// Where places are found by name: Open-Meteo's geocoding API
+    #[arg(long, env = "CLAPIER_GEOCODING_URL", default_value = clapier::services::weather::GEOCODING)]
+    geocoding_url: String,
+
+    /// Piper's command (piper-tts, or a built piper_exe): with --voices
+    /// and lame, rabbits speak (the hour, the weather, what is typed)
+    #[arg(long, env = "CLAPIER_PIPER")]
+    piper: Option<PathBuf>,
+
+    /// A folder with one Piper voice per language (fr*.onnx, en*.onnx,
+    /// each with its .onnx.json)
+    #[arg(long, env = "CLAPIER_VOICES")]
+    voices: Option<PathBuf>,
+
+    /// LAME's command, which makes what the voice says an MP3 the rabbit
+    /// plays (mono, 32 kHz, constant bitrate)
+    #[arg(long, env = "CLAPIER_LAME", default_value = "lame")]
+    lame: PathBuf,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -378,6 +402,15 @@ async fn main() -> Result<()> {
             max_lines: args.max_lines,
             ..clapier_line::Config::default()
         },
+        services: clapier::services::Config {
+            forecast: (args.weather_url != "off").then(|| args.weather_url.clone()),
+            geocoding: args.geocoding_url.clone(),
+            voice: clapier::services::voice::Config {
+                piper: args.piper.clone(),
+                voices: args.voices.clone(),
+                lame: args.lame.clone(),
+            },
+        },
     })
     .await?;
     tokio::spawn(clapier::line::follow(app.clone()));
@@ -424,6 +457,8 @@ async fn main() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
+    // what rabbits do by themselves: their hours, the weather, the voice
+    tokio::spawn(clapier::services::schedule::run(app.clone()));
     if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }

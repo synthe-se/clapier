@@ -39,6 +39,9 @@ use sqlx::sqlite::{
 };
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+mod services;
+pub use services::{Clock, ServiceRow};
+
 use crate::audit::Entry;
 use crate::{
     Account, Email, Household, Id, Invitation, Membership, Ownership, PasskeyEntry, Purpose,
