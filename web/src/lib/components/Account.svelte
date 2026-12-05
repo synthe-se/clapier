@@ -160,6 +160,7 @@
 </script>
 
 <div class="page settings">
+	<a class="back-link" href="/" onclick={(e) => route.follow(e, 'burrow')}><Icon name="chevron-left" size={16} />{m.rabbits_title()}</a>
 	<div class="page-head">
 		<h1>{m.account_title()}</h1>
 		<p class="sub">{m.account_lead({ login: a.login, since: day(a.created) })}</p>

@@ -169,15 +169,8 @@ async fn an_address_is_proven_before_anything_is_kept() {
         b"",
     )
     .await;
-    let a = call(
-        &b,
-        &lea,
-        IP,
-        "POST",
-        "/api/claim",
-        json!({ "mac": "0019db0a0b0c", "proof": "colours" }),
-    )
-    .await;
+    // (hosted, a rabbit is claimed by a token: none for an address not proven)
+    let a = call(&b, &lea, IP, "POST", "/api/claim/token", json!({})).await;
     assert_eq!((a.status, a.code().as_str()), (403, "email_unverified"));
     let a = put(
         &b,

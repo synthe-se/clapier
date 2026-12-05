@@ -132,13 +132,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   served clapier's own `garenne.bin` at every start. `just deploy <mac>`
   pins a rabbit to a build (it writes `rabbits/<mac>/garenne.pin` beside
   its `bc.jsp`); a household's folder never serves code.
-- Every `bc.jsp` carries its signature (`x-garenne-signature`, ECDSA
-  P-256), by a bytecode key clapier makes at its first start and keeps
-  in `state/keys/`; `/api/wake` hands it, with the pin of the line key,
-  to the setup page (`trust`).
-- `--line-tls ADDR`: the line over TLS 1.3 (AES-128-GCM, P-256), the
+- **Signed for lapin 0.2**: every `bc.jsp` carries `seq ‖ r ‖ s ‖
+  "LPRG"` inside its `amber` container (older firmwares run it
+  unchanged), and every firmware image of the tribe's `image ‖ seq ‖ r ‖
+  s ‖ "LFWR"`, ECDSA P-256 by the program key clapier makes at its first
+  start and keeps in `state/keys/`. Only the operator's artifacts are
+  signed, never a household's upload. They are signed together at one
+  seq, kept in the database, and signed again together, higher, when one
+  changes, so a rabbit refuses a rollback by the path but takes a build
+  put back; serving only reads. An image over 126 904 bytes is refused
+  (`fw_size_signed`): it and its 72-byte trailer must stay below the
+  config sector (docs/line.md).
+- **The wake page hands lapin 0.2 its keys**: with the Wi-Fi and the
+  server, the line's pin and the program key, as its setup page's keys
+  card takes them (`x`, `y`), from `/api/wake`'s `trust`.
+- **lapin 0.2's natives** in clapier's Metal compiler (opcodes 152 to
+  163) and its simulator (real HMAC-SHA256, SHA-256 and `cteq`; a
+  plaintext stand-in for TLS; the keys), for garenne's suite.
+- `--line-tls [ADDR]`: the line over TLS 1.3 (AES-128-GCM, P-256), the
   server presenting a long-lived key as a raw public key that rabbits
-  pin. Off by default until the firmware speaks it (docs/line.md).
+  pin (SHA-256 of its DER SubjectPublicKeyInfo), no session tickets;
+  alone, on `0.0.0.0:4434`, the port every pinned rabbit calls. It
+  serves rabbits only: their call and `/vl/`, no web app, no API.
+  Checked against a client set as lapin 0.2's (docs/line.md).
+- **The line over TLS** (garenne 0.19.0, on lapin 0.2's natives): a
+  rabbit that holds a pin calls port 4434 inside TLS, and never in
+  plain; one refused (a wrong pin, another protocol) calls again over
+  TLS in ten minutes. A rabbit without a pin, or on a firmware without
+  the natives (r3, lapin 0.1), keeps the plain line. The frames inside
+  are the same, keyed and tagged as before. Measured in the emulator
+  with the real lapin 0.2 and clapier: a handshake of 1.9 s, an order
+  answered in under 100 ms (docs/line.md). Not yet run on a real
+  rabbit.
 - A rabbit let go while away is told to forget its key at its next
   call; a household pairs its own rabbit again, by its button, when the
   rabbit lost its key.
@@ -152,6 +177,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adoption are passed over, and adoption no longer copies one.
 - garenne 0.17.0: the line's protocol is `clapier/1` at `/vl/line`
   (its keys derived under `clapier1`), the verb `line`.
+- garenne 0.18.0: on lapin 0.2 (its identity card), HMAC-SHA256,
+  SHA-256 and the tag comparison are the firmware's natives, and every
+  frame of the line is tagged and checked both ways; its HELLO says
+  `tag=all`, and clapier then refuses an untagged frame from it. r3 and
+  lapin 0.1 keep the bytecode's hashes; old and new garenne and clapier
+  meet as before.
+- The wake page offers only the tribe's lapin (the one clapier signs),
+  no longer a household's, and takes no upload: the one running clapier
+  puts `lapin.sim` beside it.
+- Both ports accept under limits (`conns.rs`, docs/line.md, "Limits"):
+  connections not yet a line counted by address and in all, a head
+  read in 10 or 30 s and at most 8 or 16 KB, a body in 10 s plus its
+  length at 64 KB/s, a connection's HTTP bounded in time unless it
+  becomes a line. Slow or endless requests no longer hold memory.
+- The hub's caps split by trust: open lines 32 from one address and a
+  quarter of `--max-lines` in all; keyed lines no cap by address (a
+  collector, a shared IPv4), and room made for one by an open line
+  when the table is full. Calls: 64 in a burst from one address, then
+  one a second.
 
 - The JSON API needs a session, and names rabbits by their MAC
   (`/api/ctl`, `/api/dance`, `/api/firmware` take `mac`, not `ip`);

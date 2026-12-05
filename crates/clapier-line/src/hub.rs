@@ -1,9 +1,9 @@
 //! The hub: every rabbit's line, by MAC, and the doors to it.
 //!
 //! - [`Hub::admit`] decides, from a call alone, whether a line may open:
-//!   per-address rate and count, a ceiling on lines in all, and which
-//!   key (if any) the rabbit must prove. Nothing is allocated for a call
-//!   that is refused.
+//!   per-address rate, which key (if any) the rabbit must prove, and the
+//!   caps, split by trust (below). Nothing is allocated for a call that
+//!   is refused.
 //! - [`Hub::order`] sends a verb to a rabbit over its line and waits for
 //!   its answer, or says why there is none: the one door the server's
 //!   API needs, whatever the network between them.
@@ -39,15 +39,31 @@ pub enum Pairing {
     Claim,
 }
 
+/// The caps, by trust. An open (unkeyed) line can be opened by anyone,
+/// in any rabbit's name (a MAC is printed under every rabbit): it gets
+/// a small share, [`Config::max_per_address`] (32) from one address and
+/// [`Config::open_share`] (a quarter of the lines) in all, so that
+/// filling even that share takes some eighty addresses, and the other
+/// three quarters stay for keyed lines whatever strangers do. A keyed
+/// line calls with the id of a key a household holds and must prove the
+/// key itself before it is up: one address may hold as many as the
+/// server does (a collector's house, a shared IPv4 that hundreds of
+/// homes leave through), bounded by [`Config::max_lines`] alone. When
+/// the table is full, a keyed call is still admitted ([`KEYED_OVERFLOW`]
+/// at most past the ceiling, while open lines are held) and, once its
+/// key is proved, an open line makes room for it: the one from the
+/// address that holds the most, asked to call again in five minutes.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// What the rabbits are asked: a PING after this long without a frame.
     pub keepalive_s: u16,
     pub pairing: Pairing,
-    /// Lines in all; beyond, calls get a 503 and a pause.
+    /// Lines in all, keyed or not; beyond, calls get a 503 and a pause.
     pub max_lines: usize,
-    /// Lines from one address (a household behind one router).
+    /// Open lines from one address.
     pub max_per_address: usize,
+    /// Open lines in all; None: a quarter of `max_lines`.
+    pub max_open_lines: Option<usize>,
     /// Calls an address may make in a burst, and one more per this long.
     pub calls_burst: u32,
     pub calls_every: Duration,
@@ -57,6 +73,15 @@ pub struct Config {
     pub max_pending: usize,
     /// Free text in the WELCOME ("clapier 0.7.0").
     pub server: String,
+    /// Frames a rabbit may send in a burst on an open line, and how many
+    /// more a second; beyond, the line is closed with a BYE asking for a
+    /// long pause. Anyone may hold an open line in any MAC's name: what
+    /// it says reaches the events every line shares, and the log.
+    pub open_burst: u32,
+    pub open_per_s: u32,
+    /// The same on a keyed line, which is the rabbit's.
+    pub keyed_burst: u32,
+    pub keyed_per_s: u32,
 }
 
 impl Default for Config {
@@ -65,17 +90,34 @@ impl Default for Config {
             keepalive_s: 50,
             pairing: Pairing::FirstContact,
             max_lines: 10_000,
+            // open lines: anyone's, in anyone's name (see `Config`)
             max_per_address: 32,
-            calls_burst: 20,
-            calls_every: Duration::from_secs(3),
+            max_open_lines: None,
+            // a power cut puts every rabbit behind it back at once
+            calls_burst: 64,
+            calls_every: Duration::from_secs(1),
             hello_timeout: Duration::from_secs(15),
             max_pending: 8,
             server: format!("clapier {}", env!("CARGO_PKG_VERSION")),
+            open_burst: 40,
+            open_per_s: 4,
+            keyed_burst: 120,
+            keyed_per_s: 20,
         }
     }
 }
 
+/// Keyed calls admitted past `max_lines` while each waits for an open
+/// line to make room: what a flood of calls naming a known key id (seen
+/// on a plain line) can add, at most, for the HELLO's fifteen seconds.
+pub const KEYED_OVERFLOW: usize = 64;
+
 impl Config {
+    /// Open lines in all.
+    pub fn open_share(&self) -> usize {
+        self.max_open_lines.unwrap_or(self.max_lines / 4)
+    }
+
     /// How long a line may stay silent before it is taken for dead:
     /// two missed keepalives and some slack for a slow rabbit.
     pub fn silence(&self) -> Duration {
@@ -91,6 +133,14 @@ pub enum Event {
         peer: SocketAddr,
         keyed: bool,
         version: String,
+        /// The line's id ([`LineView::id`]): what binds an order, a
+        /// press or a key to this very line.
+        id: u64,
+        /// What the call came with in its path, opaque here
+        /// ([`Admission::via`]).
+        via: Option<String>,
+        /// The line of the same MAC this one took over, if one was up.
+        replaced: Option<LineView>,
     },
     Down {
         mac: String,
@@ -186,8 +236,11 @@ pub(crate) enum Command {
 }
 
 /// A line as the rest of the server may see it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineView {
+    /// This line's own number, never reused while the hub lives: a line
+    /// that takes over from another has a new one.
+    pub id: u64,
     pub mac: String,
     pub peer: SocketAddr,
     pub since: Instant,
@@ -196,6 +249,8 @@ pub struct LineView {
     /// claimed again elsewhere): on this open line it takes only a claim.
     pub stale_key: bool,
     pub version: String,
+    /// What the call came with in its path ([`Admission::via`]).
+    pub via: Option<String>,
 }
 
 struct Line {
@@ -212,9 +267,11 @@ struct Bucket {
 #[derive(Default)]
 struct State {
     lines: HashMap<String, Line>,
-    /// Admitted calls (open lines and handshakes) per address.
+    /// Admitted open calls (lines and handshakes) per address.
     per_address: HashMap<IpAddr, usize>,
+    /// Admitted calls in all, and the open ones among them.
     admitted: usize,
+    admitted_open: usize,
     buckets: HashMap<IpAddr, Bucket>,
 }
 
@@ -255,12 +312,20 @@ pub struct Admission {
     pub call: Call,
     pub peer: SocketAddr,
     pub mode: Mode,
+    /// Set by the server after [`Hub::admit`]: what the call came with in
+    /// its path (clapier: a claim token). The hub carries it to the
+    /// line's view and its `Up` event, and reads nothing in it.
+    pub via: Option<String>,
 }
 
 impl Drop for Admission {
     fn drop(&mut self) {
         let mut s = self.hub.state.lock().expect("hub");
         s.admitted = s.admitted.saturating_sub(1);
+        if matches!(self.mode, Mode::Keyed(_)) {
+            return;
+        }
+        s.admitted_open = s.admitted_open.saturating_sub(1);
         let ip = counted(self.peer.ip());
         if let Some(n) = s.per_address.get_mut(&ip) {
             *n -= 1;
@@ -337,18 +402,6 @@ impl Hub {
                 });
             }
             b.tokens -= 1.0;
-            if s.admitted >= self.config.max_lines {
-                drop(s);
-                return refused(Refusal::Busy {
-                    retry_s: spread(60),
-                });
-            }
-            if s.per_address.get(&ip).copied().unwrap_or(0) >= self.config.max_per_address {
-                drop(s);
-                return refused(Refusal::TooMany {
-                    retry_s: spread(60),
-                });
-            }
         }
         let first_contact = self.config.pairing == Pairing::FirstContact;
         let mode = match (self.keyring.key(&call.mac), &call.key_id) {
@@ -368,15 +421,41 @@ impl Hub {
                 stale: false,
             },
         };
+        // The caps, by trust (`Config`).
         let mut s = self.state.lock().expect("hub");
+        if matches!(mode, Mode::Keyed(_)) {
+            let room = s.admitted < self.config.max_lines
+                || (s.admitted_open > 0 && s.admitted < self.config.max_lines + KEYED_OVERFLOW);
+            if !room {
+                drop(s);
+                return refused(Refusal::Busy {
+                    retry_s: spread(60),
+                });
+            }
+        } else {
+            if s.admitted >= self.config.max_lines || s.admitted_open >= self.config.open_share() {
+                drop(s);
+                return refused(Refusal::Busy {
+                    retry_s: spread(60),
+                });
+            }
+            if s.per_address.get(&ip).copied().unwrap_or(0) >= self.config.max_per_address {
+                drop(s);
+                return refused(Refusal::TooMany {
+                    retry_s: spread(60),
+                });
+            }
+            s.admitted_open += 1;
+            *s.per_address.entry(ip).or_insert(0) += 1;
+        }
         s.admitted += 1;
-        *s.per_address.entry(ip).or_insert(0) += 1;
         drop(s);
         Ok(Admission {
             hub: self.clone(),
             call,
             peer,
             mode,
+            via: None,
         })
     }
 
@@ -385,24 +464,63 @@ impl Hub {
     /// not noticed yet). Returns its id and its command queue.
     /// None when an open line would push a keyed one aside: whoever
     /// calls in a keyed rabbit's name without its key waits.
-    pub(crate) fn register(&self, view: LineView) -> Option<(u64, mpsc::Receiver<Command>)> {
+    pub(crate) fn register(&self, mut view: LineView) -> Option<(u64, mpsc::Receiver<Command>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        view.id = id;
         let (tx, rx) = mpsc::channel(16);
         let mac = view.mac.clone();
-        let up = Event::Up {
-            mac: mac.clone(),
-            peer: view.peer,
-            keyed: view.keyed,
-            version: view.version.clone(),
-        };
         let mut s = self.state.lock().expect("hub");
         if !view.keyed && s.lines.get(&mac).is_some_and(|l| l.view.keyed) {
             return None;
         }
+        let mut up = Event::Up {
+            mac: mac.clone(),
+            peer: view.peer,
+            keyed: view.keyed,
+            version: view.version.clone(),
+            id,
+            via: view.via.clone(),
+            replaced: None,
+        };
+        // A keyed line, its key proved, past the ceiling: an open line
+        // makes room, the one from the address that holds the most.
+        let evicted = if view.keyed && s.admitted > self.config.max_lines {
+            let s = &mut *s;
+            let victim = s
+                .lines
+                .values()
+                .filter(|l| !l.view.keyed && l.view.mac != mac)
+                .max_by_key(|l| {
+                    (
+                        s.per_address
+                            .get(&counted(l.view.peer.ip()))
+                            .copied()
+                            .unwrap_or(0),
+                        l.view.since,
+                    )
+                })
+                .map(|l| l.view.mac.clone());
+            victim.and_then(|v| s.lines.remove(&v))
+        } else {
+            None
+        };
         // Dropping the old line's queue ends it.
         let old = s.lines.insert(mac, Line { id, view, tx });
         drop(s);
+        if let (Event::Up { replaced, .. }, Some(old)) = (&mut up, &old) {
+            *replaced = Some(old.view.clone());
+        }
         drop(old);
+        if let Some(line) = evicted {
+            let _ = line.tx.try_send(Command::Bye {
+                retry_s: spread(300),
+                reason: "room for a keyed line".into(),
+            });
+            self.emit(Event::Down {
+                mac: line.view.mac.clone(),
+                why: "made room for a keyed line".into(),
+            });
+        }
         self.emit(up);
         Some((id, rx))
     }
@@ -431,6 +549,18 @@ impl Hub {
             .expect("hub")
             .lines
             .get(mac)
+            .map(|l| l.tx.clone())
+    }
+
+    /// The queue of `mac`'s line, only while it is line `id`: a line
+    /// that took over since is another caller, perhaps not the rabbit.
+    fn sender_on(&self, mac: &str, id: u64) -> Option<mpsc::Sender<Command>> {
+        self.state
+            .lock()
+            .expect("hub")
+            .lines
+            .get(mac)
+            .filter(|l| l.id == id)
             .map(|l| l.tx.clone())
     }
 
@@ -465,6 +595,28 @@ impl Hub {
         within: Duration,
     ) -> Result<String, OrderError> {
         let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
+        Self::order_by(tx, verb, within).await
+    }
+
+    /// The same, over line `id` of `mac` only: `NoLine` once another
+    /// line took over. The answer comes back on the line the order went
+    /// out on, never on another.
+    pub async fn order_on(
+        &self,
+        mac: &str,
+        id: u64,
+        verb: &str,
+        within: Duration,
+    ) -> Result<String, OrderError> {
+        let tx = self.sender_on(mac, id).ok_or(OrderError::NoLine)?;
+        Self::order_by(tx, verb, within).await
+    }
+
+    async fn order_by(
+        tx: mpsc::Sender<Command>,
+        verb: &str,
+        within: Duration,
+    ) -> Result<String, OrderError> {
         let (reply, answer) = oneshot::channel();
         tx.try_send(Command::Order {
             body: verb.to_string(),
@@ -487,6 +639,15 @@ impl Hub {
     /// rabbit a person just proved, on the line that proved it.
     pub fn give_key(&self, mac: &str, key: Key) -> Result<(), OrderError> {
         let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
+        tx.try_send(Command::Key(key)).map_err(|_| OrderError::Busy)
+    }
+
+    /// The same, over line `id` of `mac` only: refused (`NoLine`) once
+    /// that line is gone or another took over. What a claim uses: the key
+    /// goes to the caller that proved it, never to whoever holds the MAC
+    /// at the moment.
+    pub fn give_key_on(&self, mac: &str, id: u64, key: Key) -> Result<(), OrderError> {
+        let tx = self.sender_on(mac, id).ok_or(OrderError::NoLine)?;
         tx.try_send(Command::Key(key)).map_err(|_| OrderError::Busy)
     }
 

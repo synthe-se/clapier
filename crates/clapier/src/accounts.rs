@@ -27,6 +27,7 @@ use clapier_accounts::store::{Db, Fail};
 use clapier_accounts::{
     Id, PasskeyEntry, Purpose, RECOVERY_SESSION, Role, SESSION_MAX, SessionKind, Token,
     audit::Entry,
+    default_household_name,
     limits::{Rule, by_address},
     secret, vet_email, vet_login, vet_password,
 };
@@ -421,12 +422,13 @@ async fn new_account(
         d.set_email(&id, Some(address)).await?;
     }
     let login = vet_login(n.login)?;
+    let own = default_household_name(&login, n.locale);
     match n.invitation {
         Some(token) => {
-            d.accept(token, &id, &login).await?;
+            d.accept(token, &id, &own).await?;
         }
         None => {
-            let household = d.create_household(&login, &id).await?;
+            let household = d.create_household(&own, &id).await?;
             for mac in n.first.unwrap_or_default() {
                 d.claim(mac, &household, None).await?;
             }

@@ -460,6 +460,7 @@ async fn admission_keeps_strangers_and_floods_out() {
         calls_every: Duration::from_secs(60),
         max_per_address: 3,
         max_lines: 4,
+        max_open_lines: Some(4),
         ..Config::default()
     });
     // The server holds a key. A call without it: an open line, the key
@@ -514,10 +515,115 @@ async fn admission_keeps_strangers_and_floods_out() {
     assert!(hub.admit(call(None, [0; 8]), peer(22)).is_ok());
 }
 
+/// The caps by trust: open lines (anyone's, in anyone's name) a small
+/// share from one address and in all; keyed lines as many from one
+/// address as the server holds; and a keyed line, its key proved, takes
+/// the place of an open one when the server is full.
+#[tokio::test]
+async fn open_lines_get_a_share_keyed_lines_the_rest_and_make_room() {
+    let (hub, mut events, ring) = hub_with(Config {
+        pairing: Pairing::Claim,
+        calls_burst: 1000,
+        max_per_address: 2,
+        max_lines: 6,
+        max_open_lines: Some(3),
+        ..Config::default()
+    });
+    let mac = |i: u8| format!("0019db0000{i:02x}");
+    let call_as = |i: u8, key: Option<&Key>| Call {
+        mac: mac(i),
+        mac_bytes: [0, 0x19, 0xdb, 0, 0, i],
+        version: "0.18.0".into(),
+        nonce: [i; 8],
+        key_id: key.map(Key::id),
+    };
+    // Open: two from one address, then 429; three in all, then 503.
+    let o1 = hub.admit(call_as(1, None), peer(40)).unwrap();
+    let o2 = hub.admit(call_as(2, None), peer(40)).unwrap();
+    assert_eq!(
+        hub.admit(call_as(3, None), peer(40))
+            .err()
+            .unwrap()
+            .status(),
+        429
+    );
+    let o3 = hub.admit(call_as(3, None), peer(41)).unwrap();
+    assert_eq!(
+        hub.admit(call_as(4, None), peer(42))
+            .err()
+            .unwrap()
+            .status(),
+        503
+    );
+    // Keyed: from one address past the open cap, up to the ceiling.
+    let keys: Vec<Key> = (10..16).map(|_| Key::generate()).collect();
+    for (i, k) in keys.iter().enumerate() {
+        ring.store(&mac(10 + i as u8), k).unwrap();
+    }
+    let k1 = hub.admit(call_as(10, Some(&keys[0])), peer(50)).unwrap();
+    let k2 = hub.admit(call_as(11, Some(&keys[1])), peer(50)).unwrap();
+    let k3 = hub.admit(call_as(12, Some(&keys[2])), peer(50)).unwrap();
+    assert!(matches!(k3.mode, clapier_line::hub::Mode::Keyed(_)));
+    // Six admitted: full. Open calls wait; a keyed one is still let in
+    // while open lines are held, to take one's place once proved.
+    assert_eq!(
+        hub.admit(call_as(5, None), peer(43))
+            .err()
+            .unwrap()
+            .status(),
+        503
+    );
+    drop((o1, o2));
+    let (mut opened, _task) = open(&hub, call_as(1, None), peer(40));
+    opened.welcome(None, [1; 8]).await;
+    opened.send(Kind::Hello, 1, b"garenne 0.18.0", false).await;
+    loop {
+        if let Event::Up { mac: m, .. } = next_event(&mut events).await {
+            assert_eq!(m, mac(1));
+            break;
+        }
+    }
+    let o2 = hub.admit(call_as(2, None), peer(40)).unwrap();
+    // full again (k1 k2 k3, o3, the open line of 1, o2): a keyed call
+    let call = call_as(13, Some(&keys[3]));
+    let (mut keyed, _task) = open(&hub, call, peer(50));
+    let w = keyed.recv_untrusted().await.expect("a welcome");
+    assert_eq!(w.body[1], 1, "keyed");
+    let ns: [u8; 8] = w.body[4..12].try_into().unwrap();
+    keyed.session = Some(keys[3].session(&[0, 0x19, 0xdb, 0, 0, 13], &[13; 8], &ns));
+    keyed.send(Kind::Hello, 1, b"garenne 0.18.0", true).await;
+    // the open line of 1 is asked to make room, and does
+    let bye = opened.recv().await.expect("a bye");
+    assert_eq!(bye.header.kind, Kind::Bye as u8);
+    assert!(String::from_utf8_lossy(&bye.body).contains("room for a keyed line"));
+    let mut down = false;
+    let mut up = false;
+    while !(down && up) {
+        match next_event(&mut events).await {
+            Event::Down { mac: m, why } if m == mac(1) => {
+                assert!(why.contains("keyed"), "{why}");
+                down = true;
+            }
+            Event::Up {
+                mac: m,
+                keyed: true,
+                ..
+            } if m == mac(13) => up = true,
+            _ => {}
+        }
+    }
+    assert!(hub.line(&mac(13)).is_some_and(|l| l.keyed));
+    assert!(hub.line(&mac(1)).is_none());
+    drop((k1, k2, k3, o2, o3));
+}
+
 #[tokio::test]
 async fn a_full_event_queue_drops_and_never_blocks_a_line() {
     let (hub, mut events, _) = hub_with(Config {
         pairing: Pairing::Off,
+        // what one line may say is bounded too (below): not here
+        open_burst: 10_000,
+        open_per_s: 10_000,
         ..Config::default()
     });
     let (mut r, _task) = open(&hub, call(None, [1; 8]), peer(30));
@@ -622,4 +728,90 @@ async fn one_ipv6_network_counts_as_one_address() {
     // its places come back as its lines end
     drop(held);
     assert!(hub.admit(call(None, [0; 8]), v6("2001:db8:1:2::7")).is_ok());
+}
+
+#[tokio::test]
+async fn an_open_line_that_says_too_much_is_closed() {
+    let (hub, _events, _) = hub_with(Config {
+        pairing: Pairing::Off,
+        ..Config::default()
+    });
+    let (mut r, task) = open(&hub, call(None, [1; 8]), peer(40));
+    r.welcome(None, [1; 8]).await;
+    r.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    for _ in 0..200 {
+        r.send(Kind::Event, 0, b"log x", false).await;
+    }
+    let bye = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match r.recv().await {
+                Some(f) if f.header.kind == Kind::Bye as u8 => return Some(f),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("closed in time")
+    .expect("a BYE");
+    assert_eq!(u16::from_be_bytes([bye.body[0], bye.body[1]]), 600);
+    task.await.unwrap();
+    assert!(!hub.is_up(MAC));
+}
+
+#[tokio::test]
+async fn orders_and_keys_bound_to_a_line_never_reach_the_next() {
+    let (hub, mut events, _) = hub_with(Config {
+        pairing: Pairing::Claim,
+        ..Config::default()
+    });
+    let (mut first, _t1) = open(&hub, call(None, [1; 8]), peer(50));
+    first.welcome(None, [1; 8]).await;
+    first.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    let Event::Up {
+        id: first_id,
+        replaced,
+        ..
+    } = next_event(&mut events).await
+    else {
+        panic!("up")
+    };
+    assert!(replaced.is_none());
+    assert_eq!(hub.line(MAC).unwrap().id, first_id);
+    // another caller in the same name takes the line over
+    let (mut second, _t2) = open(&hub, call(None, [2; 8]), peer(51));
+    second.welcome(None, [2; 8]).await;
+    second.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    let Event::Up { id, replaced, .. } = next_event(&mut events).await else {
+        panic!("up")
+    };
+    assert_ne!(id, first_id, "a new line, a new id");
+    assert_eq!(
+        replaced.map(|l| l.id),
+        Some(first_id),
+        "it says whom it replaced"
+    );
+    // what was meant for the first line goes nowhere
+    assert_eq!(
+        hub.give_key_on(MAC, first_id, Key::generate()),
+        Err(OrderError::NoLine)
+    );
+    assert_eq!(
+        hub.order_on(MAC, first_id, "claim 00", Duration::from_secs(1))
+            .await,
+        Err(OrderError::NoLine)
+    );
+    let nothing = tokio::time::timeout(Duration::from_millis(300), second.recv()).await;
+    assert!(nothing.is_err(), "the second line got nothing");
+    // and the order bound to the second goes there
+    let order = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.order_on(MAC, id, "ping", Duration::from_secs(3)).await }
+    });
+    let f = second.recv().await.unwrap();
+    assert_eq!(f.body, b"ping");
+    second
+        .send(Kind::Answer, f.header.seq, b"pong", false)
+        .await;
+    assert_eq!(order.await.unwrap().as_deref(), Ok("pong"));
 }

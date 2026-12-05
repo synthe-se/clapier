@@ -25,14 +25,18 @@ in_toolchain() {
 
 # The vendored tree carries sources only; build the mtl-dev image if it
 # is missing, then compile the compiler and the simulator inside it the
-# first time (or after a clean).
+# first time, after a clean, or when a source is newer than they are
+# (lapin's natives changed the compiler's tables and the simulator).
 ensure_toolchain() {
   if ! docker image inspect mtl-dev >/dev/null 2>&1; then
     docker build --platform linux/amd64 -t mtl-dev "$ROOT/vendor/metal"
   fi
-  if [[ ! -x "$ROOT/vendor/metal/compiler/mtl_comp/mtl_comp" ]] \
-    || [[ ! -x "$ROOT/vendor/metal/compiler/mtl_simu/mtl_simu" ]]; then
-    in_toolchain "make -C $METAL/compiler"
+  local comp="$ROOT/vendor/metal/compiler/mtl_comp/mtl_comp"
+  local simu="$ROOT/vendor/metal/compiler/mtl_simu/mtl_simu"
+  if [[ ! -x "$comp" ]] || [[ ! -x "$simu" ]] \
+    || [[ -n "$(find "$ROOT/vendor/metal/compiler" \( -name '*.c' -o -name '*.cpp' -o -name '*.h' \) \
+      \( -newer "$comp" -o -newer "$simu" \) -print -quit)" ]]; then
+    in_toolchain "make -C $METAL/compiler/vcomp libvcomp.a && make -C $METAL/compiler"
   fi
 }
 
@@ -64,8 +68,13 @@ case "$MODE" in
     out="$(in_toolchain "timeout 8 $METAL/compiler/mtl_simu/mtl_simu --mac 0123456789ab \
       --logs init,vm --source /work/garenne/build/garenne-tests.mtl; true" \
       | perl -pe 's/\e\[[0-9;]*[A-Za-z]|\e\[[su]|\r//g')"
-    echo "$out" | grep -E 'FAIL|got|want|TESTS' || true
-    if echo "$out" | grep -q 'fail=0' && ! echo "$out" | grep -q 'FAIL'; then
+    # A failed test prints "FAIL <name>"; the compiler's listing has
+    # names with FAIL inside them (DNS_SERVFAIL), never at a line's start.
+    # Here-strings, not pipes: grep -q leaves at its first match, and the
+    # echo writing a long output into it would die of SIGPIPE, which
+    # pipefail takes for a failure.
+    grep -E '(^|\] )(FAIL |  got |  want |TESTS )' <<<"$out" || true
+    if grep -q 'fail=0' <<<"$out" && ! grep -qE '(^|\] )FAIL ' <<<"$out"; then
       echo "test suite green"
     else
       echo "test suite RED" >&2
