@@ -87,6 +87,9 @@ pub struct ClapierView {
     setup_code: bool,
     /// The first account may be made from where this page is.
     setup_here: bool,
+    /// What this clapier offers beyond the gestures every clapier has
+    /// (`crate::FEATURES`): the landing says the others are coming.
+    features: &'static [&'static str],
 }
 
 #[derive(Serialize)]
@@ -167,6 +170,7 @@ fn clapier_view(app: &AppState, ip: IpAddr) -> ClapierView {
         email_required: app.email_required,
         setup_code: app.setup_code.is_some(),
         setup_here: app.setup_code.is_some() || access::is_local(ip),
+        features: crate::FEATURES,
     }
 }
 

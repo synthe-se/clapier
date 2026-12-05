@@ -47,6 +47,14 @@ use access::Signed;
 /// Number of requests kept for the status page.
 const HISTORY: usize = 200;
 
+/// The features this clapier offers beyond the gestures every clapier
+/// has, by name, as `GET /api/session` tells the page: the landing shows
+/// those listed as there, the others as coming. A feature joins the list
+/// in the change that makes it work: `sleep` (sleep and wake hours),
+/// `weather` (the weather on its belly), `voice` (text read aloud, a
+/// talking clock), `pairing` (ears paired between two households).
+pub const FEATURES: &[&str] = &[];
+
 /// Who may open an account here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -141,6 +149,8 @@ pub struct AppState {
     pub hashing: tokio::sync::Semaphore,
     /// The lines rabbits open to this burrow (`docs/line.md`).
     pub line: line::Lines,
+    /// The web app's shell, its links made whole from `public_origin`.
+    shell: axum::body::Bytes,
     started: Instant,
     journal: Journal,
 }
@@ -193,7 +203,11 @@ impl AppState {
             format!("{}-{}", &raw[..5], &raw[5..])
         });
         let line_keys = keys::Keys::open(config.state.as_deref())?;
+        let public_origin = config
+            .public_origin
+            .map(|o| o.trim_end_matches('/').to_string());
         Ok(Arc::new(Self {
+            shell: pages::shell(public_origin.as_deref()).into(),
             tree: ContentTree {
                 base: config.base,
                 overlay: config.overlay,
@@ -205,9 +219,7 @@ impl AppState {
             store: store.clone(),
             limits: Limiter::new(),
             hosted: config.hosted,
-            public_origin: config
-                .public_origin
-                .map(|o| o.trim_end_matches('/').to_string()),
+            public_origin,
             passwords: config.passwords,
             registration: config.registration,
             email_required: config.email_required,
@@ -822,7 +834,14 @@ pub fn router(app: Arc<AppState>) -> Router {
         // The web app lives at the root, its files under /assets and its
         // JSON under /api: rabbits only ever ask under /vl. The addresses
         // of before (/_clapier and all below) lead home.
-        .route("/", get(web_shell))
+        // signed out on a hosted clapier, / is what clapier is (the
+        // landing), also at /about for anyone: the only pages for search
+        // engines
+        .route("/", get(web_landing))
+        .route("/about", get(web_landing))
+        // the door has an address of its own, to be linked to
+        .route("/signin", get(web_shell))
+        .route("/register", get(web_shell))
         // the setup page has an address of its own, to be linked to
         .route("/wake", get(web_shell))
         // the person's own pages, and the doors a link opens (the token
@@ -881,24 +900,44 @@ img-src 'self' data:; font-src 'self'; connect-src 'self' http://192.168.0.1; \
 frame-ancestors 'none'; base-uri 'none'; form-action 'self' http://192.168.0.1; object-src 'none'";
 
 fn web_response(asset: pages::Asset) -> Response {
-    let cache = if asset.immutable {
+    web_page(asset.mime, asset.immutable, Body::from(asset.bytes))
+}
+
+fn web_page(mime: &'static str, immutable: bool, body: Body) -> Response {
+    let cache = if immutable {
         "public, max-age=31536000, immutable"
     } else {
         // the shell names the current build's files: always asked again
         "no-cache"
     };
     Response::builder()
-        .header(header::CONTENT_TYPE, asset.mime)
+        .header(header::CONTENT_TYPE, mime)
         .header(header::CACHE_CONTROL, cache)
         .header(header::CONTENT_SECURITY_POLICY, CSP)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
-        .body(Body::from(asset.bytes))
+        .body(body)
         .expect("static response")
 }
 
-async fn web_shell() -> Response {
-    web_response(pages::index())
+/// The landing: what clapier is, for anyone, search engines included.
+async fn web_landing(State(app): State<Arc<AppState>>) -> Response {
+    web_page(
+        "text/html; charset=utf-8",
+        false,
+        Body::from(app.shell.clone()),
+    )
+}
+
+/// Every other page of the web app: a person's own, or a door. Nothing
+/// there for a search engine to keep.
+async fn web_shell(State(app): State<Arc<AppState>>) -> Response {
+    let mut page = web_landing(State(app)).await;
+    page.headers_mut().insert(
+        header::HeaderName::from_static("x-robots-tag"),
+        header::HeaderValue::from_static("noindex"),
+    );
+    page
 }
 
 /// The setup page's service worker, at the root so that it may keep
