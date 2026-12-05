@@ -12,9 +12,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-
-# the accounts' queries are checked at compile time from .sqlx/, never a database
-env:
+  # the accounts' queries are checked at compile time from .sqlx/, never a database
   SQLX_OFFLINE: "true"
 
 jobs:
