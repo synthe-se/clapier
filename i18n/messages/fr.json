@@ -769,7 +769,7 @@
 	"landing_signed_body": "Il ne prend que les programmes et les mises à jour signés par son serveur.",
 	"landing_rescue_title": "Un programme de secours",
 	"landing_rescue_body": "Aucune mise à jour ne le réécrit. Si l’une échoue, le lapin ouvre un réseau « Nabaztag-secours » et reprend le fichier depuis un téléphone.",
-	"landing_wifi_body": "Le lapin de 2006 ne connaissait que le WEP et le premier WPA. Nos correctifs, acceptés dans nabgcc, lui ont fait rejoindre proprement un réseau WPA2. lapin y ajoute le WPA3, y compris le mode mixte WPA2/WPA3 des box récentes.",
+	"landing_wifi_body": "Le lapin de 2006 ne connaissait que le WEP et le premier WPA. Nos correctifs, acceptés dans nabgcc, lui font rejoindre proprement un réseau WPA2, y compris sur les box en mode mixte WPA2/WPA3. lapin y ajoute le WPA3 lui-même.",
 	"landing_wifi_others": "D’autres projets reprennent ces correctifs tels quels :",
 	"landing_wifi_title": "WPA2, puis WPA3",
 	"landing_audit": "Pas encore audité par un tiers.",

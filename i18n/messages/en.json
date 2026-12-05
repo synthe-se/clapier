@@ -769,7 +769,7 @@
 	"landing_signed_body": "It takes only programs and updates signed by its server.",
 	"landing_rescue_title": "A rescue program",
 	"landing_rescue_body": "No update rewrites it. If one fails, the rabbit opens a “Nabaztag-secours” network and takes the file again from a phone.",
-	"landing_wifi_body": "The rabbit of 2006 only knew WEP and the first WPA. Our fixes, accepted into nabgcc, made it join a WPA2 network properly. lapin adds WPA3, including the mixed WPA2/WPA3 mode of recent boxes.",
+	"landing_wifi_body": "The rabbit of 2006 only knew WEP and the first WPA. Our fixes, accepted into nabgcc, make it join a WPA2 network properly, including on boxes in mixed WPA2/WPA3 mode. lapin adds WPA3 itself.",
 	"landing_wifi_others": "Other projects take these fixes as they are:",
 	"landing_wifi_title": "WPA2, then WPA3",
 	"landing_audit": "Not yet audited by a third party.",
