@@ -38,6 +38,12 @@ struct Rabbit {
 
 impl Rabbit {
     async fn call(b: &Burrow, mac: &'static str) -> Rabbit {
+        Rabbit::call_as(b, mac, "0.17.0").await
+    }
+
+    /// The same, as a garenne of `version` (from 0.20.0, its head held
+    /// records a voice: `talk.mtl`).
+    async fn call_as(b: &Burrow, mac: &'static str, version: &str) -> Rabbit {
         let key = b
             .app
             .store
@@ -47,8 +53,8 @@ impl Rabbit {
         let nr = [0x42; 8];
         let mut sock = TcpStream::connect(b.addr).await.unwrap();
         let request = format!(
-            "GET /vl/line?m={mac}&v=0.17.0&n={}&k={} HTTP/1.1\r\nHost: clapier.local\r\n\
-             User-Agent: garenne/0.17.0\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n",
+            "GET /vl/line?m={mac}&v={version}&n={}&k={} HTTP/1.1\r\nHost: clapier.local\r\n\
+             User-Agent: garenne/{version}\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n",
             clapier_line::auth::hex(&nr),
             key.id()
         );
@@ -76,7 +82,13 @@ impl Rabbit {
         assert_eq!(welcome.body[1], 1, "a keyed line");
         let ns: [u8; 8] = welcome.body[4..12].try_into().unwrap();
         r.session = key.session(&mac_bytes(mac), &nr, &ns);
-        r.send(Kind::Hello, 1, b"garenne 0.17.0", true).await;
+        r.send(
+            Kind::Hello,
+            1,
+            format!("garenne {version}").as_bytes(),
+            true,
+        )
+        .await;
         for _ in 0..100 {
             if b.app.line.hub.line(mac).is_some_and(|l| l.keyed) {
                 return r;
@@ -115,6 +127,26 @@ impl Rabbit {
             }
             self.buf.extend_from_slice(&chunk[..n]);
         }
+    }
+
+    /// Its head held, a voice recorded and let go, as talk.mtl sends it:
+    /// the codec's blocks in VOICE frames, then how many bytes went
+    /// (`said`, to tell a voice that did not come whole).
+    async fn speaks(&mut self, adpcm: &[u8], said: usize) {
+        use clapier_line::session::voice;
+        self.send(
+            Kind::Voice,
+            0,
+            &[voice::BEGIN, voice::IMA_ADPCM, 0x1f, 0x40],
+            false,
+        )
+        .await;
+        for part in adpcm.chunks(1023) {
+            self.send(Kind::Voice, 0, &[&[voice::DATA], part].concat(), false)
+                .await;
+        }
+        let end = [&[voice::END][..], &(said as u32).to_be_bytes()].concat();
+        self.send(Kind::Voice, 0, &end, false).await;
     }
 
     /// garenne found its ears again where a hand left them.
@@ -840,4 +872,189 @@ async fn a_voice_or_a_sound_reaches_the_partner_and_no_one_else() {
         .await;
     assert_eq!((a.status, a.code().as_str()), (422, "message_shape"));
     assert!(noisette.order(Duration::from_millis(100)).await.is_none());
+}
+
+/// A second of a voice as the rabbit's codec records it: 16 blocks of
+/// IMA ADPCM at 8 kHz.
+fn head_voice() -> Vec<u8> {
+    let tone: Vec<i16> = (0..16 * clapier::adpcm::SAMPLES)
+        .map(|i| ((i as f64 * 440.0 * std::f64::consts::TAU / 8000.0).sin() * 9000.0) as i16)
+        .collect();
+    clapier::adpcm::encode(&tone)
+}
+
+/// Violet's gesture: the head held, a voice, let go. It goes up the
+/// rabbit's keyed line and its partner plays it; the rabbit is told what
+/// became of it, each time.
+#[tokio::test]
+async fn a_voice_from_the_rabbits_head_reaches_its_partner() {
+    let tools = tempfile::tempdir().unwrap();
+    let h = home_with(Some(stand_in_lame(tools.path()))).await;
+    let (b, lea) = (&h.b, &h.lea);
+    let voice = head_voice();
+    assert_eq!(voice.len(), 4096);
+    // not paired: its line comes up and a hold stays its reboot (nothing
+    // said); a voice sent anyway has nobody to go to
+    let mut garen = Rabbit::call_as(b, GAREN, "0.20.0").await;
+    assert_eq!(garen.order(Duration::from_millis(300)).await, None);
+    garen.speaks(&voice, voice.len()).await;
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk alone"));
+
+    // paired: both are told a hold talks, Noisette at once, an older
+    // garenne never
+    let mut noisette = Rabbit::call_as(b, NOISETTE, "0.20.0").await;
+    let a = lea
+        .call(
+            b,
+            "POST",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": NOISETTE }),
+        )
+        .await;
+    assert_eq!(a.status, 204, "{}", a.text());
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk on"));
+    assert_eq!(noisette.order(SOON).await.as_deref(), Some("talk on"));
+
+    // the voice: Noisette is told to play it, then Garen that it went
+    garen.speaks(&voice, voice.len()).await;
+    let play = noisette
+        .order(Duration::from_secs(5))
+        .await
+        .expect("an order");
+    let path = play.strip_prefix("play ").expect("a play order");
+    assert!(
+        path.starts_with("/vl/msg/") && path.ends_with(".mp3"),
+        "{path}"
+    );
+    assert_eq!(
+        garen.order(Duration::from_secs(5)).await.as_deref(),
+        Some("talk sent")
+    );
+    // LAME was given a WAV and asked for the rabbit's MP3
+    let args = std::fs::read_to_string(tools.path().join("args")).unwrap();
+    assert!(
+        args.starts_with("--quiet -t -m m --resample 32 --cbr -b 48 "),
+        "{args}"
+    );
+    let got = common::send(b.addr, "GET", &format!("{path}?m={NOISETTE}"), &[], b"").await;
+    assert_eq!(
+        (got.status, got.body.as_slice()),
+        (200, &b"\xff\xfb\x30\xc4 a frame"[..])
+    );
+    assert!(
+        common::audit(b)
+            .await
+            .iter()
+            .any(|e| e.action == "message.sent" && e.rabbit.as_deref() == Some(GAREN))
+    );
+
+    // a voice that did not come whole is not played
+    garen.speaks(&voice[..2048], voice.len()).await;
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk failed"));
+    // nor one that is not the codec's blocks
+    garen.speaks(&voice[..2047], 2047).await;
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk failed"));
+    assert_eq!(noisette.order(Duration::from_millis(300)).await, None);
+
+    // a line that comes up paired is told at once
+    drop(noisette);
+    common::rabbit::until("Noisette's line down", || !b.app.line.hub.is_up(NOISETTE)).await;
+    let mut noisette = Rabbit::call_as(b, NOISETTE, "0.20.0").await;
+    assert_eq!(noisette.order(SOON).await.as_deref(), Some("talk on"));
+
+    // unpaired: a hold is their reboot again
+    let a = lea
+        .call(
+            b,
+            "DELETE",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(a.status, 204, "{}", a.text());
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk off"));
+    assert_eq!(noisette.order(SOON).await.as_deref(), Some("talk off"));
+}
+
+/// On an open line anyone speaks in a rabbit's name: a voice sent there
+/// is nobody's, and goes nowhere.
+#[tokio::test]
+async fn a_voice_on_an_open_line_goes_nowhere() {
+    use clapier_line::session::voice;
+    let tools = tempfile::tempdir().unwrap();
+    let h = home_with(Some(stand_in_lame(tools.path()))).await;
+    let (b, lea) = (&h.b, &h.lea);
+    let a = lea
+        .call(
+            b,
+            "POST",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": NOISETTE }),
+        )
+        .await;
+    assert_eq!(a.status, 204);
+    let mut noisette = Rabbit::call(b, NOISETTE).await;
+    let mut stranger = common::rabbit::Rabbit::call(b.addr, "/vl/line", GAREN, None, None)
+        .await
+        .unwrap();
+    let clip = head_voice();
+    stranger
+        .send(
+            Kind::Voice,
+            0,
+            &[voice::BEGIN, voice::IMA_ADPCM, 0x1f, 0x40],
+            false,
+        )
+        .await;
+    for part in clip.chunks(1023) {
+        stranger
+            .send(Kind::Voice, 0, &[&[voice::DATA], part].concat(), false)
+            .await;
+    }
+    let end = [&[voice::END][..], &(clip.len() as u32).to_be_bytes()].concat();
+    stranger.send(Kind::Voice, 0, &end, false).await;
+    assert_eq!(noisette.order(Duration::from_millis(500)).await, None);
+    assert!(!tools.path().join("args").exists(), "LAME was never run");
+}
+
+/// Its partner away: the rabbit is told, and nothing is kept for later.
+#[tokio::test]
+async fn a_voice_for_a_partner_away_is_not_kept() {
+    let tools = tempfile::tempdir().unwrap();
+    let port = control_port();
+    let lame = stand_in_lame(tools.path());
+    let b = burrow(|c| {
+        c.ctl_port = port.port;
+        c.lame = Some(lame);
+    })
+    .await;
+    tokio::spawn(clapier::line::follow(b.app.clone()));
+    let lea = set_up(&b, "Léa").await;
+    let chez_lea = household(&b, &lea).await;
+    // Noisette was never heard: owned, but away
+    rabbit_calls(&b, GAREN).await;
+    give(&b, GAREN, &chez_lea).await;
+    give(&b, NOISETTE, &chez_lea).await;
+    let a = lea
+        .call(
+            &b,
+            "POST",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": NOISETTE }),
+        )
+        .await;
+    assert_eq!(a.status, 204, "{}", a.text());
+    let mut garen = Rabbit::call_as(&b, GAREN, "0.20.0").await;
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk on"));
+    let voice = head_voice();
+    garen.speaks(&voice, voice.len()).await;
+    assert_eq!(garen.order(SOON).await.as_deref(), Some("talk away"));
+    assert!(!tools.path().join("args").exists(), "LAME was never run");
+    assert!(
+        !b.overlay()
+            .join("rabbits")
+            .join(NOISETTE)
+            .join("vl/msg")
+            .exists()
+    );
 }

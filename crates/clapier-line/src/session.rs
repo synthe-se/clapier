@@ -162,6 +162,29 @@ impl Chatter {
     }
 }
 
+/// A voice the rabbit records while its head is held (garenne's
+/// `talk.mtl`), sent as it comes in VOICE frames, each a part and its
+/// bytes: BEGIN (the format, 1 for the codec's IMA ADPCM in 256-byte
+/// blocks, and the rate), DATA (the blocks, in order), END (how many
+/// bytes were sent, four bytes: all came or nothing is kept), CANCEL.
+/// On a keyed line only; kept in memory up to [`MAX`](voice::MAX), ten
+/// seconds, and handed over whole.
+pub mod voice {
+    pub const BEGIN: u8 = 1;
+    pub const DATA: u8 = 2;
+    pub const END: u8 = 3;
+    pub const CANCEL: u8 = 4;
+    pub const IMA_ADPCM: u8 = 1;
+    /// 159 blocks of 256 bytes: ten seconds at 8 kHz.
+    pub const MAX: usize = 40_704;
+}
+
+/// The voice a line is in the middle of.
+struct Voice {
+    rate: u16,
+    bytes: Vec<u8>,
+}
+
 /// Runs the line to its end. `stream` is the upgraded connection.
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission) {
     let hub = adm.hub.clone();
@@ -261,6 +284,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
     };
     let silence = hub.config.silence();
     let mut deadline = tokio::time::Instant::now() + silence;
+    let mut said: Option<Voice> = None;
     let why: String = loop {
         tokio::select! {
             frame = wire.recv() => {
@@ -315,6 +339,28 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
                     Some(Kind::Event) => {
                         hub.emit(Event::Said { mac: mac.clone(), text: plain_text(&f.body) });
                     }
+                    // a voice, on the rabbit's own line; on an open one,
+                    // anyone's, nothing of it is kept
+                    Some(Kind::Voice) if keyed => match f.body.split_first() {
+                        Some((&voice::BEGIN, [voice::IMA_ADPCM, hi, lo, ..])) => {
+                            said = Some(Voice { rate: u16::from_be_bytes([*hi, *lo]), bytes: Vec::new() });
+                        }
+                        Some((&voice::DATA, blocks)) => match &mut said {
+                            Some(v) if v.bytes.len() + blocks.len() <= voice::MAX => v.bytes.extend_from_slice(blocks),
+                            // more than a rabbit records: not kept
+                            _ => said = None,
+                        },
+                        Some((&voice::END, total)) => {
+                            let sent = total.get(..4).map(|t| u32::from_be_bytes([t[0], t[1], t[2], t[3]]) as usize);
+                            let (rate, adpcm) = match said.take() {
+                                Some(v) if Some(v.bytes.len()) == sent => (v.rate, v.bytes),
+                                other => (other.map_or(0, |v| v.rate), Vec::new()),
+                            };
+                            hub.emit(Event::Voice { mac: mac.clone(), id, rate, adpcm });
+                        }
+                        _ => said = None,
+                    },
+                    Some(Kind::Voice) => {}
                     Some(Kind::Bye) => break format!("bye: {}", plain_text(f.body.get(2..).unwrap_or_default())),
                     Some(Kind::Hello) | Some(Kind::Welcome) | Some(Kind::Order) | Some(Kind::Key) => {
                         hub.counters.bad_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

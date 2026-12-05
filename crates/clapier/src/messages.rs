@@ -174,7 +174,8 @@ impl Encoder {
         self.lame.is_some()
     }
 
-    /// The MP3 of a WAV already checked (`pcm_of_wav`), made in `work`:
+    /// The MP3 of a WAV already checked (`pcm_of_wav`, or made here from
+    /// a rabbit's own voice), made in `work`:
     /// mono, 32 kHz, CBR 48 kbit/s, no tag.
     async fn mp3(&self, wav: &[u8], work: &FsPath) -> Result<Vec<u8>, &'static str> {
         let lame = self.lame.as_ref().ok_or("no_encoder")?;
@@ -264,6 +265,18 @@ async fn deliver(
     partner: &str,
     mp3: Vec<u8>,
 ) -> Result<StatusCode, ApiError> {
+    keep_and_play(app, partner, mp3).await?;
+    app.audit(
+        Entry::new("message.sent")
+            .account(&me.account.id)
+            .rabbit(from)
+            .ip(me.ip),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn keep_and_play(app: &AppState, partner: &str, mp3: Vec<u8>) -> Result<(), ApiError> {
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -284,14 +297,131 @@ async fn deliver(
         ));
     }
     crate::order(app, partner, &format!("play /vl/msg/{name}")).await?;
-    app.audit(
-        Entry::new("message.sent")
-            .account(&me.account.id)
-            .rabbit(from)
-            .ip(me.ip),
-    )
-    .await;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(())
+}
+
+// ── a voice from the rabbit itself ──
+
+/// The first garenne whose head, held, records a voice (`talk.mtl`).
+const TALKS_FROM: [u32; 3] = [0, 20, 0];
+
+/// Whether a garenne of this version knows the `talk` verb.
+fn talks(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().ok());
+    match [(); 3].map(|()| parts.next().flatten()) {
+        [Some(a), Some(b), Some(c)] => [a, b, c] >= TALKS_FROM,
+        _ => false,
+    }
+}
+
+/// How long the rabbit is given to answer a word on its voice.
+const WORD_TIME: Duration = Duration::from_secs(5);
+
+/// Tells the rabbit `mac`, on its keyed line, whether a hold on its head
+/// talks (`talk on`: it has a partner, and this burrow can make a voice
+/// an MP3) or stays its reboot (`talk off`). `only_on`: said only when
+/// it talks (a line that comes up starts off by itself). Nothing waits
+/// on it: a rabbit that never hears it keeps its reboot.
+pub fn tell_talk(app: &Arc<AppState>, mac: &str, only_on: bool) {
+    let (app, mac) = (app.clone(), mac.to_string());
+    tokio::spawn(async move {
+        let Some(line) = app.line.hub.line(&mac) else {
+            return;
+        };
+        if !line.keyed || !talks(&line.version) {
+            return;
+        }
+        let partner = match app.store.read().await {
+            Ok(mut d) => d.partner_of(&mac).await.ok().flatten(),
+            Err(_) => None,
+        };
+        let on = app.messages.ready() && partner.is_some();
+        if on || !only_on {
+            let verb = if on { "talk on" } else { "talk off" };
+            let _ = app.line.hub.order_on(&mac, line.id, verb, WORD_TIME).await;
+        }
+    });
+}
+
+/// The same to a rabbit and to the partner it has now: after a pair is
+/// made through a relation between two households.
+pub fn tell_pair(app: &Arc<AppState>, mac: &str) {
+    tell_talk(app, mac, false);
+    let (app, mac) = (app.clone(), mac.to_string());
+    tokio::spawn(async move {
+        let partner = match app.store.read().await {
+            Ok(mut d) => d.partner_of(&mac).await.ok().flatten(),
+            Err(_) => None,
+        };
+        if let Some(p) = partner {
+            tell_talk(&app, &p.partner, false);
+        }
+    });
+}
+
+/// A voice the rabbit `mac` recorded, its head held, and sent whole over
+/// its keyed line `line` (docs/partners.md, "A voice from the rabbit"):
+/// made an MP3 and played by its partner, as one sent from the web app.
+/// The rabbit is told what became of it, on that line: `talk sent`,
+/// `away` (its partner cannot be reached), `alone` (it has none), `wait`
+/// (too many lately) or `failed`.
+pub async fn from_rabbit(app: &Arc<AppState>, mac: &str, line: u64, rate: u16, adpcm: Vec<u8>) {
+    let word = voice_said(app, mac, rate, &adpcm).await;
+    tracing::info!(
+        "🐰 {mac}: a voice of {} bytes from its head: {word}",
+        adpcm.len()
+    );
+    let _ = app
+        .line
+        .hub
+        .order_on(mac, line, &format!("talk {word}"), WORD_TIME)
+        .await;
+}
+
+async fn voice_said(app: &Arc<AppState>, mac: &str, rate: u16, adpcm: &[u8]) -> &'static str {
+    let partner = match app.store.read().await {
+        Ok(mut d) => match d.partner_of(mac).await {
+            Ok(p) => p.map(|p| p.partner),
+            Err(_) => return "failed",
+        },
+        Err(_) => return "failed",
+    };
+    let Some(partner) = partner else {
+        return "alone";
+    };
+    if app.limits.take(&format!("voice:{mac}"), SEND).is_err() {
+        return "wait";
+    }
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return "failed";
+    };
+    if !app.messages.ready() {
+        return "failed";
+    }
+    if !crate::partners::reachable(app, &partner) {
+        return "away";
+    }
+    // the codec's rates, and whole blocks: anything else is not a voice
+    let pcm = match crate::adpcm::decode(adpcm) {
+        Some(pcm) if (8000..=16000).contains(&rate) => pcm,
+        _ => return "failed",
+    };
+    let wav = crate::services::voice::write_wav(rate as u32, &pcm);
+    let work = inbox(&overlay, &partner);
+    if tokio::fs::create_dir_all(&work).await.is_err() {
+        return "failed";
+    }
+    let Ok(mp3) = app.messages.mp3(&wav, &work).await else {
+        return "failed";
+    };
+    match keep_and_play(app, &partner, mp3).await {
+        Ok(()) => {
+            app.audit(Entry::new("message.sent").rabbit(mac)).await;
+            "sent"
+        }
+        Err(e) if e.code == "rabbit_away" || e.code == "no_reply" => "away",
+        Err(_) => "failed",
+    }
 }
 
 /// Where a rabbit's messages wait: its own folder, which only its

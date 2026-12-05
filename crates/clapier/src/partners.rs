@@ -392,6 +392,9 @@ async fn api_pair(
             f => f.into(),
         })?;
     d.commit().await?;
+    // a hold on their heads talks from now on
+    crate::messages::tell_talk(&app, &mac, false);
+    crate::messages::tell_talk(&app, &req.partner, false);
     app.audit(
         Entry::new("partner.paired")
             .account(&me.account.id)
@@ -411,8 +414,14 @@ async fn api_unpair(
 ) -> Result<StatusCode, ApiError> {
     let o = owned_rabbit(&app, &me, &mac).await?;
     let mut d = app.store.write().await?;
+    let partner = d.partner_of(&mac).await?.map(|p| p.partner);
     let was = d.unpair(&o.household, &mac).await?;
     d.commit().await?;
+    // a hold on their heads is their reboot again
+    crate::messages::tell_talk(&app, &mac, false);
+    if let Some(partner) = &partner {
+        crate::messages::tell_talk(&app, partner, false);
+    }
     if was {
         app.audit(
             Entry::new("partner.unpaired")

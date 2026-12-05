@@ -341,6 +341,10 @@ async fn api_offer(
         .await
         .map_err(wall)?;
     d.commit().await?;
+    // paired: a hold on their heads talks from now on
+    if let (Some(_), Some(mac)) = (&pair, &req.mac) {
+        crate::messages::tell_pair(&app, mac);
+    }
     let mut entry = Entry::new(if pair.is_some() {
         "partner.paired"
     } else {

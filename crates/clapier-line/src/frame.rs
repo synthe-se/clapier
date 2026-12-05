@@ -42,6 +42,9 @@ pub enum Kind {
     Bye = 8,
     /// Server: the rabbit's key, 32 bytes.
     Key = 9,
+    /// Rabbit, on a keyed line: a part of a voice it records
+    /// (`session::voice`).
+    Voice = 10,
 }
 
 impl Kind {
@@ -56,6 +59,7 @@ impl Kind {
             7 => Kind::Pong,
             8 => Kind::Bye,
             9 => Kind::Key,
+            10 => Kind::Voice,
             _ => return None,
         })
     }

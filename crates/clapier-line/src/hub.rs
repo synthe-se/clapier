@@ -162,6 +162,16 @@ pub enum Event {
         mac: String,
         key_id: String,
     },
+    /// A voice the rabbit recorded and sent whole over its keyed line
+    /// `id` (`session::voice`): the codec's blocks, at `rate` hertz.
+    /// Empty when what came was not what the rabbit said it sent: it
+    /// still waits for a word on it.
+    Voice {
+        mac: String,
+        id: u64,
+        rate: u16,
+        adpcm: Vec<u8>,
+    },
 }
 
 /// Why a call does not open a line: the HTTP status it gets, and the

@@ -6,6 +6,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod adpcm;
 pub mod brain;
 pub mod claim;
 pub mod claim_token;

@@ -330,6 +330,10 @@ pub async fn follow(app: Arc<AppState>) {
                     });
                 }
                 app.fleet.seen_http(&mac, peer.ip(), false, now);
+                // its own line: a hold on its head talks, if it has a partner
+                if keyed {
+                    crate::messages::tell_talk(&app, &mac, true);
+                }
                 // a call with a claim token in its path: perhaps the
                 // rabbit a person set up, come to be claimed
                 if let Some(token) = via {
@@ -366,6 +370,18 @@ pub async fn follow(app: Arc<AppState>) {
                     pulse.mac = Some(mac);
                     app.fleet.pulse(peer.ip(), pulse, now);
                 }
+            }
+            // a voice from the rabbit's head, for its partner
+            Event::Voice {
+                mac,
+                id,
+                rate,
+                adpcm,
+            } => {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    crate::messages::from_rabbit(&app, &mac, id, rate, adpcm).await;
+                });
             }
             Event::Said { mac, text } => {
                 // its log lines are many and anyone's on an open line: kept
