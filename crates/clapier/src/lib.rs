@@ -1327,6 +1327,47 @@ async fn within_quota(
     Ok(())
 }
 
+/// Uploads read at once. Each is held whole in memory until it is kept
+/// (a sound, 4 MiB at most; an image, a quarter of that): 16 MiB in all,
+/// whoever sends them, on a server given 512 MiB (a Raspberry Pi 1 has
+/// that much in all). A fifth waits for a turn, its bytes unread.
+static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// How long an upload may take to arrive, holding its turn (4 MiB at
+/// 35 KB/s, a slow phone's), and how long one waits for a turn before
+/// it is refused (`busy`).
+const UPLOAD_TIME: Duration = Duration::from_secs(120);
+
+/// An upload's bytes, `limit` at most (`None` beyond), read in its turn;
+/// the turn is held until what was read is kept.
+async fn read_upload(
+    body: Body,
+    limit: usize,
+) -> Result<
+    (
+        tokio::sync::SemaphorePermit<'static>,
+        Option<axum::body::Bytes>,
+    ),
+    ApiError,
+> {
+    let busy = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy");
+    let turn = tokio::time::timeout(UPLOAD_TIME, UPLOADS.acquire())
+        .await
+        .map_err(|_| busy())?
+        .map_err(|_| busy())?;
+    match tokio::time::timeout(UPLOAD_TIME, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok((turn, Some(bytes))),
+        Ok(Err(e))
+            if std::error::Error::source(&e)
+                .is_some_and(|e| e.is::<http_body_util::LengthLimitError>()) =>
+        {
+            Ok((turn, None))
+        }
+        Ok(Err(_)) => Err(ApiError::new(StatusCode::BAD_REQUEST, "upload_broken")),
+        Err(_) => Err(ApiError::new(StatusCode::REQUEST_TIMEOUT, "upload_slow")),
+    }
+}
+
 /// Keeps an uploaded firmware (a `.sim`, or a raw image) where the
 /// rabbits can fetch it. Nothing that is not a firmware is kept.
 async fn api_firmware_upload(
@@ -1334,11 +1375,13 @@ async fn api_firmware_upload(
     me: Signed,
     Path(name): Path<String>,
     Query(q): Query<ForHousehold>,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Result<Json<Reply>, ApiError> {
     let (home, _) = upload_target(&app, &me, &q).await?;
     let name = firmware::file_name(&name)?;
-    let bin = firmware::image(&body)?;
+    // a `.sim` is the image in hex, framed: twice its size and a little
+    let (_turn, body) = read_upload(body, 2 * firmware::MAX + 64).await?;
+    let bin = firmware::image(&body.ok_or(firmware::Rejected::Size)?)?;
     let dir = home.join("vl/fw");
     let _counted = KEEPING.lock().await;
     within_quota(&app, &home, &dir.join(&name), bin.len()).await?;
@@ -1395,14 +1438,13 @@ async fn api_sound_upload(
     me: Signed,
     Path(name): Path<String>,
     Query(q): Query<ForHousehold>,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> Result<Json<Reply>, ApiError> {
     let unprocessable = |code| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code);
     let (home, _) = upload_target(&app, &me, &q).await?;
     let name = sound_name(&name).ok_or_else(|| unprocessable("sound_name"))?;
-    if body.len() > SOUND_MAX {
-        return Err(unprocessable("sound_size"));
-    }
+    let (_turn, body) = read_upload(body, SOUND_MAX).await?;
+    let body = body.ok_or_else(|| unprocessable("sound_size"))?;
     if !looks_like_mp3(&body) {
         return Err(unprocessable("sound_shape"));
     }

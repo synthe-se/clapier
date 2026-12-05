@@ -36,7 +36,7 @@ serde_json = "1"
 sha2 = "0.11"
 getrandom = "0.4"
 http = "1"
-http-body-util = "0.1"
+http-body-util = { version = "0.1", features = ["channel"] }
 # outgoing mail goes through JMAP over HTTPS: hyper's client (axum already carries hyper),
 # rustls with ring, the system's trust roots
 hyper = { version = "1", features = ["client", "http1"] }

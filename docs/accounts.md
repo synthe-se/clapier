@@ -227,6 +227,21 @@ when it spent a ceremony (begun within the sign-in limit); a try that
 names no one is not worth a write. Tested:
 `refusals_at_the_doors_take_no_write_lock`.
 
+**What one person can make it hold in memory** (a hosted clapier is
+given 512 MiB, a Raspberry Pi 1 has as much in all):
+- uploads are read four at a time on the whole clapier, a fifth waiting
+  for a turn with its bytes unread (two minutes, then `busy`); a sound
+  is 4 MiB at most and an image a quarter of that, each given two
+  minutes to arrive: 16 MiB in all;
+- *Download everything* is sent as it is written, a file read 64 KiB at
+  a time with four chunks waiting at most: about 320 KiB per export,
+  whatever the households' files weigh;
+- the setup page's lapin is found reading one image at a time, the best
+  so far kept: two images in memory (124 KiB each at most).
+
+Tested: `uploads_are_read_four_at_a_time_and_four_mib_at_most`,
+`an_export_is_sent_as_it_is_written`.
+
 **Open doors.** A hosted clapier that sends mail takes registrations from
 anybody by default (`--registration invite` closes them; without mail it
 is by invitation, as nothing could prove an address). What keeps that

@@ -12,7 +12,6 @@
 //!   codes, address, sessions, pending links and invitations; its lines
 //!   of the audit trail lose the account and the address.
 
-use std::io::Write as _;
 use std::sync::Arc;
 
 use axum::{
@@ -181,11 +180,11 @@ async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Resp
     }
     let audit = d.audit_entries(Some(&id)).await?;
     drop(d);
-    let mut tar = Tar::default();
-    tar.add(
-        "clapier-export/account.json",
-        &serde_json::to_vec_pretty(&account).unwrap_or_default(),
-    );
+    let mut tar = Vec::new();
+    tar.push(Part::Made(
+        "clapier-export/account.json".into(),
+        serde_json::to_vec_pretty(&account).unwrap_or_default(),
+    ));
     let overlay = app.tree.overlay.clone();
     let mut macs = Vec::new();
     for mut h in households {
@@ -207,10 +206,10 @@ async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Resp
                 macs.push(mac);
             }
         }
-        tar.add(
-            &format!("{base}/household.json"),
-            &serde_json::to_vec_pretty(&h).unwrap_or_default(),
-        );
+        tar.push(Part::Made(
+            format!("{base}/household.json"),
+            serde_json::to_vec_pretty(&h).unwrap_or_default(),
+        ));
         if let Some(overlay) = &overlay {
             let dir = household_dir(overlay, &hid);
             add_folder(&mut tar, &dir.join("vl/sound"), &format!("{base}/sounds")).await;
@@ -233,14 +232,14 @@ async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Resp
             })
         })
         .collect();
-    tar.add(
-        "clapier-export/journal.json",
-        &serde_json::to_vec_pretty(&journal).unwrap_or_default(),
-    );
-    tar.add(
-        "clapier-export/audit.json",
-        &serde_json::to_vec_pretty(&audit).unwrap_or_default(),
-    );
+    tar.push(Part::Made(
+        "clapier-export/journal.json".into(),
+        serde_json::to_vec_pretty(&journal).unwrap_or_default(),
+    ));
+    tar.push(Part::Made(
+        "clapier-export/audit.json".into(),
+        serde_json::to_vec_pretty(&audit).unwrap_or_default(),
+    ));
     app.audit(Entry::new("account.exported").account(&id).ip(me.ip))
         .await;
     Ok((
@@ -252,12 +251,12 @@ async fn api_export(State(app): State<Arc<AppState>>, me: Signed) -> Result<Resp
             ),
             (header::CACHE_CONTROL, "no-store".to_string()),
         ],
-        tar.finish(),
+        stream(tar),
     )
         .into_response())
 }
 
-async fn add_folder(tar: &mut Tar, dir: &std::path::Path, under: &str) {
+async fn add_folder(tar: &mut Vec<Part>, dir: &std::path::Path, under: &str) {
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
         return;
     };
@@ -266,14 +265,108 @@ async fn add_folder(tar: &mut Tar, dir: &std::path::Path, under: &str) {
         if name.starts_with('.') || !e.file_type().await.is_ok_and(|t| t.is_file()) {
             continue;
         }
-        if let Ok(bytes) = tokio::fs::read(e.path()).await {
-            tar.add(&format!("{under}/{name}"), &bytes);
-        }
+        tar.push(Part::File(format!("{under}/{name}"), e.path()));
     }
 }
 
-/// A ustar archive, written whole in memory: plain files only, names up
-/// to 100 bytes (the export's are short).
+/// What an archive holds, in order: bytes made for it (what is kept
+/// about the person, a few kilobytes), or a file, read as it is sent.
+pub enum Part {
+    Made(String, Vec<u8>),
+    File(String, std::path::PathBuf),
+}
+
+/// A file is read this much at a time.
+pub const CHUNK: usize = 64 * 1024;
+
+/// The archive of `parts`, written as it is sent: a file a chunk at a
+/// time, four chunks waiting at most for a slow reader. An export holds
+/// about 320 KiB in memory, whatever the size of the households' files
+/// (50 MB each, and a person may be in several). A file that shrinks
+/// meanwhile is completed with zeros, one that grows is cut at the size
+/// its header said.
+pub fn stream(parts: Vec<Part>) -> axum::body::Body {
+    use tokio::io::AsyncReadExt as _;
+    let (mut tx, body) = http_body_util::channel::Channel::<axum::body::Bytes>::new(4);
+    tokio::spawn(async move {
+        let pad = |len: u64| vec![0u8; ((512 - len % 512) % 512) as usize];
+        for part in parts {
+            match part {
+                Part::Made(name, bytes) => {
+                    let len = bytes.len() as u64;
+                    for chunk in [header(&name, len).to_vec(), bytes, pad(len)] {
+                        if tx.send_data(chunk.into()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Part::File(name, path) => {
+                    let Ok(mut file) = tokio::fs::File::open(&path).await else {
+                        continue;
+                    };
+                    let Ok(len) = file.metadata().await.map(|m| m.len()) else {
+                        continue;
+                    };
+                    if tx
+                        .send_data(header(&name, len).to_vec().into())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut left = len;
+                    while left > 0 {
+                        let mut chunk = vec![0u8; left.min(CHUNK as u64) as usize];
+                        let mut at = 0;
+                        while at < chunk.len() {
+                            match file.read(&mut chunk[at..]).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => at += n,
+                            }
+                        }
+                        left -= chunk.len() as u64;
+                        if tx.send_data(chunk.into()).await.is_err() {
+                            return;
+                        }
+                    }
+                    if tx.send_data(pad(len).into()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = tx.send_data(vec![0u8; 1024].into()).await;
+    });
+    axum::body::Body::new(body)
+}
+
+/// A ustar header: a plain file, its name up to 100 bytes (the export's
+/// are short).
+fn header(name: &str, size: u64) -> [u8; 512] {
+    let mut head = [0u8; 512];
+    let name = name.as_bytes();
+    head[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+    let mut field = |at: usize, len: usize, value: &str| {
+        head[at..at + value.len().min(len)]
+            .copy_from_slice(&value.as_bytes()[..value.len().min(len)]);
+    };
+    field(100, 8, "0000644\0");
+    field(108, 8, "0000000\0");
+    field(116, 8, "0000000\0");
+    field(124, 12, &format!("{size:011o}\0"));
+    field(136, 12, &format!("{:011o}\0", clapier_accounts::now()));
+    field(156, 1, "0");
+    field(257, 6, "ustar\0");
+    field(263, 2, "00");
+    head[148..156].fill(b' ');
+    let sum: u32 = head.iter().map(|&b| u32::from(b)).sum();
+    let sum = format!("{sum:06o}\0 ");
+    head[148..156].copy_from_slice(sum.as_bytes());
+    head
+}
+
+/// A ustar archive, written whole in memory: what [`stream`] sends, for
+/// the tests.
 #[derive(Default)]
 pub struct Tar {
     out: Vec<u8>,
@@ -281,26 +374,8 @@ pub struct Tar {
 
 impl Tar {
     pub fn add(&mut self, name: &str, bytes: &[u8]) {
-        let mut head = [0u8; 512];
-        let name = name.as_bytes();
-        head[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
-        let mut field = |at: usize, len: usize, value: &str| {
-            head[at..at + value.len().min(len)]
-                .copy_from_slice(&value.as_bytes()[..value.len().min(len)]);
-        };
-        field(100, 8, "0000644\0");
-        field(108, 8, "0000000\0");
-        field(116, 8, "0000000\0");
-        field(124, 12, &format!("{:011o}\0", bytes.len()));
-        field(136, 12, &format!("{:011o}\0", clapier_accounts::now()));
-        field(156, 1, "0");
-        field(257, 6, "ustar\0");
-        field(263, 2, "00");
-        head[148..156].fill(b' ');
-        let sum: u32 = head.iter().map(|&b| u32::from(b)).sum();
-        let sum = format!("{sum:06o}\0 ");
-        head[148..156].copy_from_slice(sum.as_bytes());
-        self.out.extend_from_slice(&head);
+        self.out
+            .extend_from_slice(&header(name, bytes.len() as u64));
         self.out.extend_from_slice(bytes);
         let pad = (512 - bytes.len() % 512) % 512;
         self.out.extend(std::iter::repeat_n(0u8, pad));
@@ -308,7 +383,6 @@ impl Tar {
 
     pub fn finish(mut self) -> Vec<u8> {
         self.out.extend(std::iter::repeat_n(0u8, 1024));
-        let _ = self.out.flush();
         self.out
     }
 }
