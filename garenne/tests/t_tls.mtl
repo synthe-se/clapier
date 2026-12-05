@@ -1,0 +1,252 @@
+// The line over TLS (tls.mtl) against the simulator's stand-in natives
+// (mtl_simu/lapin.c: the contract's slots, states and buffers over
+// plaintext records). Whole calls go through the line's own dial, its
+// TCP writes captured (_tls_tx_hook), the server's records fed as TCP
+// data: the handshake, frames both ways, a wrong pin refused and never
+// followed by a plain call, a server that closes, one that cuts, the
+// pause before calling again; a rabbit without a pin, and a firmware
+// without the natives, call in plain as before.
+
+const T_TLS_PIN = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";;
+
+var _t_tls_wire = "";;
+
+fun _t_tls_capture bytes = set _t_tls_wire = strcat _t_tls_wire bytes; 1;;
+
+fun _t_rec type body = strcatlist (ctoa type) :: "\$03\$03" :: (word2 (strlen body)) :: body :: nil;;
+
+// The plain bytes of the application records in s, in order.
+fun _t_tls_plain s i =
+    if (i + 5) > (strlen s) then ""
+    else let strgetword s (i + 3) -> n in
+    strcat (if (strget s i) == 0x17 then strsub s (i + 5) n else "") (_t_tls_plain s (i + 5 + n));;
+
+// 1 when s is records end to end, nothing outside them.
+fun _t_tls_framed s i =
+    if i == (strlen s) then 1
+    else if (i + 5) > (strlen s) then 0
+    else _t_tls_framed s (i + 5 + (strgetword s (i + 3)));;
+
+// The frames in a plain stream, newest first: [type flags len seq ref body].
+fun _t_tls_frames s acc =
+    let ln_head s -> h in
+    if h == nil then acc
+    else let h -> [type flags len seq ref] in
+    let LN_HDR + len + (if (flags & LN_F_TAGGED) != 0 then LN_TAG else 0) -> need in
+    if (strlen s) < need then acc
+    else _t_tls_frames (strsub s need ((strlen s) - need))
+        ([type flags len seq ref (strsub s LN_HDR len)] :: acc);;
+
+fun _t_tls_count l = if l == nil then 0 else 1 + _t_tls_count (tl l);;
+
+fun _t_tls_hello pin = _t_rec 0x16 (strcat "\$02" pin);;
+
+// A call dialed the line's own way, to an address (no name to resolve),
+// its TCP connected: what the rabbit wrote is in _t_tls_wire.
+fun _t_tls_dial =
+    set _t_tls_wire = "";
+    set _ln_key = nil;
+    _ln_dial;
+    if _ln_conn != nil then _tls_tcp_ev _ln_conn TCP_EV_CONNECTED nil else 0;
+    0;;
+
+// The server's half of an open handshake, the upgrade and its welcome.
+fun _t_tls_up =
+    _tls_tcp_ev _ln_conn TCP_EV_DATA (_t_tls_hello (_t_unhex T_TLS_PIN));
+    set _t_tls_wire = "";
+    _tls_tcp_ev _ln_conn TCP_EV_DATA (_t_rec 0x17 (strcat T_LN_101 _t_ln_welcome_open));
+    0;;
+
+fun _t_tls_card =
+    t_true "card lapin 0.2" (tls_card_ok "LAPN lapin0.2 up=1 link=wpa2");
+    t_true "card lapin 0.10" (tls_card_ok "LAPN lapin0.10 up=1");
+    t_true "card lapin 1.0" (tls_card_ok "LAPN lapin1.0");
+    t_true "card lapin 0.1, no natives" (!tls_card_ok "LAPN lapin0.1 up=1 link=wpa2");
+    t_true "card r3, no natives" (!tls_card_ok "no identity card: the C firmware");
+    t_true "card nonsense" (!tls_card_ok "LAPN lapinX.2 up");
+    t_true "no card" (!tls_card_ok nil);
+    t_eq "sni for a name" (_tls_sni "clapier.example.org") "clapier.example.org";
+    t_eq "no sni for an address" (_tls_sni "192.168.1.1") "";
+    0;;
+
+// The choice of the way: TLS only with a pin, on a firmware that has it.
+fun _t_tls_choice =
+    keysSet nil nil;
+    set tls_native = 1;
+    t_int "no pin: the plain line" _ln_transport (-2);
+    t_int "no pin: no slot taken" ((tlsState 0) + (tlsState 1)) 0;
+    keysSet T_TLS_PIN nil;
+    set tls_native = 0;
+    t_int "r3 or lapin 0.1: the plain line" _ln_transport (-2);
+    t_int "r3 or lapin 0.1: the natives untouched" ((tlsState 0) + (tlsState 1)) 0;
+    set tls_native = 1;
+    let _ln_transport -> s in
+    (
+        t_int "a pin: a slot" s 0;
+        t_int "a pin: handshaking" (tlsState s) 1
+    );
+    // a slot left behind is taken back
+    tlsStart "";
+    t_int "both slots taken" ((tlsState 0) + (tlsState 1)) 2;
+    set _tls_slot = -1;
+    t_int "the slots taken back" (tls_begin "x") 0;
+    tls_close nil 1;
+    t_int "both slots free" ((tlsState 0) + (tlsState 1)) 0;
+    0;;
+
+// A whole call over TLS: the line's dial, the handshake, frames both ways,
+// then the server's close_notify.
+fun _t_tls_call =
+    set _ln_fails = 0;
+    _t_tls_dial;
+    t_int "a pin: over tls" _ln_tls 1;
+    t_true "tcp to the tls port" (_ln_conn != nil);
+    t_int "tcp to the tls port, 4434" _ln_conn.tcp_rport LN_TLS_PORT;
+    t_eq "the client hello first, alone" _t_tls_wire (_t_rec 0x16 "\$01");
+    set _t_tls_wire = "";
+    // the server's answer in two pieces
+    let _t_tls_hello (_t_unhex T_TLS_PIN) -> h in
+    (
+        _tls_tcp_ev _ln_conn TCP_EV_DATA (strsub h 0 9);
+        t_int "half a handshake: still shaking" _tls_up 0;
+        t_int "nothing said before it is open" (strlen _t_tls_wire) 0;
+        _tls_tcp_ev _ln_conn TCP_EV_DATA (strsub h 9 ((strlen h) - 9))
+    );
+    t_int "open" _tls_up 1;
+    t_true "the handshake timed" (tls_open_ms != nil);
+    t_true "only records on the wire" (_t_tls_framed _t_tls_wire 0);
+    _t_contains "the upgrade inside tls" (_t_tls_plain _t_tls_wire 0)
+        (strcatlist "GET /vl/line?m=" :: (hex_str net_mac) :: nil);
+    _t_contains "the upgrade, whole" (_t_tls_plain _t_tls_wire 0) "Upgrade: clapier/1\13\10\13\10";
+    set _t_tls_wire = "";
+    // the 101 and the welcome, in one record
+    _tls_tcp_ev _ln_conn TCP_EV_DATA (_t_rec 0x17 (strcat T_LN_101 _t_ln_welcome_open));
+    t_int "line up over tls" _ln_state LN_UP;
+    let _t_tls_frames (_t_tls_plain _t_tls_wire 0) nil -> fs in
+    (
+        t_int "two frames back" (_t_tls_count fs) 2;
+        let hd (tl fs) -> [type _ _ seq _ _] in
+            (t_int "hello inside tls" type LN_HELLO; t_int "hello first" seq 1);
+        let hd fs -> [type _ _ _ _ _] in t_int "the pulse inside tls" type LN_PING
+    );
+    _t_contains "summary says tls" line_summary "line up tls";
+    // an order and its answer
+    set _t_tls_wire = "";
+    _tls_tcp_ev _ln_conn TCP_EV_DATA (_t_rec 0x17 (_t_ln_frame LN_ORDER 2 0 "color 0a0b0c"));
+    t_int "the order carried out" leds_breath_color 0x0a0b0c;
+    let _t_tls_frames (_t_tls_plain _t_tls_wire 0) nil -> fs in
+    let hd fs -> [type _ _ _ ref body] in
+    (
+        t_int "answer inside tls" type LN_ANSWER;
+        t_int "answer to the order" ref 2;
+        t_eq "answer's body" body "ok"
+    );
+    // two records in one segment, an order split across them
+    set _t_tls_wire = "";
+    let _t_ln_frame LN_ORDER 3 0 "color 010203" -> f in
+    _tls_tcp_ev _ln_conn TCP_EV_DATA
+        (strcat (_t_rec 0x17 (strsub f 0 5)) (_t_rec 0x17 (strsub f 5 ((strlen f) - 5))));
+    t_int "an order across two records" leds_breath_color 0x010203;
+    // the server closes: close_notify, ours back, the slot free
+    set _t_tls_wire = "";
+    _tls_tcp_ev _ln_conn TCP_EV_DATA (_t_rec 0x15 "\$01\$00");
+    t_int "closed: waiting" _ln_state LN_WAIT;
+    _t_contains "closed by the server" _ln_why "closed by the server";
+    t_eq "our close_notify" _t_tls_wire (_t_rec 0x15 "\$01\$00");
+    t_int "the slot free" (tlsState 0) 0;
+    t_int "the transport let go" _tls_slot (-1);
+    let _ln_next_ms - time_ms -> p in
+        t_true "then the first pause, 1 to 2 s" ((p >= 900) && (p <= LN_BACKOFF_MIN_MS));
+    0;;
+
+// A cut: TCP closed with no close_notify is an error, and the pause grows.
+fun _t_tls_cut =
+    _t_tls_dial;
+    _t_tls_up;
+    t_int "up again over tls" _ln_state LN_UP;
+    _tls_tcp_ev _ln_conn TCP_EV_CLOSED nil;
+    t_int "cut: waiting" _ln_state LN_WAIT;
+    _t_contains "cut short" _ln_why "cut short";
+    t_int "cut: the slot free" (tlsState 0) 0;
+    let _ln_next_ms - time_ms -> p in
+        t_true "the second pause, 2 to 4 s" ((p >= 1900) && (p <= (2 * LN_BACKOFF_MIN_MS)));
+    0;;
+
+// The wrong server: refused, the alert sent, ten minutes before the next
+// call, and that call over TLS again, never in plain.
+fun _t_tls_wrong_pin =
+    _t_tls_dial;
+    set _t_tls_wire = "";
+    _tls_tcp_ev _ln_conn TCP_EV_DATA (_t_tls_hello (_t_rep "\$EE" 32));
+    t_int "wrong pin: waiting" _ln_state LN_WAIT;
+    _t_contains "wrong pin: said" _ln_why "bad_certificate";
+    t_eq "wrong pin: the alert sent" _t_tls_wire (_t_rec 0x15 "\$02\$2A");
+    t_int "wrong pin: the slot free" (tlsState 0) 0;
+    t_true "wrong pin: ten minutes" ((_ln_next_ms - time_ms) >= LN_STRANGER_MS);
+    t_true "wrong pin: no line" (_ln_conn == nil);
+    // the next call: TLS again
+    _t_tls_dial;
+    t_int "the next call: tls again" _ln_tls 1;
+    t_int "the next call: the tls port" _ln_conn.tcp_rport LN_TLS_PORT;
+    t_eq "the next call: a client hello" _t_tls_wire (_t_rec 0x16 "\$01");
+    _ln_end "test over" 1;
+    t_int "ended: the slot free" (tlsState 0) 0;
+    0;;
+
+// No pin: the plain line, the same TCP to the same port as before.
+fun _t_tls_plain_call =
+    keysSet nil nil;
+    _t_tls_dial;
+    t_int "no pin: plain" _ln_tls 0;
+    t_int "no pin: the server's own port" _ln_conn.tcp_rport CLAPIER_PORT;
+    t_int "no pin: no slot" ((tlsState 0) + (tlsState 1)) 0;
+    _ln_end "test over" 1;
+    0;;
+
+// The receive window: closed past 4 KB the firmware has not taken,
+// opened again under 2 KB.
+fun _t_tls_window =
+    keysSet T_TLS_PIN nil;
+    _t_tls_dial;
+    set _tls_in = _t_rep "x" 4097;
+    _tls_window;
+    t_int "window closed" _ln_conn.tcp_rwnd 0;
+    set _tls_in = _t_rep "x" 3000;
+    _tls_window;
+    t_int "window still closed" _ln_conn.tcp_rwnd 0;
+    set _tls_in = "";
+    _tls_window;
+    t_int "window open" _ln_conn.tcp_rwnd TCP_WINDOW;
+    _ln_end "test over" 1;
+    0;;
+
+fun t_tls =
+    let CLAPIER_HOST -> kh in
+    let CLAPIER_IP -> ki in
+    let CLAPIER_PORT -> kp in
+    let leds_breath_color -> kc in
+    (
+        set _ln_hook = nil;
+        set _ln_slot_hook = #_t_ln_slot_capture;
+        set _tls_tx_hook = #_t_tls_capture;
+        set CLAPIER_HOST = "192.168.1.1";
+        set CLAPIER_PORT = 80;
+        _t_tls_card;
+        _t_tls_choice;
+        _t_tls_call;
+        _t_tls_cut;
+        _t_tls_wrong_pin;
+        _t_tls_plain_call;
+        _t_tls_window;
+        keysSet nil nil;
+        set tls_native = 0;
+        set _tls_tx_hook = nil;
+        set _ln_slot_hook = nil;
+        set _ln_tls = 0;
+        set _ln_state = LN_IDLE;
+        set CLAPIER_HOST = kh;
+        set CLAPIER_IP = ki;
+        set CLAPIER_PORT = kp;
+        set leds_breath_color = kc
+    );
+    0;;
