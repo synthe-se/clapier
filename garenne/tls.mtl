@@ -29,6 +29,11 @@ const TLS_BUSY_MS = 20;;
 const TLS_IDLE_MS = 250;;
 const TLS_BUSY_FOR_MS = 1500;;   // after bytes taken or given, looked at often this long
 const TLS_IN_MAX = 4096;;
+// After the server's FIN, how long its last records (close_notify among
+// them) may take to be deciphered before the end is taken for a cut:
+// lapin deciphers between the main loop's turns, 512 bytes a step of
+// about 25 ms, a full 16 KB record in about 0.8 s.
+const TLS_FIN_MS = 2000;;
 const TLS_EV_REFUSED = 5;;       // after TCP_EV_ERROR (4): see above
 
 // 1 once the identity card says lapin 0.2 or later: the natives are
@@ -47,6 +52,7 @@ var _tls_shut = 0;;
 var _tls_busy_until = 0;;
 var _tls_start_ms = 0;;
 var _tls_task_on = 0;;
+var _tls_fin_ms = nil;;      // when TCP said the server closed, nil before
 var _tls_tx_hook = nil;;     // test seam: fun [S] I, in place of tcp_write
 var tls_open_ms = nil;;      // the last handshake, from tlsStart to open
 var tls_why = "-";;
@@ -105,6 +111,7 @@ fun tls_close conn dead =
         set _tls_conn = nil;
         set _tls_cb = nil;
         set _tls_tcp_up = 0;
+        set _tls_fin_ms = nil;
         set _tls_in = "";
         set _tls_out = "";
         if conn == nil then 0
@@ -227,12 +234,30 @@ fun _tls_pump =
         if _tls_slot >= 0 then (if _tls_give >= 0 then _tls_flush else 0) else 0
     );;
 
+// The server's FIN, and no close_notify read in the time its last
+// records take: a cut, never the end of the data.
+fun _tls_fin_check =
+    if (_tls_fin_ms == nil) || (_tls_slot < 0) then 0
+    else if (time_ms - _tls_fin_ms) < TLS_FIN_MS then 0
+    else
+    (
+        if _tls_up == 2 then _tls_report TCP_EV_CLOSED nil
+        else
+        (
+            set tls_why = "the connection was cut short";
+            log_send (strcat "tls: " tls_why);
+            _tls_report TCP_EV_ERROR (strcat "tls " tls_why)
+        );
+        if _tls_slot >= 0 then tls_close _tls_conn 1 else 0
+    );;
+
 fun _tls_task task =
     if _tls_slot < 0 then (set _tls_task_on = 0; TaskStop)
     else
     (
         _tls_pump;
-        if (_tls_up == 0) || ((strlen _tls_in) > 0) || ((strlen _tls_out) > 0)
+        _tls_fin_check;
+        if (_tls_up == 0) || (_tls_fin_ms != nil) || ((strlen _tls_in) > 0) || ((strlen _tls_out) > 0)
             || ((_tls_busy_until - time_ms) > 0) then TaskWait TLS_BUSY_MS
         else TaskWait TLS_IDLE_MS
     );;
@@ -258,6 +283,7 @@ fun tls_begin host =
             set _tls_conn = nil;
             set _tls_cb = nil;
             set _tls_tcp_up = 0;
+            set _tls_fin_ms = nil;
             set _tls_up = 0;
             set _tls_in = "";
             set _tls_out = "";
@@ -275,17 +301,13 @@ fun _tls_tcp_ev conn ev data =
     if (conn != _tls_conn) || (_tls_slot < 0) then 0
     else if ev == TCP_EV_CONNECTED then (set _tls_tcp_up = 1; _tls_pump)
     else if ev == TCP_EV_DATA then (set _tls_in = strcat _tls_in data; _tls_pump)
+    // its last records may still be deciphering: the pump reads them,
+    // and _tls_fin_check says what the end was
     else if ev == TCP_EV_CLOSED then
     (
-        _tls_pump;
-        if _tls_slot < 0 then 0
-        else if _tls_up == 2 then _tls_report TCP_EV_CLOSED nil
-        else
-        (
-            set tls_why = "the connection was cut short";
-            _tls_report TCP_EV_ERROR (strcat "tls " tls_why)
-        );
-        if _tls_slot >= 0 then tls_close _tls_conn 1 else 0
+        set _tls_fin_ms = time_ms;
+        set _tls_busy_until = time_ms + TLS_BUSY_FOR_MS;
+        _tls_pump
     )
     else
     (
