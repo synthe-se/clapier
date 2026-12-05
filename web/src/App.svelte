@@ -1,15 +1,17 @@
 <script lang="ts">
 	// The burrow as one person sees it. First who they are (session.svelte.ts): a burrow without
 	// accounts asks for its first, someone signed out finds the door, someone recovering gives
-	// their account a new way in. Then their own: their rabbits and their gestures, the rabbits
-	// nearby that nobody owns yet, the journal of their rabbits; and their account, their
-	// household, "Wake a rabbit". Asked every few seconds while looked at (live.svelte.ts).
+	// their account a new way in. Then their own: their rabbits at a glance and their gestures,
+	// the rabbits nearby that nobody owns yet (at home), the journal (for the one running the
+	// clapier); and their account, their household, "Wake a rabbit". Asked every few seconds
+	// while looked at (live.svelte.ts).
 	import { m } from '#lib/paraglide/messages.js';
 	import '#lib/i18n.svelte.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
-	import { duration, num } from '#lib/i18n.svelte.ts';
+	import { duration } from '#lib/i18n.svelte.ts';
 	import { AWAKE_S } from '#lib/format.ts';
+	import type { Rabbit } from '#lib/api.ts';
 	import Account from '#lib/components/Account.svelte';
 	import Codes from '#lib/components/Codes.svelte';
 	import Door from '#lib/components/Door.svelte';
@@ -36,9 +38,14 @@
 	const linked = $derived(route.page === 'join' || route.page === 'verify' || route.page === 'recover');
 	const s = $derived(live.status);
 	const rabbits = $derived(s ? [...s.rabbits].sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '') || a.mac.localeCompare(b.mac)) : []);
-	const awake = $derived(rabbits.filter((r) => r.pulse_s !== null && r.pulse_s <= AWAKE_S).length);
+	const isAwake = (r: Rabbit) => r.pulse_s !== null && r.pulse_s <= AWAKE_S;
+	// rabbits nobody owns, near this browser: at home only (a hosted clapier cannot tell who is
+	// near a rabbit); first while the person has none, since one of them may be theirs
+	const nearby = $derived(s && !who.clapier?.hosted ? s.nearby : []);
+	const nearbyFirst = $derived(!!s && !rabbits.length && nearby.length > 0);
 	// the person's role in each household, for what a tile offers
 	const owner = $derived(new Set(who.households.filter((h) => h.role === 'owner').map((h) => h.id)));
+	const admin = $derived(who.account?.admin ?? false);
 </script>
 
 <nav class="skip" aria-label={m.skip_to_content()}><a href="#main">{m.skip_to_content()}</a></nav>
@@ -73,15 +80,34 @@
 	{:else if route.page === 'household'}
 		<Household />
 	{:else}
-		<section class="door" aria-labelledby="door-title">
+		<h1 class="sr-only">{m.rabbits_title()}</h1>
+		<!-- the door: each of the person's rabbits at a glance, awake or not, a link to its tile;
+		     how long the burrow has been open and its version for the one running it -->
+		<section class="door" aria-label={m.glance_label()}>
 			<div class="page door-inner">
-				<h1 id="door-title" class="sr-only">{m.rabbits_title()}</h1>
 				{#if s}
-					<ul class="door-facts">
-						<li><Icon name="rabbit" size={16} />{m.door_awake({ awake: num(awake), count: num(rabbits.length) })}</li>
-						<li><Icon name="clock" size={16} />{m.door_uptime({ uptime: duration(s.uptime_s) })}</li>
-						<li><span class="chip" title={s.serving ?? undefined}>clapier {s.version}</span></li>
-					</ul>
+					{#if rabbits.length}
+						<ul class="glance">
+							{#each rabbits as r (r.mac)}
+								{@const up = !live.lost && isAwake(r)}
+								<li>
+									<a class="glance-rabbit" href="#rabbit-{r.mac}">
+										<span class="dot" class:on={up} aria-hidden="true"></span>
+										<span class="glance-name">{r.name ?? m.rabbit_unnamed()}</span>
+										<span class="glance-state">{live.lost ? m.glance_unknown() : up ? m.rabbit_awake() : m.glance_silent()}</span>
+									</a>
+								</li>
+							{/each}
+						</ul>
+					{:else}
+						<p class="glance-none">{nearbyFirst ? m.glance_nearby() : m.rabbits_empty()}</p>
+					{/if}
+					{#if admin}
+						<ul class="door-facts">
+							<li><Icon name="clock" size={16} />{m.door_uptime({ uptime: duration(s.uptime_s) })}</li>
+							<li><span class="chip" title={s.serving ?? undefined}>clapier {s.version}</span></li>
+						</ul>
+					{/if}
 				{/if}
 			</div>
 		</section>
@@ -100,40 +126,52 @@
 			{/if}
 
 			{#if s}
-				<div class="cols">
+				<div class="cols" class:solo={!admin}>
 					<div class="main-col">
+						{#if nearbyFirst}<Nearby rabbits={nearby} first />{/if}
 						<section aria-labelledby="rabbits-title" class="section">
 							<div class="group-head">
 								<h2 class="group-title" id="rabbits-title">{m.rabbits_title()}</h2>
+								{#if rabbits.length}
+									<a class="btn wake" href="/wake" onclick={(e) => route.follow(e, 'wake')}><Icon name="rabbit" />{m.wake_title()}</a>
+								{/if}
 							</div>
 							{#if rabbits.length}
 								<div class="tiles">
 									{#each rabbits as r (r.mac)}
-										<RabbitTile rabbit={r} owner={owner.has(r.household)} chors={s.chors} firmwares={s.firmwares.filter((f) => !f.household || f.household === r.household)} sounds={s.sounds.filter((x) => !x.household || x.household === r.household)} />
+										<div id="rabbit-{r.mac}" class="tile-at">
+											<RabbitTile rabbit={r} owner={owner.has(r.household)} chors={s.chors} firmwares={s.firmwares.filter((f) => !f.household || f.household === r.household)} sounds={s.sounds.filter((x) => !x.household || x.household === r.household)} />
+										</div>
 									{/each}
 								</div>
+							{:else if nearbyFirst}
+								<p class="hint">{m.rabbits_empty_nearby()} <a href="/wake" onclick={(e) => route.follow(e, 'wake')}>{m.wake_title()}</a></p>
 							{:else}
 								<div class="empty">
 									<p class="empty-title">{m.rabbits_empty()}</p>
-									<p>{s.nearby.length ? m.rabbits_empty_nearby() : m.rabbits_empty_hint()}</p>
+									<p>{m.rabbits_empty_hint()}</p>
 									<a class="btn primary" href="/wake" onclick={(e) => route.follow(e, 'wake')}><Icon name="rabbit" />{m.wake_title()}</a>
 								</div>
 							{/if}
 						</section>
-						{#if s.nearby.length}<Nearby rabbits={s.nearby} />{/if}
+						{#if nearby.length && !nearbyFirst}<Nearby rabbits={nearby} />{/if}
 					</div>
 
-					<section aria-labelledby="journal-title" class="section journal">
-						<Journal hits={s.journal} all={who.account?.admin ?? false} />
-					</section>
+					<!-- what the rabbits asked, request by request: for the one running the clapier -->
+					{#if admin}
+						<section aria-labelledby="journal-title" class="section journal">
+							<Journal hits={s.journal} all />
+						</section>
+					{/if}
 				</div>
 			{:else if !live.lost}
 				<p class="muted loading">{m.loading()}</p>
 			{/if}
 		</div>
 	{/if}
+	<!-- inside the main landmark: no content outside one (axe `region`) -->
+	<Toasts />
 </main>
-<Toasts />
 <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">{ui.polite}</div>
 <div class="sr-only" role="alert">{ui.assertive}</div>
 
@@ -143,10 +181,26 @@
 
 	/* the door: a slim band on the brand's violet, in both themes */
 	.door { background: var(--brand); color: var(--on-brand); }
-	.door-inner { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2) var(--s-5); padding-block: var(--s-3); }
-	.door-facts { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); font: var(--t-secondary); }
+	.door-inner { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-5); padding-block: var(--s-2); min-height: var(--row-min); }
+	.glance { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-2); flex: 1 1 auto; min-width: 0; }
+	.glance-rabbit {
+		display: inline-flex; align-items: center; gap: var(--s-2); min-height: var(--control-h-xs); padding: 0 var(--s-3);
+		border-radius: var(--radius-pill); background: rgb(255 255 255 / 14%); color: inherit; text-decoration: none; max-width: 100%;
+	}
+	.glance-rabbit:hover { background: rgb(255 255 255 / 24%); }
+	.glance-rabbit:focus-visible { outline-color: var(--on-brand); }
+	.glance-name { font: var(--t-label); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.glance-state { font: var(--t-meta); }
+	/* awake: a filled disc; otherwise an empty ring (two shapes, never colour alone) */
+	.glance .dot { width: 10px; height: 10px; flex: none; border-radius: var(--radius-pill); border: 2px solid currentColor; }
+	.glance .dot.on { background: currentColor; }
+	.glance-none { margin: 0; font: var(--t-label); flex: 1 1 auto; }
+	.door-facts { list-style: none; margin: 0 0 0 auto; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-1) var(--s-4); font: var(--t-secondary); }
 	.door-facts li { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
 	.door-facts .chip { background: rgb(255 255 255 / 16%); color: inherit; }
+	.group-head .wake { margin-left: auto; min-height: var(--control-h); }
+	/* a rabbit reached from the door: its tile under the sticky header */
+	.tile-at { scroll-margin-top: calc(var(--header-h) + var(--s-3)); min-width: 0; display: grid; }
 
 	.body { display: grid; gap: var(--s-6); padding-top: var(--s-5); }
 	.section { display: grid; gap: var(--s-3); min-width: 0; }
@@ -155,7 +209,7 @@
 	   journal a quieter column that follows the page */
 	.cols { display: grid; gap: var(--s-6); align-items: start; }
 	@media (min-width: 1100px) {
-		.cols { grid-template-columns: minmax(0, 1fr) minmax(20rem, 28rem); gap: var(--s-6); }
+		.cols:not(.solo) { grid-template-columns: minmax(0, 1fr) minmax(20rem, 28rem); gap: var(--s-6); }
 		.journal { position: sticky; top: calc(56px + var(--s-4)); max-height: calc(100dvh - 56px - var(--s-5)); overflow: auto; }
 	}
 	.empty { display: grid; gap: var(--s-2); justify-items: center; }
