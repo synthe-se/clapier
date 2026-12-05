@@ -155,6 +155,23 @@ fun url_path url =
 
 fun conf_server_ip s = url_ip (conf_server s);;
 
+fun _claim_token_chars s i =
+    if i >= (strlen s) then 1
+    else let strget s i -> c in
+    if ((c >= 97) && (c <= 122)) || ((c >= 50) && (c <= 55)) then _claim_token_chars s (i + 1)
+    else 0;;
+
+// The path the line is called at: "/vl/line"; or, when the server field
+// carries a claim token ("host/vl/c/<token>", written by the page that
+// set the rabbit up), "/vl/c/<token>/line": the token rides to the
+// server, which hands the rabbit to the person holding it
+// (clapier's docs/accounts.md). Only base32 letters pass.
+fun url_line_path url =
+    let url_path url -> p in
+    if ((strlen p) > 6) && (!(vstrcmp p 0 "/vl/c/" 0 6)) && (_claim_token_chars p 6) then
+        strcat p "/line"
+    else "/vl/line";;
+
 // The boot keeps the URL NUL terminated in its 41 bytes.
 const CONF_SERVER_LEN = 41;;
 const _CONF_NULS = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";;

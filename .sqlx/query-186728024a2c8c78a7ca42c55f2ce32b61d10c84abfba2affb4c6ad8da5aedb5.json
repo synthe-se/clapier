@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM signed WHERE key = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "186728024a2c8c78a7ca42c55f2ce32b61d10c84abfba2affb4c6ad8da5aedb5"
+}

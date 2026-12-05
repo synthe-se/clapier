@@ -40,10 +40,13 @@ pub fn server_config(key: &P256) -> anyhow::Result<Arc<ServerConfig>> {
         vec![CertificateDer::from(key.spki())],
         signing,
     ));
-    let config = ServerConfig::builder_with_provider(crypto)
+    let mut config = ServerConfig::builder_with_provider(crypto)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(certified)));
+    // lapin offers no PSK mode and skips tickets: each would be a record
+    // it deciphers (in steps, 50 ms a kilobyte) for nothing
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 

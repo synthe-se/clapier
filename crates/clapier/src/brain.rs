@@ -25,6 +25,14 @@
 //! archive carries one) and restart clapier, or pin the rabbits that
 //! need it. A rabbit cannot be bricked by a bad garenne: its boot fetches
 //! `bc.jsp` again at every start.
+//!
+//! **Signed.** Whatever the source, a `bc.jsp` shaped as the boot takes
+//! it (`amber`, 8 hex digits of length, the bytecode, `Mind`) is served
+//! with the program's trailer inside the container, after the bytecode,
+//! the length covering both (`signing.rs`). lapin 0.2 given a program key
+//! checks it; r3, lapin 0.1 and a rabbit given no key run the same file,
+//! their loader taking the bytecode's length from its own header. A
+//! rolled-back garenne is signed again above what the rabbit took.
 
 use std::path::{Path, PathBuf};
 
@@ -72,7 +80,7 @@ pub fn choose(app: &AppState, mac: Option<&str>) -> Option<(Source, PathBuf)> {
         .map(|p| (Source::Release, p.clone()))
 }
 
-fn bytes_response(bytes: Vec<u8>, extra: Option<(&'static str, String)>) -> Response<Body> {
+fn bytes_response(bytes: Vec<u8>) -> Response<Body> {
     let len = bytes.len();
     let mut resp = Response::new(Body::from(bytes));
     let h = resp.headers_mut();
@@ -83,11 +91,67 @@ fn bytes_response(bytes: Vec<u8>, extra: Option<(&'static str, String)>) -> Resp
     h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     h.insert(header::CONNECTION, HeaderValue::from_static("close"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Some((name, value)) = extra
-        && let Ok(v) = HeaderValue::from_str(&value)
-    {
-        h.insert(name, v);
+    resp
+}
+
+/// Where the bytecode is in a `bc.jsp`, as the boot finds it
+/// (`getbytecode`): `amber`, 8 hex digits of length, that many bytes,
+/// `Mind`.
+pub fn container(file: &[u8]) -> Option<std::ops::Range<usize>> {
+    let digits = std::str::from_utf8(file.strip_prefix(b"amber")?.get(..8)?).ok()?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
     }
+    let len = usize::from_str_radix(digits, 16).ok()?;
+    let end = 13usize.checked_add(len)?;
+    (file.get(end..end.checked_add(4)?)? == b"Mind").then_some(13..end)
+}
+
+/// `file` (an operator's: clapier chose it) with its bytecode signed
+/// inside the container; unchanged if it is not shaped as a `bc.jsp`, or
+/// not in the signed set (a rabbit given a key then refuses it and runs
+/// what it ran).
+pub async fn signed(app: &AppState, file: Vec<u8>) -> Vec<u8> {
+    let Some(inner) = container(&file) else {
+        tracing::warn!("a bc.jsp that is not an amber container: served unsigned");
+        return file;
+    };
+    match crate::signing::signed(app, crate::keys::PROGRAM, &file[inner.clone()]).await {
+        Ok(Some(body)) => {
+            let mut out = Vec::with_capacity(body.len() + 17 + file.len() - inner.end - 4);
+            out.extend_from_slice(b"amber");
+            out.extend_from_slice(format!("{:08x}", body.len()).as_bytes());
+            out.extend_from_slice(&body);
+            // `Mind`, and whatever followed it
+            out.extend_from_slice(&file[inner.end..]);
+            out
+        }
+        Ok(None) => {
+            tracing::warn!("a bc.jsp not in the signed set: served unsigned");
+            file
+        }
+        Err(e) => {
+            tracing::error!("bc.jsp served unsigned: {e:#}");
+            file
+        }
+    }
+}
+
+/// A `bc.jsp` the content tree answered (no garenne of clapier's for
+/// this rabbit), signed as clapier's own.
+pub async fn sign_response(app: &AppState, resp: Response<Body>) -> Response<Body> {
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+    let (parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let bytes = signed(app, bytes.to_vec()).await;
+    let mut resp = Response::from_parts(parts, Body::empty());
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
+    *resp.body_mut() = Body::from(bytes);
     resp
 }
 
@@ -106,13 +170,9 @@ pub async fn serve(
     if let Some(mac) = mac {
         tracing::debug!("🐰 {mac} brain: {source:?} {}", path.display());
     }
-    // the signature of what is served, for a boot that checks it
-    // (docs/line.md, "Signed bytecode")
-    let signature = Some((
-        crate::keys::SIGNATURE_HEADER,
-        app.line.keys.signer.sign_hex(&bytes),
-    ));
-    let mut resp = bytes_response(bytes, signature);
+    // signed inside its container, for lapin 0.2 (docs/line.md)
+    let bytes = signed(app, bytes).await;
+    let mut resp = bytes_response(bytes);
     *resp.status_mut() = StatusCode::OK;
     Some(resp)
 }

@@ -8,6 +8,7 @@ pub mod access;
 pub mod accounts;
 pub mod brain;
 pub mod claim;
+pub mod claim_token;
 pub mod conns;
 pub mod firmware;
 pub mod households;
@@ -19,6 +20,7 @@ pub mod mail;
 pub mod orders;
 pub mod passkeys;
 pub mod services;
+pub mod signing;
 pub mod wake;
 
 use std::{
@@ -89,6 +91,8 @@ pub struct Config {
     /// The lines rabbits open home (docs/line.md). Its pairing is
     /// set from `hosted`: first contact at home, claims only hosted.
     pub lines: clapier_line::Config,
+    /// How long a claim token waits for its rabbit (`claim_token.rs`).
+    pub claim_token_ttl: Duration,
     /// What rabbits do by themselves: the weather's source, the voice.
     pub services: services::Config,
 }
@@ -111,6 +115,7 @@ impl Default for Config {
             ctl_port: 9998,
             mailer: None,
             lines: clapier_line::Config::default(),
+            claim_token_ttl: claim_token::TOKEN_TTL,
             services: services::Config::default(),
         }
     }
@@ -142,12 +147,16 @@ pub struct AppState {
     /// Asked of the first visitor of a hosted clapier (printed at start).
     pub setup_code: Option<String>,
     pub claims: claim::Claims,
+    /// The claim tokens under way: the proof of presence on the internet.
+    pub claim_tokens: claim_token::Tokens,
     /// Argon2 takes 19 MiB a hash: two at a time at most.
     pub hashing: tokio::sync::Semaphore,
     /// The lines rabbits open to this burrow (`docs/line.md`).
     pub line: line::Lines,
     /// Sleep hours, the weather, the voice (`services/`).
     pub services: services::Services,
+    /// The program key's signed set (`signing.rs`).
+    pub signing: signing::Signing,
     started: Instant,
     journal: Journal,
 }
@@ -200,13 +209,33 @@ impl AppState {
             format!("{}-{}", &raw[..5], &raw[5..])
         });
         let line_keys = keys::Keys::open(config.state.as_deref())?;
-        Ok(Arc::new(Self {
+        let lines = line::Lines::new(
+            clapier_line::Config {
+                pairing: if config.hosted {
+                    clapier_line::Pairing::Claim
+                } else {
+                    clapier_line::Pairing::FirstContact
+                },
+                ..config.lines
+            },
+            store.clone(),
+            line_keys,
+            config.state.as_deref(),
+        );
+        // the fleet forgets the oldest of what anyone may name, never an
+        // owned rabbit nor one holding a line
+        let (owned, hub) = (store.clone(), lines.hub.clone());
+        let fleet = Fleet::with(
+            clapier_fleet::CAP,
+            Box::new(move |mac| owned.rabbit_key(mac).is_some() || hub.is_up(mac)),
+        );
+        let app = Arc::new(Self {
             tree: ContentTree {
                 base: config.base,
                 overlay: config.overlay,
             },
             rabbit: config.rabbit,
-            fleet: Fleet::new(),
+            fleet,
             garenne: config.garenne,
             advertise: config.advertise,
             store: store.clone(),
@@ -224,24 +253,20 @@ impl AppState {
             mailer: config.mailer,
             setup_code,
             claims: claim::Claims::default(),
+            claim_tokens: claim_token::Tokens::new(config.claim_token_ttl),
             hashing: tokio::sync::Semaphore::new(2),
-            line: line::Lines::new(
-                clapier_line::Config {
-                    pairing: if config.hosted {
-                        clapier_line::Pairing::Claim
-                    } else {
-                        clapier_line::Pairing::FirstContact
-                    },
-                    ..config.lines
-                },
-                store.clone(),
-                line_keys,
-                config.state.as_deref(),
-            ),
+            line: lines,
             services: services::Services::new(&config.services).await,
+            signing: signing::Signing::default(),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
-        }))
+        });
+        // the operator's builds and images, signed before anything is served
+        // (signing.rs): serving then only reads
+        if let Err(e) = signing::refresh(&app).await {
+            tracing::error!("{e:#}");
+        }
+        Ok(app)
     }
 
     /// Cookies a browser only sends back over HTTPS.
@@ -325,31 +350,6 @@ impl AppState {
                 Err(e) => tracing::warn!("mail not sent ({}): {e}", message.subject),
             }
         });
-    }
-
-    /// The adoption: install garenne as `bc.jsp` in the rabbit's burrow.
-    /// Atomic within the overlay filesystem, so the rabbit never fetches
-    /// half a brain. Returns false when adoption is off or impossible.
-    fn adopt(&self, mac: &str) -> bool {
-        // its burrow, where its name and settings will live; its brain is
-        // served from clapier's own garenne.bin (brain.rs), not copied
-        let (Some(_), Some(overlay)) = (&self.garenne, &self.tree.overlay) else {
-            return false;
-        };
-        let dir = overlay.join("rabbits").join(mac);
-        if dir.is_dir() {
-            return false;
-        }
-        match std::fs::create_dir_all(&dir) {
-            Ok(()) => {
-                info!("🐰 adopted {mac}: its burrow is ready");
-                true
-            }
-            Err(e) => {
-                info!("could not adopt {mac}: {e}");
-                false
-            }
-        }
     }
 }
 
@@ -798,6 +798,12 @@ async fn log_socket_verified(port: u16) -> std::io::Result<tokio::net::UdpSocket
 /// joining the port. Non-pulse chatter (`button: click`, reassoc
 /// traces) is left to the human listener scripts.
 pub async fn listen_pulses(app: Arc<AppState>, port: u16) {
+    if app.hosted {
+        // anyone on the internet can send a datagram saying anything: a
+        // pulse naming any MAC, a press
+        tracing::warn!("hosted: the LAN's log channel (udp {port}) is not heard");
+        return;
+    }
     let sock = match log_socket_verified(port).await {
         Ok(sock) => sock,
         Err(err) => {
@@ -845,6 +851,9 @@ pub fn router(app: Arc<AppState>) -> Router {
         .route("/api/status", get(api_status))
         // a rabbit calls home: its line, upgraded from this request
         .route(clapier_line::PATH, get(line::call_in))
+        // the same, and all its fetches, with a claim token in the path
+        // its setup page was given (claim_token.rs)
+        .route("/vl/c/{*rest}", axum::routing::any(via_token))
         .route("/api/wake", get(api_wake))
         .route("/api/wake/lapin.sim", get(api_wake_sim))
         .route("/api/ctl", post(api_ctl))
@@ -866,6 +875,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .merge(accounts::routes())
         .merge(households::routes())
         .merge(claim::routes())
+        .merge(claim_token::routes())
         .merge(leave::routes())
         .merge(services::routes())
         .route("/assets/{*path}", get(web_asset))
@@ -948,72 +958,69 @@ pub struct WakeView {
     overlay: bool,
     /// A new rabbit gets garenne at its first call (`--garenne`).
     adoption: bool,
+    /// A clapier on the internet: a new rabbit is claimed by the claim
+    /// token its server field carries, and by nothing else
+    /// (`claim_token.rs`); the page does not begin without one.
+    hosted: bool,
     /// What a new rabbit is given to trust this clapier (docs/line.md):
     /// the setup page hands it over with the Wi-Fi and the server.
     trust: line::Trust,
 }
 
-/// The folders a person's lapin may be in: the tribe's images, and
-/// those of their households.
-async fn lapin_dirs(app: &AppState, me: &Signed) -> Result<Option<Vec<PathBuf>>, ApiError> {
-    let Some(overlay) = app.tree.overlay.clone() else {
-        return Ok(None);
-    };
-    let mut dirs = vec![firmware::dir(&overlay)];
-    for (h, _) in app
-        .store
-        .read()
-        .await?
-        .households_of(&me.account.id)
-        .await?
-    {
-        dirs.push(household_dir(&overlay, &h.id).join("vl/fw"));
-    }
-    Ok(Some(dirs))
+/// The lapin the wake page offers: the tribe's only, the operator's own
+/// (the `--lapin` given at start, or put in `common/vl/fw`), the images
+/// clapier signs. Never a household's: a member could otherwise have
+/// another member's wake flow write their file into a new rabbit, and
+/// hand it the home Wi-Fi.
+async fn tribe_lapin(app: &AppState) -> Option<(wake::Lapin, Vec<u8>)> {
+    let overlay = app.tree.overlay.clone()?;
+    tokio::task::spawn_blocking(move || wake::newest_lapin(&overlay))
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn api_wake(
     State(app): State<Arc<AppState>>,
-    me: Signed,
+    _me: Signed,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<WakeView>, ApiError> {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let address = wake::server_address(app.advertise.as_deref(), host, peer.ip());
-    let lapin = match lapin_dirs(&app, &me).await? {
-        Some(dirs) => tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
-            .await
-            .ok()
-            .flatten()
-            .map(|(lapin, _)| lapin),
-        None => None,
-    };
+    let lapin = tribe_lapin(&app).await.map(|(lapin, _)| lapin);
     Ok(Json(WakeView {
         lapin,
         server_from: address.as_ref().map(|(_, from)| *from),
         server: address.map(|(field, _)| field),
         overlay: app.tree.overlay.is_some(),
         adoption: app.garenne.is_some() && app.tree.overlay.is_some(),
+        hosted: app.hosted,
         trust: line::trust(&app),
     }))
 }
 
 /// The newest lapin as the rabbit's update page takes it: a `.sim`.
-async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Response, ApiError> {
-    let Some(dirs) = lapin_dirs(&app, &me).await? else {
+async fn api_wake_sim(State(app): State<Arc<AppState>>, _me: Signed) -> Result<Response, ApiError> {
+    if app.tree.overlay.is_none() {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
-    };
-    let found = tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
-        .await
-        .ok()
-        .flatten();
-    let Some((lapin, bin)) = found else {
+    }
+    let Some((lapin, bin)) = tribe_lapin(&app).await else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no_lapin"));
     };
     let file = match &lapin.version {
         Some(version) => format!("lapin-{version}.sim"),
         None => lapin.name.replace(".bin", ".sim"),
     };
+    // signed as every image clapier hands (firmware.rs): the update page
+    // writes the trailer after the image, where nothing reads it
+    let served = signing::signed(&app, keys::FIRMWARE, &bin)
+        .await
+        .map_err(|e| {
+            tracing::error!("firmware not signed: {e:#}");
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed")
+        })?
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed"))?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(
@@ -1022,7 +1029,7 @@ async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Re
         )
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(firmware::encode_sim(&bin)))
+        .body(Body::from(firmware::encode_sim(&served)))
         .expect("static response"))
 }
 
@@ -1208,15 +1215,32 @@ async fn api_firmware(
     let own = household_dir(&overlay, &owned.household)
         .join("vl/fw")
         .join(name);
-    let bin = match tokio::fs::read(&own).await {
-        Ok(bin) => bin,
-        Err(_) => tokio::fs::read(firmware::dir(&overlay).join(name))
-            .await
-            .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?,
+    let (bin, tribe) = match tokio::fs::read(&own).await {
+        Ok(bin) => (bin, false),
+        Err(_) => (
+            tokio::fs::read(firmware::dir(&overlay).join(name))
+                .await
+                .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?,
+            true,
+        ),
     };
     firmware::check(&bin)?;
+    // as it will be served: the tribe's signed, above whatever this rabbit
+    // took if it is to flash it (signing.rs); a household's as it is
+    // (firmware.rs: a rabbit given the program key refuses it)
+    let served = if tribe && firmware::served_from_tribe(&overlay, name, Some(&req.mac), None) {
+        signing::signed(&app, keys::FIRMWARE, &bin)
+            .await
+            .map_err(|e| {
+                tracing::error!("firmware not signed: {e:#}");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed")
+            })?
+            .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed"))?
+    } else {
+        bin
+    };
     let verb = if req.flash { "fw" } else { "fwcheck" };
-    let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &bin)))?;
+    let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &served)))?;
     let reply = order(&app, &req.mac, &cmd).await?;
     if req.flash {
         app.audit(
@@ -1230,7 +1254,7 @@ async fn api_firmware(
     }
     Ok(Json(Reply {
         reply: Some(reply),
-        bytes: Some(bin.len()),
+        bytes: Some(served.len()),
     }))
 }
 
@@ -1601,7 +1625,51 @@ async fn serve_content(
     method: Method,
     uri: Uri,
 ) -> Response {
-    let peer = access::client_ip(&app, peer.ip(), &headers);
+    serve_vl(&app, peer, &headers, method, uri, None).await
+}
+
+/// `/vl/c/<token>/...`: what a rabbit asks when its setup page was given
+/// a server field with a claim token in it. Served exactly as
+/// `/vl/...`; the token (when it has a token's shape) goes along to the
+/// line (`line::Via`) and to the boot's record.
+async fn via_token(
+    State(app): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    mut req: axum::extract::Request,
+) -> Response {
+    let path = req.uri().path();
+    let after = path.strip_prefix("/vl/c/").unwrap_or_default();
+    let (token, rest) = after.split_at(after.find('/').unwrap_or(after.len()));
+    let token = claim_token::well_formed(token).then(|| token.to_string());
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    let Ok(uri) = format!("/vl{rest}{query}").parse::<Uri>() else {
+        return (StatusCode::BAD_REQUEST, "bad path").into_response();
+    };
+    *req.uri_mut() = uri.clone();
+    if uri.path() == clapier_line::PATH {
+        if let Some(t) = &token {
+            req.extensions_mut().insert(line::Via(t.clone()));
+        }
+        return line::call_in(State(app), ConnectInfo(peer), req).await;
+    }
+    let (method, headers) = (req.method().clone(), req.headers().clone());
+    serve_vl(&app, peer, &headers, method, uri, token).await
+}
+
+async fn serve_vl(
+    app: &Arc<AppState>,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    method: Method,
+    uri: Uri,
+    via: Option<String>,
+) -> Response {
+    let app = app.clone();
+    let peer = access::client_ip(&app, peer.ip(), headers);
     let mac = clapier_vl::rabbit_id(&uri);
     // a rabbit owned is served its household's files too, and only it
     // a rabbit owned is served its household's files too, and only it:
@@ -1624,16 +1692,45 @@ async fn serve_content(
         Some(resp) => resp,
         // never a household's folder for code
         None if brain::is_brain(&uri) => {
-            clapier_vl::respond_for(&app.tree, &method, &uri, None).await
+            let resp = clapier_vl::respond_for(&app.tree, &method, &uri, None).await;
+            brain::sign_response(&app, resp).await
+        }
+        // one of the tribe's firmware images, signed as lapin 0.2 takes it;
+        // a household's goes out as it is (firmware.rs)
+        None if firmware::image_name(&uri).is_some_and(|name| {
+            app.tree.overlay.as_deref().is_some_and(|overlay| {
+                firmware::served_from_tribe(
+                    overlay,
+                    name,
+                    mac.as_deref(),
+                    household.as_ref().map(Id::as_str),
+                )
+            })
+        }) =>
+        {
+            firmware::sign_response(&app, respond(&app.tree).await).await
         }
         None => respond(&app.tree).await,
     };
     if let Some(mac) = mac.clone() {
         let boot = brain::is_brain(&uri);
-        if boot && method == Method::GET {
-            app.adopt(&mac);
+        if boot
+            && method == Method::GET
+            && let Some(token) = &via
+        {
+            app.claim_tokens.booted(token, &mac);
         }
-        app.fleet.seen_http(&mac, peer, boot, Instant::now());
+        // Anyone may fetch in any MAC's name. The fleet learns from it:
+        // at home, the rabbits of the LAN, for the person to claim
+        // (bounded, the oldest forgotten); hosted, only a rabbit someone
+        // owns, or one whose line is up. And the address a fetch comes
+        // from moves the rabbit's only while no line speaks for it (its
+        // line's caller says where it is), never to the fetcher's.
+        let held = app.line.hub.line(&mac);
+        let known = !app.hosted || held.is_some() || app.store.rabbit_key(&mac).is_some();
+        if known && held.is_none_or(|l| l.peer.ip() == peer) {
+            app.fleet.seen_http(&mac, peer, boot, Instant::now());
+        }
     }
     record(&app, peer, method.clone(), &uri, &resp, mac);
     if method == Method::HEAD {
@@ -1777,7 +1874,6 @@ async fn api_status(
     };
     let macs: Vec<String> = mine.iter().map(|o| o.mac.clone()).collect();
     let journal = app.journal.snapshot();
-    let fleet = app.fleet.snapshot();
     let age = |at: Option<Instant>| at.map(|at| at.elapsed().as_secs());
     let tagged = app.rabbit.filter(|_| admin).map(|ip| Tagged {
         ip: ip.to_string(),
@@ -1807,9 +1903,8 @@ async fn api_status(
     let rabbits = mine
         .iter()
         .map(|o| {
-            let r = fleet
-                .iter()
-                .find(|r| r.mac.as_deref() == Some(o.mac.as_str()));
+            let r = app.fleet.get(&o.mac);
+            let r = r.as_ref();
             let status = r.and_then(|r| r.status.as_ref());
             let pulse = r.and_then(|r| r.pulse.as_ref());
             RabbitView {

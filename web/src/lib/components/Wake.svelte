@@ -14,7 +14,7 @@
 	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
-	import { newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
+	import { claimField, keysToSend, newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
 	import Claim from './Claim.svelte';
 	import Icon from './Icon.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
@@ -98,30 +98,19 @@
 	);
 	const httpsGuess = $derived(typeof location !== 'undefined' && location.protocol === 'https:' && wake.info?.server_from !== 'flag');
 
-	// lapin added from here, when the burrow has none
-	let picker = $state<HTMLInputElement>();
-	let adding = $state(false);
-	let notLapin = $state(false);
-	async function addLapin(file: File | undefined) {
-		if (!file) return;
-		adding = true;
-		notLapin = false;
+	// the rabbits known when the flow begins: the person's, and those waiting nearby; and the
+	// claim token the rabbit will be given, asked while the phone is still at home
+	let beginning = $state(false);
+	async function begin() {
+		beginning = true;
 		try {
-			const household = who.households.find((h) => h.role === 'owner')?.id ?? who.households[0]?.id;
-			if (!household) throw new Error('no household');
-			await api.keepFirmware(file, household);
-			await wake.refresh();
-			notLapin = !wake.info?.lapin;
+			await wake.begin([...(live.status?.rabbits ?? []), ...(live.status?.nearby ?? [])].map((r) => r.mac));
 		} catch (e) {
 			ui.fail(e);
 		} finally {
-			adding = false;
-			if (picker) picker.value = '';
+			beginning = false;
 		}
 	}
-
-	// the rabbits known when the flow begins: the person's, and those waiting nearby
-	const begin = () => wake.go({ type: 'begin', known: [...(live.status?.rabbits ?? []), ...(live.status?.nearby ?? [])].map((r) => r.mac) });
 	const ready = $derived(wake.carry === 'ready' && serverOk(s.server) && !editing);
 
 	// ── steps 3 to 5 by forms sent from a new tab, for browsers that keep the page from the rabbit ──
@@ -146,7 +135,10 @@
 	let security = $state<Security>(wake.s.security);
 	let showKey = $state(false);
 	let wifiTried = $state(false);
-	const problems = $derived(wifiProblems(ssid, key, security, s.server));
+	// the field the rabbit is given: the server's, with the claim token in it when there is one
+	// (an address edited here must still leave it room)
+	const field = $derived(s.claim ? claimField(s.server, s.claim) : s.server);
+	const problems = $derived(wifiProblems(ssid, key, security, field ?? ''));
 	const PROBLEM: Record<WifiProblem, () => string> = {
 		ssid_empty: m.wake_err_ssid_empty,
 		ssid_long: m.wake_err_ssid_long,
@@ -181,7 +173,7 @@
 		void wake.sendWifi(ssid, key, security);
 	}
 	// the form a new tab sends: exactly the fields the direct road sends
-	const hidden = $derived(setupFields(ssid, key, security, s.server).filter(([k]) => !['k', 'n'].includes(k)));
+	const hidden = $derived(setupFields(ssid, key, security, field ?? s.server, keysToSend(s)).filter(([k]) => !['k', 'n'].includes(k)));
 
 	// ── step 6: the rabbit at home ──
 	let now = $state(Date.now());
@@ -192,9 +184,21 @@
 	});
 	$effect(() => {
 		if (s.step !== 'welcome' || s.rabbit || !live.status) return;
+		// with a token, the rabbit is the one that called with it, and nothing else says so
+		if (s.claim) return;
 		const mac = newcomer([...live.status.rabbits, ...live.status.nearby], s.known, s.sentAt, Date.now());
 		if (mac) wake.go({ type: 'met', mac });
 	});
+	// the token's rabbit: claimed on its line the moment it calls
+	$effect(() => {
+		if (s.step !== 'welcome' || s.rabbit || !s.claim) return;
+		void wake.checkClaim();
+		const tick = setInterval(() => {
+			void wake.checkClaim().then(() => (wake.s.rabbit ? live.refresh() : undefined));
+		}, 3000);
+		return () => clearInterval(tick);
+	});
+	const claimSaid = $derived(s.claim && !s.rabbit ? wake.claimState?.state : undefined);
 	const met = $derived(s.rabbit ? live.status?.rabbits.find((r) => r.mac === s.rabbit) : undefined);
 	// the rabbit met, still nobody's: it is claimed here first
 	const unclaimed = $derived(s.rabbit && !met ? live.status?.nearby.find((r) => r.mac === s.rabbit) : undefined);
@@ -291,12 +295,8 @@
 							<div class="callout warn" role="status">
 								<p class="warn-text">{wake.info?.overlay === false ? m.wake_prepare_no_overlay() : m.wake_prepare_none()}</p>
 								{#if wake.info?.overlay !== false}
+									<!-- only the operator's lapin, the one clapier signs: never one a household uploaded -->
 									<p>{m.wake_prepare_none_how()} <a href="https://github.com/synthe-se/clapier/releases/latest" target="_blank" rel="noopener">{m.wake_prepare_releases()}</a></p>
-									<div class="actions">
-										<input bind:this={picker} id="wake-sim" class="sr-only" type="file" accept=".sim,.bin" onchange={(e) => addLapin(e.currentTarget.files?.[0])} />
-										<label class="btn" class:disabled={adding} for="wake-sim"><Icon name="upload" busy={adding} />{m.wake_prepare_add()}</label>
-									</div>
-									{#if notLapin}<p class="form-error" role="alert">{m.wake_prepare_not_lapin()}</p>{/if}
 								{/if}
 							</div>
 						{/if}
@@ -332,16 +332,16 @@
 									<button class="btn ghost" onclick={editServer}><Icon name="pencil" size={16} />{m.wake_server_edit()}</button>
 								</div>
 								<p class="hint">{serverHint}</p>
-								{#if httpsGuess}<p class="hint warn-text">{m.wake_server_https()}</p>{/if}
+								{#if httpsGuess}<p class="hint warn-text">{who.account?.admin ? m.wake_server_https() : m.wake_server_https_ask()}</p>{/if}
 							{/if}
 						</div>
 
 						{#if wake.info && !wake.info.adoption && wake.info.overlay}
-							<p class="callout warn"><span class="warn-text">{m.wake_adoption_off()}</span></p>
+							<p class="callout warn"><span class="warn-text">{who.account?.admin ? m.wake_adoption_off() : m.wake_adoption_off_ask()}</span></p>
 						{/if}
 						<p class="hint">{m.wake_prepare_note()}</p>
 						<div class="actions">
-							<button class="btn primary big" disabled={!ready} onclick={begin}>{m.wake_prepare_go()}</button>
+							<button class="btn primary big" disabled={!ready || beginning} onclick={begin}>{#if beginning}<Icon name="loader-circle" busy />{/if}{m.wake_prepare_go()}</button>
 						</div>
 					</div>
 				{:else if now && step === 'setup'}
@@ -594,9 +594,21 @@
 							<Claim mac={unclaimed.mac} button={unclaimed.button} onclaimed={() => {}} />
 						{:else}
 							<p>{m.wake_welcome_back()}</p>
-							<p class="status" role="status">
-								<Icon name="loader-circle" busy />{home ? m.wake_welcome_waiting() : m.wake_welcome_waiting_home()}
-							</p>
+							{#if claimSaid === 'taken'}
+								<p class="banner warn" role="alert"><Icon name="circle-alert" /><span>{m.wake_claim_taken()}</span></p>
+							{:else if claimSaid === 'expired'}
+								<div class="banner warn" role="alert">
+									<Icon name="circle-alert" />
+									<p>{m.wake_claim_expired()}</p>
+									<button class="btn" onclick={() => wake.again()}>{m.wake_welcome_redo()}</button>
+								</div>
+							{:else if claimSaid === 'press'}
+								<p class="status" role="status"><Icon name="hand" />{m.wake_claim_press()}</p>
+							{:else}
+								<p class="status" role="status">
+									<Icon name="loader-circle" busy />{claimSaid === 'booted' ? m.wake_claim_booted() : home ? m.wake_welcome_waiting() : m.wake_welcome_waiting_home()}
+								</p>
+							{/if}
 							{#if s.sentAt}<p class="hint clock">{m.wake_welcome_clock({ elapsed: duration(waited) })}</p>{/if}
 							{#if waited > 240}
 								<div class="inset">
@@ -676,9 +688,6 @@
 	.inline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: center; }
 	.inline input { width: 100%; }
 	.inline .btn { min-height: var(--control-h); }
-	label.btn { cursor: pointer; }
-	label.btn.disabled { opacity: 0.55; pointer-events: none; }
-	input.sr-only:focus-visible + label.btn { outline: 3px solid var(--accent); outline-offset: 2px; }
 
 	.phases { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); }
 	.phases li { display: flex; align-items: center; gap: var(--s-2); color: var(--ink-muted); }

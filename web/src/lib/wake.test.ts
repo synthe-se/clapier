@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+	claimField,
 	decodeSim,
+	fieldOf,
+	FIELD_MAX,
 	flashOutcome,
 	fresh,
 	isSim,
+	keysOk,
+	keysToSend,
 	newcomer,
 	next,
 	resume,
@@ -12,6 +17,7 @@ import {
 	serverOk,
 	setupFields,
 	setupUrl,
+	takesKeys,
 	wifiProblems,
 	type Event,
 	type State
@@ -188,6 +194,26 @@ describe('the setup form', () => {
 		expect(setupUrl('', setupFields('Café', '', 'open', 's'))).toContain('k=Caf%C3%A9');
 	});
 
+	it('gives lapin 0.2 and later the keys card, and nobody else', () => {
+		const keys = { pin: 'ab'.repeat(32), key: '04' + 'cd'.repeat(64) };
+		const fields = setupFields('Maison', 'longenough', 'wpa2', '192.168.1.10/vl', keys);
+		expect(fields.map(([k]) => k)).toEqual(['k', 'm', 'n', 'a', 'f', 'c', 'x', 'y', 'z']);
+		expect(fields[6]).toEqual(['x', keys.pin]);
+		expect(fields[7]).toEqual(['y', keys.key]);
+		expect(setupFields('Maison', 'longenough', 'wpa2', 's', null).map(([k]) => k)).not.toContain('x');
+		// keys that do not read are not sent: lapin would refuse the whole form
+		expect(keysOk({ pin: 'ab', key: keys.key })).toBe(false);
+		expect(keysOk({ pin: keys.pin, key: '05' + 'cd'.repeat(64) })).toBe(false);
+		expect(setupFields('x', 'longenough', 'wpa2', 's', { pin: 'zz', key: 'k' }).map(([k]) => k)).not.toContain('x');
+		expect([null, '0.1', '0.2', '0.10', '1.0'].map(takesKeys)).toEqual([false, false, true, true, true]);
+		// carried from home with the image, through a reload, and sent to lapin 0.2 only
+		const carried = run(fresh(), { type: 'carried', image: { version: '0.2', bytes: 1 } }, { type: 'keys', keys });
+		expect(keysToSend(carried)).toEqual(keys);
+		expect(keysToSend(resume(JSON.parse(JSON.stringify(carried)))!)).toEqual(keys);
+		expect(keysToSend(run(fresh(), { type: 'carried', image }, { type: 'keys', keys }))).toBeNull();
+		expect(run(carried, { type: 'again' }).keys).toEqual(keys);
+	});
+
 	it('says what keeps the rabbit from joining', () => {
 		const ok = '192.168.1.10/vl';
 		expect(wifiProblems('Maison', 'longenough', 'wpa2', ok)).toEqual([]);
@@ -204,17 +230,51 @@ describe('the setup form', () => {
 });
 
 describe('the server field', () => {
-	it('is a dotted address a rabbit without DNS can use, in 40 characters', () => {
+	it('is an address the rabbit can use, a dotted one or a name, in 39 characters', () => {
 		expect(serverOk('192.168.1.10/vl')).toBe(true);
 		expect(serverOk('192.168.1.10:8080/vl')).toBe(true);
 		expect(serverOk('192.168.1.10')).toBe(true);
+		expect(serverOk('clapier.synthe.se/vl')).toBe(true);
+		expect(serverOk('clapier.example.org:8080/vl')).toBe(true);
 		expect(serverOk('clapier.local/vl')).toBe(false);
+		expect(serverOk('localhost/vl')).toBe(false);
+		expect(serverOk('1.2.3/vl')).toBe(false);
+		expect(serverOk('clap!er/vl')).toBe(false);
 		expect(serverOk('0.0.0.0/vl')).toBe(false);
 		expect(serverOk('192.168.1.256/vl')).toBe(false);
 		expect(serverOk('192.168.1.10:0/vl')).toBe(false);
 		expect(serverOk('192.168.1.10:70000/vl')).toBe(false);
 		expect(serverOk(`192.168.1.10/${'v'.repeat(30)}`)).toBe(false);
 		expect(serverOk('192.168.1.10/v l')).toBe(false);
+	});
+
+	it('stops at the 39 characters the setup page keeps', () => {
+		// lapin's boot writes 39 characters and its end: a 40th is cut off
+		expect(FIELD_MAX).toBe(39);
+		const at = (n: number) => `192.168.1.10/${'v'.repeat(n - '192.168.1.10/'.length)}`;
+		expect(at(39).length).toBe(39);
+		expect(serverOk(at(39))).toBe(true);
+		expect(serverOk(at(40))).toBe(false);
+		expect(wifiProblems('Maison', 'longenough', 'wpa2', at(40))).toEqual(['server']);
+	});
+
+	it('carries a claim token when it has room for it', () => {
+		const token = 'abcdefghijklmn';
+		expect(claimField('clapier.synthe.se/vl', token)).toBe('clapier.synthe.se/vl/c/abcdefghijklmn');
+		expect(claimField('192.168.1.103:8080/vl/', token)).toBe('192.168.1.103:8080/vl/c/abcdefghijklmn');
+		// 25 characters and the token's 17 do not fit in 39
+		expect(claimField('255.255.255.255:65535/vl', token)).toBeNull();
+		expect(claimField('192.168.1.10', token)).toBeNull();
+		expect(fieldOf({ server: 'clapier.synthe.se/vl', claim: token })).toBe('clapier.synthe.se/vl/c/abcdefghijklmn');
+		expect(fieldOf({ server: 'clapier.synthe.se/vl', claim: null })).toBe('clapier.synthe.se/vl');
+		expect(fieldOf({ server: '255.255.255.255:65535/vl', claim: token })).toBe('255.255.255.255:65535/vl');
+	});
+
+	it('keeps the token the flow began with, and a new rabbit gets a new one', () => {
+		const s = run(fresh(), { type: 'carried', image }, { type: 'server', server: 'clapier.synthe.se/vl' }, { type: 'begin', known: [], claim: 'abcdefghijklmn' });
+		expect(s.claim).toBe('abcdefghijklmn');
+		expect(fieldOf(s)).toBe('clapier.synthe.se/vl/c/abcdefghijklmn');
+		expect(next(s, { type: 'again' }).claim).toBeNull();
 	});
 
 	it('is made from what the person typed', () => {

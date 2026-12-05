@@ -32,7 +32,7 @@ export function localeName(l: Locale): string {
 }
 
 export const duration = (s: number) => f.duration(s, current.locale);
-/** How long ago, in one unit: « il y a 3 min », « 3m ago ». */
-export const ago = (s: number) => m.time_ago({ duration: f.duration(s, current.locale, 1) });
+/** How long ago, in one unit: « il y a 3 min », « 3m ago »; « à l’instant » under five seconds. */
+export const ago = (s: number) => (s < 5 ? m.time_now() : m.time_ago({ duration: f.duration(s, current.locale, 1) }));
 export const bytes = (n: number) => f.bytes(n, current.locale);
 export const num = (n: number) => new Intl.NumberFormat(current.locale).format(n);

@@ -1,10 +1,10 @@
 // The "Wake a rabbit" page's controller: the flow's state (wake.ts), kept at every move
 // (wake-store.ts), and the gestures that talk to the rabbit (wake-rabbit.ts) or to the burrow.
 
-import { api, type Wake } from '#lib/api.ts';
+import { api, ApiError, type ClaimTokenState, type Wake } from '#lib/api.ts';
 import { forgetState, keepImage, loadImage, loadState, saveState } from '#lib/wake-store.ts';
 import { postFirmware, present, rabbitBase, sendSetup, stillThere } from '#lib/wake-rabbit.ts';
-import { decodeSim, flashOutcome, fresh, isSim, next, road, setupFields, type Event, type Security, type State } from '#lib/wake.ts';
+import { claimField, decodeSim, fieldOf, flashOutcome, fresh, isSim, keysToSend, next, road, setupFields, type Event, type Security, type State } from '#lib/wake.ts';
 
 /** How long a flash usually takes, from a rabbit on an older firmware, in seconds. */
 export const FLASH_S = 35;
@@ -23,6 +23,8 @@ class WakeFlow {
 	elapsed = $state(0);
 	/** The burrow could not be reached on the last ask. */
 	offline = $state(false);
+	/** Where the rabbit that called with the flow's claim token stands, once asked. */
+	claimState = $state<ClaimTokenState | null>(null);
 	/** Where the rabbit answers. */
 	readonly base = typeof location === 'undefined' ? 'http://192.168.0.1' : rabbitBase(location.search);
 	#started = false;
@@ -60,6 +62,10 @@ class WakeFlow {
 			return;
 		}
 		if (!this.s.server && this.info.server) this.go({ type: 'server', server: this.info.server });
+		// what the rabbit will be given to trust this clapier: carried with the image, as the
+		// burrow cannot be asked from the rabbit's network
+		const t = this.info.trust;
+		if (t && (this.s.keys?.pin !== t.line_pin || this.s.keys?.key !== t.bytecode_key)) this.go({ type: 'keys', keys: { pin: t.line_pin, key: t.bytecode_key } });
 		// past the first step the image held is the one being written: it does not change under the person
 		if (this.s.step !== 'prepare') return;
 		const offered = this.info.lapin;
@@ -132,8 +138,40 @@ class WakeFlow {
 	/** Hands the rabbit the home Wi-Fi and this clapier's address. */
 	async sendWifi(ssid: string, key: string, security: Security) {
 		this.go({ type: 'wifi', ssid, security });
-		const answered = await sendSetup(this.base, setupFields(ssid, key, security, this.s.server));
+		const answered = await sendSetup(this.base, setupFields(ssid, key, security, fieldOf(this.s), keysToSend(this.s)));
 		this.go(answered ? { type: 'wifiSent', at: Date.now() } : { type: 'wifiFailed' });
+	}
+
+	/**
+	 * Off we go: a claim token first, while the phone is still at home and signed in. The rabbit
+	 * is given it in its server field at step 5, and the one that calls with it is the person's:
+	 * on a hosted clapier the only proof there is, so the flow does not begin without it. At home
+	 * a field with no room for it goes without (the rabbit is then claimed nearby, as before).
+	 */
+	async begin(known: string[]) {
+		let claim: string | null = null;
+		try {
+			const t = await api.claimToken();
+			claim = claimField(this.s.server, t.token) ? t.token : null;
+		} catch (e) {
+			if (this.info?.hosted) throw e;
+		}
+		if (!claim && this.info?.hosted) throw new ApiError('claim_field_long');
+		this.claimState = null;
+		this.go({ type: 'begin', known, claim });
+	}
+
+	/** Asks where the rabbit with the flow's token stands; met, the flow says so. */
+	async checkClaim() {
+		const token = this.s.claim;
+		if (!token || this.s.rabbit) return;
+		try {
+			this.claimState = await api.claimTokenState(token);
+		} catch {
+			return;
+		}
+		const st = this.claimState;
+		if ((st.state === 'claimed' || st.state === 'keyed') && st.mac) this.go({ type: 'met', mac: st.mac });
 	}
 
 	/** Starts over, keeping lapin and the address. */
@@ -144,7 +182,7 @@ class WakeFlow {
 	/** The flow is over: nothing of it is kept. */
 	finish() {
 		forgetState();
-		this.s = { ...fresh(this.s.road), image: this.s.image, server: this.s.server };
+		this.s = { ...fresh(this.s.road), image: this.s.image, server: this.s.server, keys: this.s.keys };
 	}
 }
 

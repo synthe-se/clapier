@@ -402,6 +402,7 @@ async fn main() -> Result<()> {
             max_lines: args.max_lines,
             ..clapier_line::Config::default()
         },
+        claim_token_ttl: clapier::claim_token::TOKEN_TTL,
         services: clapier::services::Config {
             forecast: (args.weather_url != "off").then(|| args.weather_url.clone()),
             geocoding: args.geocoding_url.clone(),
@@ -459,7 +460,15 @@ async fn main() -> Result<()> {
     });
     // what rabbits do by themselves: their hours, the weather, the voice
     tokio::spawn(clapier::services::schedule::run(app.clone()));
-    if args.pulse_port != 0 {
+    if args.hosted {
+        // The LAN's log channel is a broadcast nobody authenticates: on
+        // the internet, anyone could send a pulse naming any MAC, or a
+        // press. A hosted clapier hears its rabbits over their lines only.
+        info!(
+            "hosted: the log channel (udp {}) is not opened",
+            args.pulse_port
+        );
+    } else if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }
     if args.poll_secs != 0 {

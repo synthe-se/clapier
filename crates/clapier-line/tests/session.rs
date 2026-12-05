@@ -621,6 +621,9 @@ async fn open_lines_get_a_share_keyed_lines_the_rest_and_make_room() {
 async fn a_full_event_queue_drops_and_never_blocks_a_line() {
     let (hub, mut events, _) = hub_with(Config {
         pairing: Pairing::Off,
+        // what one line may say is bounded too (below): not here
+        open_burst: 10_000,
+        open_per_s: 10_000,
         ..Config::default()
     });
     let (mut r, _task) = open(&hub, call(None, [1; 8]), peer(30));
@@ -697,4 +700,90 @@ async fn a_claim_hands_its_key_over_the_line_that_proved_it() {
     .await;
     assert!(matches!(next_event(&mut events).await, Event::Keyed { .. }));
     assert_eq!(r.recv().await.unwrap().header.kind, Kind::Bye as u8);
+}
+
+#[tokio::test]
+async fn an_open_line_that_says_too_much_is_closed() {
+    let (hub, _events, _) = hub_with(Config {
+        pairing: Pairing::Off,
+        ..Config::default()
+    });
+    let (mut r, task) = open(&hub, call(None, [1; 8]), peer(40));
+    r.welcome(None, [1; 8]).await;
+    r.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    for _ in 0..200 {
+        r.send(Kind::Event, 0, b"log x", false).await;
+    }
+    let bye = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match r.recv().await {
+                Some(f) if f.header.kind == Kind::Bye as u8 => return Some(f),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await
+    .expect("closed in time")
+    .expect("a BYE");
+    assert_eq!(u16::from_be_bytes([bye.body[0], bye.body[1]]), 600);
+    task.await.unwrap();
+    assert!(!hub.is_up(MAC));
+}
+
+#[tokio::test]
+async fn orders_and_keys_bound_to_a_line_never_reach_the_next() {
+    let (hub, mut events, _) = hub_with(Config {
+        pairing: Pairing::Claim,
+        ..Config::default()
+    });
+    let (mut first, _t1) = open(&hub, call(None, [1; 8]), peer(50));
+    first.welcome(None, [1; 8]).await;
+    first.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    let Event::Up {
+        id: first_id,
+        replaced,
+        ..
+    } = next_event(&mut events).await
+    else {
+        panic!("up")
+    };
+    assert!(replaced.is_none());
+    assert_eq!(hub.line(MAC).unwrap().id, first_id);
+    // another caller in the same name takes the line over
+    let (mut second, _t2) = open(&hub, call(None, [2; 8]), peer(51));
+    second.welcome(None, [2; 8]).await;
+    second.send(Kind::Hello, 1, b"garenne 0.16.0", false).await;
+    let Event::Up { id, replaced, .. } = next_event(&mut events).await else {
+        panic!("up")
+    };
+    assert_ne!(id, first_id, "a new line, a new id");
+    assert_eq!(
+        replaced.map(|l| l.id),
+        Some(first_id),
+        "it says whom it replaced"
+    );
+    // what was meant for the first line goes nowhere
+    assert_eq!(
+        hub.give_key_on(MAC, first_id, Key::generate()),
+        Err(OrderError::NoLine)
+    );
+    assert_eq!(
+        hub.order_on(MAC, first_id, "claim 00", Duration::from_secs(1))
+            .await,
+        Err(OrderError::NoLine)
+    );
+    let nothing = tokio::time::timeout(Duration::from_millis(300), second.recv()).await;
+    assert!(nothing.is_err(), "the second line got nothing");
+    // and the order bound to the second goes there
+    let order = tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.order_on(MAC, id, "ping", Duration::from_secs(3)).await }
+    });
+    let f = second.recv().await.unwrap();
+    assert_eq!(f.body, b"ping");
+    second
+        .send(Kind::Answer, f.header.seq, b"pong", false)
+        .await;
+    assert_eq!(order.await.unwrap().as_deref(), Ok("pong"));
 }

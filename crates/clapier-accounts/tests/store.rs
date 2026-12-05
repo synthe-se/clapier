@@ -335,10 +335,9 @@ async fn pragma(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn from_an_empty_file_and_from_each_earlier_version() {
     let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    // 5 is another branch's (natives): numbers are given out, not taken in turn
     assert_eq!(
         versions,
-        [1, 2, 3, 4, 6],
+        [1, 2, 3, 4, 5, 6],
         "a new migration gets its test here"
     );
     // from nothing at all
@@ -401,6 +400,9 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
             "the services' table is there"
         );
         drop(d);
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("k").await, Ok(1), "the signing tables are there");
+        d.commit().await.unwrap();
         store.close().await;
     }
 }
@@ -427,6 +429,51 @@ async fn the_vacuum_step_survives_an_interruption() {
     let store = Store::open(dir.path()).await.unwrap();
     let h = store.health().await.unwrap();
     assert_eq!((h.schema, h.auto_vacuum), (6, 2));
+}
+
+#[tokio::test]
+async fn the_signing_sequence_rises_and_the_set_is_replaced_whole() {
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("key a").await, Ok(1));
+        assert_eq!(d.next_seq("key a").await, Ok(2));
+        assert_eq!(d.next_seq("key b").await, Ok(1), "one sequence per key");
+        assert_eq!(d.signature_of("key a", "LPRG", "body").await, Ok(None));
+        let set = vec![
+            ("LPRG".to_string(), "body".to_string(), vec![7; 64]),
+            ("LFWR".to_string(), "image".to_string(), vec![8; 64]),
+        ];
+        d.replace_signed("key a", 2, &set).await.unwrap();
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body").await,
+            Ok(Some((2, vec![7; 64])))
+        );
+        assert_eq!(
+            d.signature_of("key a", "LFWR", "body").await,
+            Ok(None),
+            "a program's is not an image's"
+        );
+        assert_eq!(
+            d.signed_set("key a").await.unwrap(),
+            [
+                ("LFWR".to_string(), "image".to_string()),
+                ("LPRG".to_string(), "body".to_string())
+            ]
+        );
+        // a new set, at a new seq: what left it is gone
+        d.replace_signed("key a", 3, &set[..1]).await.unwrap();
+        assert_eq!(d.signature_of("key a", "LFWR", "image").await, Ok(None));
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            3
+        );
+        assert!(d.signed_set("key b").await.unwrap().is_empty());
+        d.commit().await.unwrap();
+    }
 }
 
 /// Many accounts, each with something to weigh, then all deleted.
