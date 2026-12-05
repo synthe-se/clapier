@@ -47,6 +47,11 @@ use crate::{
 
 pub const FILE: &str = "clapier.db";
 
+mod partners;
+pub use partners::{
+    Partner, RELATION_INVITATION_TTL, Relation, normalize_relation_code, relation_code,
+};
+
 /// The schema's steps, from `migrations/`, built into the program.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
