@@ -124,6 +124,22 @@ library), through the person's rabbit `mac`, to its partner:
   queued.
 - 30 messages per person per ten minutes.
 
+## Trying it without rabbits
+
+```console
+$ cargo run -p clapier -- --bind 127.0.0.1:8099 --overlay /tmp/burrow --pulse-port 0
+$ cargo run -p clapier --example two_rabbits -- 127.0.0.1:8099 0019db000001 0019db000003
+```
+
+The rabbits must be owned first (a folder each under
+`/tmp/burrow/rabbits/` before the first account is made: it takes them
+over). Each stand-in calls home as garenne does, is handed its key, calls
+again keyed, pulses, and prints every order. Pair them on the page, then
+type `1 6 2` (a hand left rabbit 1's ears at 6 and 2): rabbit 2 is ordered
+there at once, and both tiles say so; `2 echo` has rabbit 2 report the pose
+it was moved to, which the burrow ignores. `--pulse-port 0` keeps the
+burrow deaf to the real rabbits of the house.
+
 ## Not done
 
 - **A message from the rabbit itself** (a long press on its head records
