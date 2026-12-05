@@ -658,6 +658,13 @@ async fn refusals_at_the_doors_take_no_write_lock() {
             202,
         ),
     ];
+    // the pool's four connections open, as on a server that has run a
+    // while (one opened now would wait for the writer to set itself up)
+    let mut warm = Vec::new();
+    for _ in 0..4 {
+        warm.push(b.app.store.read().await.unwrap());
+    }
+    drop(warm);
     let writer = b.app.store.write().await.unwrap();
     for (method, path, mut headers, body, status) in tries {
         headers.push(("x-forwarded-for", "203.0.113.9".into()));
