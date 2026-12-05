@@ -74,9 +74,12 @@ pi:
 # apps user over ssh, restarted, then checked through Caddy. The binary that was running stays as
 # bin/clapier.previous; secrets/mail.env is never sent nor touched. Arguments are positional:
 # just publish-hosted yuki-apps ../nabgcc/lapin/target/lapin-full.sim
+# The tribe's files (what every rabbit of the clapier can play: the choreographies and sounds
+# under <tribe>/vl, garenne/overlay/common by default, kept out of git) go with it when that
+# folder is there: added to the host's overlay/common/vl, nothing removed there.
 
 # The hosted clapier (clapier.synthe.se) published to its server and restarted
-publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" origin="https://clapier.synthe.se": web garenne
+publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" origin="https://clapier.synthe.se" tribe="garenne/overlay/common": web garenne
     #!/usr/bin/env bash
     set -euo pipefail
     test -f "{{lapin}}" || { echo "no lapin image at {{lapin}}: in nabgcc, cd lapin && ./build.sh, then tools/mkfirmware lapin/target/lapin-full.bin lapin/target/lapin-full.sim (or name another as the second argument)" >&2; exit 1; }
@@ -91,6 +94,10 @@ publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" or
     rsync -a --chmod=F644 "{{lapin}}" {{host}}:clapier/lapin.sim
     rsync -a --chmod=F644 deploy/clapier-mail.env.example {{host}}:clapier/mail.env.example
     rsync -a --chmod=F644 deploy/clapier-hosted.service {{host}}:.config/systemd/user/clapier.service
+    if [ -d "{{tribe}}/vl" ]; then
+      echo "== the tribe's files (choreographies, sounds): added to the host's, nothing removed there"
+      rsync -a --chmod=D700,F600 --exclude '.*' --exclude 'bc.jsp' --exclude '/say' --exclude '/fw' --exclude '/msg' "{{tribe}}/vl/" {{host}}:clapier/overlay/common/vl/
+    fi
     echo "== start"
     ssh {{host}} 'cd ~/clapier/bin && { [ ! -e clapier ] || cp -p clapier clapier.previous; } && mv clapier.next clapier && systemctl --user daemon-reload && systemctl --user enable clapier.service && systemctl --user restart clapier.service && sleep 2 && systemctl --user is-active clapier.service'
     echo "== through Caddy: the web app's health, and the rabbits' door (plain HTTP, no redirect)"
@@ -101,6 +108,13 @@ publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" or
     echo "http://$host_name/vl/bc.jsp answers $code, no redirect"
     echo "== what it said at start (adoption on, lapin kept, the line over TLS, the voice)"
     ssh {{host}} 'journalctl --user -u clapier.service --since "-2min" -o cat | grep -E "adoption (on|off)|lapin: |line over TLS|voice" | tail -6' || echo "(the user journal is not readable as this user: sudo journalctl _SYSTEMD_USER_UNIT=clapier.service)"
+
+# Anything after the host goes to journalctl in place of "-f -n 200": just logs yuki-apps --since -1h,
+# just logs yuki-apps -g 'WARN|ERROR' --since today, just logs yuki-apps -n 1000 --no-pager
+
+# The hosted clapier's log, followed live: its last 200 lines, then what comes (Ctrl-C to leave)
+logs host="yuki-apps" *args="-f -n 200":
+    ssh -t {{host}} journalctl --user -u clapier.service -o cat {{args}}
 
 # docs/hosting.md, "The voice": Piper 1.9.0 (GPL-3.0-or-later, a separate program) in a venv under
 # ~/clapier/voice, the voices fr_FR-siwis-medium and en_GB-cori-medium (CC BY 4.0) beside it,
