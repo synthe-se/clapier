@@ -44,6 +44,17 @@ fun _garenne_ear_moved n =
     line_event (strcat "ear " (itoa n));
     log_send (strcat "ear touched: " (itoa n));;
 
+// Ears a hand moved, found again (ears.mtl): where they stand, in this
+// rabbit's own positions, for its clapier to carry to a paired rabbit.
+// Over the line, and on the log channel for a clapier at home that
+// hears the rabbit there without one.
+fun _garenne_ears_found r l =
+    let strcatlist r :: " " :: l :: nil -> pose in
+    (
+        line_event (strcat "ears " pose);
+        log_send (strcat "ears: " pose)
+    );;
+
 // While the rabbit speaks it looks alive: ears perked slightly apart,
 // a soft glow on the nose; back to rest when the voice ends. Fired on
 // playback edges only, so the look never sticks.
@@ -87,6 +98,7 @@ fun garenne_init =
     line_init;
     set button_cb = #_garenne_button;
     set ears_moved_cb = #_garenne_ear_moved;
+    set ears_found_cb = #_garenne_ears_found;
     set audio_state_cb = #_garenne_audio_state;
     ears_init;
     button_init;
