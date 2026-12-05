@@ -51,6 +51,8 @@ const SEND: Rule = Rule::per_minutes(30, 10);
 const WAV_MAX: usize = 44 + VOICE_MAX_S * RATE as usize * 2 + 4096;
 /// LAME's longest allowed run for one message.
 pub const ENCODE_TIMEOUT: Duration = Duration::from_secs(30);
+/// And for a library's sound, minutes long.
+const SOUND_ENCODE_TIMEOUT: Duration = Duration::from_secs(90);
 /// What LAME may hand back: 20 s at 48 kbit/s, and room to spare.
 const MP3_MAX: usize = VOICE_MAX_S * 6000 + 64 * 1024;
 
@@ -178,32 +180,55 @@ impl Encoder {
     /// a rabbit's own voice), made in `work`:
     /// mono, 32 kHz, CBR 48 kbit/s, no tag.
     async fn mp3(&self, wav: &[u8], work: &FsPath) -> Result<Vec<u8>, &'static str> {
+        self.encode(wav, &[], MP3_MAX, ENCODE_TIMEOUT, work).await
+    }
+
+    /// An MP3 someone uploaded, made the rabbit's (`work` as above): mono,
+    /// 32 kHz, CBR 48 kbit/s, no tag, whatever it was. A rabbit far from
+    /// its clapier takes about 10 KB a second at best (its window is two
+    /// segments, each answered from its bytecode): a voice at 6 KB/s
+    /// plays, a song at 128 kbit/s stereo (16 KB/s) plays a note, then
+    /// waits, then another. One already so is handed back as it is.
+    pub async fn rabbit_mp3(&self, mp3: Vec<u8>, work: &FsPath) -> Result<Vec<u8>, &'static str> {
+        if rabbit_shaped(&mp3) {
+            return Ok(mp3);
+        }
+        self.encode(
+            &mp3,
+            &["--mp3input"],
+            SOUND_MAX as usize,
+            SOUND_ENCODE_TIMEOUT,
+            work,
+        )
+        .await
+    }
+
+    async fn encode(
+        &self,
+        sound: &[u8],
+        input: &[&str],
+        most: usize,
+        time: Duration,
+        work: &FsPath,
+    ) -> Result<Vec<u8>, &'static str> {
         let lame = self.lame.as_ref().ok_or("no_encoder")?;
         let _turn = self.turn.acquire().await.map_err(|_| "message_encoder")?;
         let id = Id::new();
-        let (input, output) = (
-            work.join(format!(".{id}.wav")),
+        let (source, output) = (
+            work.join(format!(".{id}.in")),
             work.join(format!(".{id}.out")),
         );
-        let _work = Work(vec![input.clone(), output.clone()]);
-        tokio::fs::write(&input, wav)
+        let _work = Work(vec![source.clone(), output.clone()]);
+        tokio::fs::write(&source, sound)
             .await
             .map_err(|_| "message_keep_failed")?;
         let status = tokio::time::timeout(
-            ENCODE_TIMEOUT,
+            time,
             low_priority(lame)
-                .args([
-                    "--quiet",
-                    "-t",
-                    "-m",
-                    "m",
-                    "--resample",
-                    "32",
-                    "--cbr",
-                    "-b",
-                    "48",
-                ])
-                .arg(&input)
+                .args(["--quiet", "-t"])
+                .args(input)
+                .args(["-m", "m", "--resample", "32", "--cbr", "-b", "48"])
+                .arg(&source)
                 .arg(&output)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -220,17 +245,42 @@ impl Encoder {
         let meta = tokio::fs::metadata(&output)
             .await
             .map_err(|_| "message_encoder")?;
-        if meta.len() as usize > MP3_MAX {
+        if meta.len() as usize > most {
             return Err("message_encoder");
         }
         let mp3 = tokio::fs::read(&output)
             .await
             .map_err(|_| "message_encoder")?;
+        let mp3 = without_tags(mp3);
         if !crate::looks_like_mp3(&mp3) {
             return Err("message_encoder");
         }
         Ok(mp3)
     }
+}
+
+/// The frames alone: LAME carries a song's tags over (ID3v2 before the
+/// first frame, ID3v1 in the last 128 bytes), and the rabbit's decoder
+/// has no use for a title.
+fn without_tags(mut mp3: Vec<u8>) -> Vec<u8> {
+    if let [b'I', b'D', b'3', _, _, flags, a, b, c, d, ..] = mp3[..]
+        && (a | b | c | d) & 0x80 == 0
+    {
+        let size = (a as usize) << 21 | (b as usize) << 14 | (c as usize) << 7 | d as usize;
+        let footer = if flags & 0x10 != 0 { 10 } else { 0 };
+        mp3.drain(..(10 + size + footer).min(mp3.len()));
+    }
+    if mp3.len() >= 128 && &mp3[mp3.len() - 128..mp3.len() - 125] == b"TAG" {
+        mp3.truncate(mp3.len() - 128);
+    }
+    mp3
+}
+
+/// Already what the rabbit plays best, by its first frame: MPEG-1 Layer
+/// III, 48 kbit/s, 32 kHz, mono, no tag before it.
+fn rabbit_shaped(mp3: &[u8]) -> bool {
+    matches!(mp3, [0xFF, b1, b2, b3, ..]
+        if b1 & 0xFE == 0xFA && b2 >> 4 == 0b0011 && (b2 >> 2) & 3 == 0b10 && b3 >> 6 == 0b11)
 }
 
 /// The person's rabbit `mac`, and its partner: whom a message goes to;
@@ -597,6 +647,45 @@ mod tests {
         w[16] = 0xff;
         w[17] = 0xff;
         assert!(pcm_of_wav(&w).is_err());
+    }
+
+    /// With LAME installed: a song as a shop sells it (44.1 kHz, stereo,
+    /// 128 kbit/s, tagged) comes back the rabbit's kind, and one already
+    /// so comes back untouched.
+    #[tokio::test]
+    async fn an_uploaded_song_is_made_the_rabbits_kind() {
+        let enc = Encoder::detect(Some("lame".into())).await;
+        if !enc.ready() {
+            eprintln!("no lame here: the encoding itself is not checked");
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let (cd, song) = (work.path().join("cd.wav"), work.path().join("song.mp3"));
+        let stereo: Vec<i16> = tone(2.0).into_iter().flat_map(|s| [s, s / 2]).collect();
+        std::fs::write(&cd, wav(&stereo, 44_100, 2)).unwrap();
+        let made = std::process::Command::new("lame")
+            .args(["--quiet", "-b", "128", "--tt", "Galaxy"])
+            .arg(&cd)
+            .arg(&song)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let song = std::fs::read(&song).unwrap();
+        assert!(song.starts_with(b"ID3") && !rabbit_shaped(&song));
+        let ours = enc.rabbit_mp3(song.clone(), work.path()).await.unwrap();
+        assert!(rabbit_shaped(&ours), "{:02x?}", &ours[..4]);
+        assert!(
+            ours.len() < song.len() / 2,
+            "{} of {}",
+            ours.len(),
+            song.len()
+        );
+        assert_eq!(
+            enc.rabbit_mp3(ours.clone(), work.path()).await.unwrap(),
+            ours
+        );
+        // nothing of the work is left beside the two files made here
+        assert_eq!(std::fs::read_dir(work.path()).unwrap().count(), 2);
     }
 
     /// With LAME installed (`lame` on the path): every frame MPEG-1 Layer

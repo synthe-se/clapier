@@ -20,11 +20,14 @@
 	const LAPIN = 'https://github.com/uplg/nabgcc';
 	const PRIVACY = `${CLAPIER}/blob/main/docs/privacy.md`;
 	const INSTALL = `${CLAPIER}#install`;
+	const NABEMU = `${LAPIN}/tree/modern/tools/emu`;
 	const THREATS = `${LAPIN}/blob/modern/docs/lapin-tls-audit.md`;
 	const VIOLET = 'https://code.google.com/archive/p/nabaztag-source-code/';
 	const NABGCC = 'https://github.com/RedoXyde/nabgcc';
 	// our fixes there, by their author's name
 	const WPA2 = `${NABGCC}/commits/wpa2`;
+	// a project that takes them as they are, where it says so
+	const TAKEN = 'https://github.com/ClaraVnk/nabaztag/commit/d84cc672b566631915530fe36e52409017b3c6fb';
 
 	const c = $derived(who.clapier);
 	const signedIn = $derived(who.state === 'signed_in');
@@ -211,6 +214,10 @@
 					<dd>{m.landing_lapin_body()}</dd>
 				</div>
 				<div>
+					<dt>nabemu</dt>
+					<dd>{m.landing_nabemu_body()} <a href={NABEMU}>tools/emu</a></dd>
+				</div>
+				<div>
 					<dt>TLS 1.3</dt>
 					<dd>{m.landing_tls_body()}</dd>
 				</div>
@@ -222,9 +229,10 @@
 					<dt>{m.landing_rescue_title()}</dt>
 					<dd>{m.landing_rescue_body()}</dd>
 				</div>
-				<div class="wide">
+				<div>
 					<dt>{m.landing_wifi_title()}</dt>
 					<dd>{m.landing_wifi_body()} <a href={WPA2}>{m.landing_thanks_wpa2()}</a></dd>
+					<dd>{m.landing_wifi_others()} <a href={TAKEN}>ClaraVnk/nabaztag</a></dd>
 				</div>
 			</dl>
 			<p class="audit">{m.landing_audit()} <a href={THREATS}>{m.landing_threat_link()}</a></p>
@@ -380,7 +388,6 @@
 	.facts { display: grid; gap: var(--s-5); margin: 0; }
 	@media (min-width: 840px) { .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-6); } }
 	.facts div { display: grid; gap: var(--s-2); align-content: start; padding-left: var(--s-4); border-left: 2px solid var(--raw-violet-dim); }
-	@media (min-width: 840px) { .facts .wide { grid-column: 1 / -1; } .facts .wide dd { max-width: 46rem; } }
 	.facts dt { font: var(--t-group); color: #fff; }
 	.facts dd { margin: 0; color: var(--raw-muted-dark); }
 	.audit { color: var(--raw-muted-dark); }

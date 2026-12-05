@@ -1601,6 +1601,18 @@ async fn api_sound_upload(
         return Err(unprocessable("sound_shape"));
     }
     let dir = home.join("vl/sound");
+    // made the rabbit's own kind of MP3 where this burrow has LAME (a song
+    // as it comes from a shop does not reach a far rabbit fast enough);
+    // kept as it is otherwise
+    let body = if app.messages.ready() {
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "sound_keep_failed"))?;
+        let made = app.messages.rabbit_mp3(body.into(), &dir).await;
+        axum::body::Bytes::from(made.map_err(|_| unprocessable("sound_shape"))?)
+    } else {
+        body
+    };
     within_quota(&app, &home, &dir.join(&name), body.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {
