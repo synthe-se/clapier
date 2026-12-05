@@ -103,7 +103,8 @@ Every step says what should be seen; anything else, stop there.
 
 4. **Firewall and Caddy**: `just check yuki --tags hardening,caddy`
    shows the ufw rule `4434/tcp clapier line over TLS`, the new file
-   `/etc/caddy/sites.d/clapier.caddy` and nothing else changing; then
+   `/etc/caddy/sites.d/clapier.caddy` (any other change is not
+   clapier's: look before going on); then
    `just apply yuki --tags hardening,caddy` (type `yuki`). Caddy gets
    its certificate at the first request: `curl -sI
    https://clapier.synthe.se/` answers `502` until clapier runs (the
@@ -117,10 +118,13 @@ Every step says what should be seen; anything else, stop there.
    the unit, and ends with `active`, `ok` (`/health` through Caddy) and
    `http://clapier.synthe.se/vl/bc.jsp answers 404, no redirect` (404:
    no rabbit named itself; a 30x there means the Caddy site is not the
-   one above).
+   one above). If the unit is not `active`: `ssh yuki-apps journalctl
+   --user -u clapier -n 50` says why (a sandbox line this systemd refuses
+   is taken out of `deploy/clapier-hosted.service`, then publish again).
 
 6. **The first account**: the code is in the journal:
-   `ssh yuki-apps journalctl --user -u clapier | grep 'no account yet'`,
+   `ssh yuki-apps journalctl --user -u clapier | grep 'no account yet'`
+   (or, as `debian`, `sudo journalctl _SYSTEMD_USER_UNIT=clapier.service`),
    `... the first one is made at https://clapier.synthe.se/ with the code
    xxxxx-xxxxx`. Open `https://clapier.synthe.se/`, choose a name, type the
    code, create the passkey (the phone or the computer keeps it), **keep
@@ -210,7 +214,7 @@ touched. A restart tells every line to call back spread over a minute.
 ## Limits in front of clapier
 
 Caddy's rate limits sit above clapier's own (sign-in, registration,
-recovery, claims) and only stop floods: `/api/*` 120 requests a minute per
+recovery, claims) and only stop floods: `/api/*` 600 requests a minute per
 address, `/vl/line` 30 calls a minute per address (a 429 with
 `Retry-After`, which the line obeys). Bodies: 8 MiB for a sound (clapier
 takes 4 MiB of sound), 2 MiB for a firmware image, 1 MiB for the rest.
@@ -233,7 +237,8 @@ estate's plugins, from a configuration rendered from the template, with
   (`/vl/c/<token>/bc.jsp` too);
 - the line through Caddy: `101 Switching Protocols`, `Upgrade:
   clapier/1`, the WELCOME (keepalive 50 s), PINGs answered, held 100 s;
-  the 31st call in a minute gets `429` with `Retry-After: 60`;
+  the 31st call in a minute gets `429` with `Retry-After: 60`, the 601st
+  API request in a minute too, while `/assets` stays served;
 - the line over TLS on clapier's own port: TLS 1.3,
   `TLS_AES_128_GCM_SHA256`, a raw public key (P-256);
 - the first account in Chrome (a virtual authenticator): the code from
