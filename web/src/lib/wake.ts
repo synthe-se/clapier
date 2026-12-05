@@ -27,6 +27,28 @@ export type Probe = 'idle' | 'looking' | 'found' | 'missing';
 export type Flash = 'ready' | 'sending' | 'checking' | 'done' | 'refused' | 'unsure' | 'interrupted' | 'away';
 export type Wifi = 'waiting' | 'form' | 'sending' | 'sent' | 'away';
 
+/**
+ * What lapin 0.2's setup page takes to trust this clapier (nabgcc's docs/lapin-natives.md):
+ * the pin of its line's TLS key, 64 hex digits, and the program key that signs its garenne
+ * and its firmware images, 130 hex digits (04, x, y). From `/api/wake`'s `trust`.
+ */
+export interface Keys {
+	pin: string;
+	key: string;
+}
+
+/** Keys as the rabbit reads them; anything else is not sent (lapin would refuse the form). */
+export function keysOk(k: Keys | null | undefined): k is Keys {
+	return !!k && /^[0-9a-fA-F]{64}$/.test(k.pin) && /^04[0-9a-fA-F]{128}$/.test(k.key);
+}
+
+/** Whether lapin `version` has the keys card on its setup page: 0.2 and later. */
+export function takesKeys(version: string | null): boolean {
+	if (!version) return false;
+	const [major = 0, minor = 0] = version.split('.').map((n) => Number.parseInt(n, 10) || 0);
+	return major > 0 || minor >= 2;
+}
+
 export interface Image {
 	/** lapin's build, `0.1`; null when the image does not say. */
 	version: string | null;
@@ -55,6 +77,8 @@ export interface State {
 	security: Security;
 	/** The new rabbit, once the burrow heard it. */
 	rabbit: string | null;
+	/** What the rabbit is given to trust this clapier, carried from home with the image. */
+	keys: Keys | null;
 }
 
 export const fresh = (road: Road = 'direct'): State => ({
@@ -70,12 +94,14 @@ export const fresh = (road: Road = 'direct'): State => ({
 	sentAt: null,
 	ssid: '',
 	security: 'wpa2',
-	rabbit: null
+	rabbit: null,
+	keys: null
 });
 
 export type Event =
 	| { type: 'carried'; image: Image }
 	| { type: 'server'; server: string }
+	| { type: 'keys'; keys: Keys }
 	| { type: 'begin'; known: string[] }
 	| { type: 'next' }
 	| { type: 'back' }
@@ -104,6 +130,8 @@ export function next(s: State, e: Event): State {
 			return { ...s, image: e.image };
 		case 'server':
 			return { ...s, server: e.server };
+		case 'keys':
+			return keysOk(e.keys) ? { ...s, keys: { pin: e.keys.pin, key: e.keys.key } } : s;
 		case 'begin':
 			// the image is in the page and the address is one a rabbit can use: off we go
 			if (s.step !== 'prepare' || !s.image || !serverOk(s.server)) return s;
@@ -169,7 +197,7 @@ export function next(s: State, e: Event): State {
 		case 'met':
 			return s.step === 'welcome' ? { ...s, rabbit: e.mac } : s;
 		case 'again':
-			return { ...fresh(s.road), server: s.server, image: s.image };
+			return { ...fresh(s.road), server: s.server, image: s.image, keys: s.keys };
 	}
 }
 
@@ -182,6 +210,7 @@ export function resume(raw: unknown): State | null {
 	const s = { ...fresh(), ...(raw as Partial<State>) } as State;
 	if (!STEPS.includes(s.step) || !(s.security in SECURITY) || (s.road !== 'direct' && s.road !== 'form')) return null;
 	if (!Array.isArray(s.known) || !s.known.every((k) => typeof k === 'string')) s.known = [];
+	if (!keysOk(s.keys)) s.keys = null;
 	if (s.probe === 'looking') s.probe = 'idle';
 	if (s.flash === 'sending' || s.flash === 'checking') s.flash = 'interrupted';
 	if (s.wifi === 'sending') s.wifi = 'form';
@@ -251,9 +280,10 @@ export function wifiProblems(ssid: string, key: string, security: Security, serv
  * The fields of lapin's setup form, in the order the rabbit applies them (b.htm): the network
  * (`k`), its security (`m`) and key (`n`), the server (`a`), an address from the network's
  * DHCP (`f=1`) and no proxy (`c=0`), then `z=1`, "save and start". A key left empty keeps the
- * one the rabbit had, so an open network sends none.
+ * one the rabbit had, so an open network sends none. To lapin 0.2 and later (`trust` given),
+ * also its keys card (lapin/boot.patch): the server key pin (`x`) and the program key (`y`).
  */
-export function setupFields(ssid: string, key: string, security: Security, server: string): [string, string][] {
+export function setupFields(ssid: string, key: string, security: Security, server: string, trust: Keys | null = null): [string, string][] {
 	return [
 		['k', ssid.trim()],
 		['m', String(SECURITY[security])],
@@ -261,8 +291,19 @@ export function setupFields(ssid: string, key: string, security: Security, serve
 		['a', server],
 		['f', '1'],
 		['c', '0'],
+		...(keysOk(trust)
+			? ([
+					['x', trust.pin],
+					['y', trust.key]
+				] as [string, string][])
+			: []),
 		['z', '1']
 	];
+}
+
+/** The keys to send with the setup form: those carried, to a lapin that takes them. */
+export function keysToSend(s: State): Keys | null {
+	return takesKeys(s.image?.version ?? null) && keysOk(s.keys) ? s.keys : null;
 }
 
 /** The setup form as one address: the rabbit decodes `%XX` and `+`, byte by byte. */

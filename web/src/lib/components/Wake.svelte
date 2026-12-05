@@ -13,7 +13,7 @@
 	import { route } from '#lib/route.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
-	import { newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
+	import { keysToSend, newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
 	import Claim from './Claim.svelte';
 	import Icon from './Icon.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
@@ -158,7 +158,7 @@
 		void wake.sendWifi(ssid, key, security);
 	}
 	// the form a new tab sends: exactly the fields the direct road sends
-	const hidden = $derived(setupFields(ssid, key, security, s.server).filter(([k]) => !['k', 'n'].includes(k)));
+	const hidden = $derived(setupFields(ssid, key, security, s.server, keysToSend(s)).filter(([k]) => !['k', 'n'].includes(k)));
 
 	// ── step 6: the rabbit at home ──
 	let now = $state(Date.now());

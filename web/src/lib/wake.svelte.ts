@@ -4,7 +4,7 @@
 import { api, type Wake } from '#lib/api.ts';
 import { forgetState, keepImage, loadImage, loadState, saveState } from '#lib/wake-store.ts';
 import { postFirmware, present, rabbitBase, sendSetup, stillThere } from '#lib/wake-rabbit.ts';
-import { decodeSim, flashOutcome, fresh, isSim, next, road, setupFields, type Event, type Security, type State } from '#lib/wake.ts';
+import { decodeSim, flashOutcome, fresh, isSim, keysToSend, next, road, setupFields, type Event, type Security, type State } from '#lib/wake.ts';
 
 /** How long a flash usually takes, from a rabbit on an older firmware, in seconds. */
 export const FLASH_S = 35;
@@ -60,6 +60,10 @@ class WakeFlow {
 			return;
 		}
 		if (!this.s.server && this.info.server) this.go({ type: 'server', server: this.info.server });
+		// what the rabbit will be given to trust this clapier: carried with the image, as the
+		// burrow cannot be asked from the rabbit's network
+		const t = this.info.trust;
+		if (t && (this.s.keys?.pin !== t.line_pin || this.s.keys?.key !== t.bytecode_key)) this.go({ type: 'keys', keys: { pin: t.line_pin, key: t.bytecode_key } });
 		// past the first step the image held is the one being written: it does not change under the person
 		if (this.s.step !== 'prepare') return;
 		const offered = this.info.lapin;
@@ -132,7 +136,7 @@ class WakeFlow {
 	/** Hands the rabbit the home Wi-Fi and this clapier's address. */
 	async sendWifi(ssid: string, key: string, security: Security) {
 		this.go({ type: 'wifi', ssid, security });
-		const answered = await sendSetup(this.base, setupFields(ssid, key, security, this.s.server));
+		const answered = await sendSetup(this.base, setupFields(ssid, key, security, this.s.server, keysToSend(this.s)));
 		this.go(answered ? { type: 'wifiSent', at: Date.now() } : { type: 'wifiFailed' });
 	}
 
@@ -144,7 +148,7 @@ class WakeFlow {
 	/** The flow is over: nothing of it is kept. */
 	finish() {
 		forgetState();
-		this.s = { ...fresh(this.s.road), image: this.s.image, server: this.s.server };
+		this.s = { ...fresh(this.s.road), image: this.s.image, server: this.s.server, keys: this.s.keys };
 	}
 }
 
