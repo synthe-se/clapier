@@ -1787,6 +1787,79 @@ impl Db {
         Ok(())
     }
 
+    // ── signing (migrations/0005_signing.sql) ──
+
+    /// The seq and signature a body has in `key`'s signed set, under `mark`.
+    pub async fn signature_of(
+        &mut self,
+        key: &str,
+        mark: &str,
+        body: &str,
+    ) -> Result<Option<(u32, Vec<u8>)>, Fail> {
+        Ok(sqlx::query!(
+            "SELECT seq, signature FROM signed WHERE key = ?1 AND mark = ?2 AND body = ?3",
+            key,
+            mark,
+            body
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| (u32::try_from(r.seq).unwrap_or(u32::MAX), r.signature)))
+    }
+
+    /// `key`'s signed set: (mark, body digest) pairs, sorted.
+    pub async fn signed_set(&mut self, key: &str) -> Result<Vec<(String, String)>, Fail> {
+        Ok(sqlx::query!(
+            "SELECT mark, body FROM signed WHERE key = ?1 ORDER BY mark, body",
+            key
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|r| (r.mark, r.body))
+        .collect())
+    }
+
+    /// Takes the next seq of `key`'s sequence: 1 for a key never used.
+    /// Refused once the sequence is spent (2^32 - 1 sets).
+    pub async fn next_seq(&mut self, key: &str) -> Result<u32, Fail> {
+        let last = sqlx::query_scalar!(
+            "INSERT INTO signing_seq (key, last) VALUES (?1, 1) ON CONFLICT (key) DO UPDATE SET last = last + 1 RETURNING last",
+            key
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        u32::try_from(last).map_err(|_| Fail::Refused("seq_spent"))
+    }
+
+    /// Replaces `key`'s signed set: (mark, body digest, signature), all at
+    /// `seq`.
+    pub async fn replace_signed(
+        &mut self,
+        key: &str,
+        seq: u32,
+        set: &[(String, String, Vec<u8>)],
+    ) -> Result<(), Fail> {
+        let (seq, at) = (i64::from(seq), sql(now()));
+        sqlx::query!("DELETE FROM signed WHERE key = ?1", key)
+            .execute(&mut *self.tx)
+            .await?;
+        for (mark, body, signature) in set {
+            sqlx::query!(
+                "INSERT INTO signed (key, mark, body, seq, signature, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                key,
+                mark,
+                body,
+                seq,
+                signature,
+                at
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     // ── the audit trail ──
 
     pub async fn audit(&mut self, e: &Entry) -> Result<(), Fail> {

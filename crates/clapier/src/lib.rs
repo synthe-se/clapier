@@ -19,6 +19,7 @@ pub mod mail;
 pub mod orders;
 pub mod passkeys;
 pub mod services;
+pub mod signing;
 pub mod wake;
 
 use std::{
@@ -153,6 +154,8 @@ pub struct AppState {
     pub line: line::Lines,
     /// Sleep hours, the weather, the voice (`services/`).
     pub services: services::Services,
+    /// The program key's signed set (`signing.rs`).
+    pub signing: signing::Signing,
     started: Instant,
     journal: Journal,
 }
@@ -225,7 +228,7 @@ impl AppState {
             clapier_fleet::CAP,
             Box::new(move |mac| owned.rabbit_key(mac).is_some() || hub.is_up(mac)),
         );
-        Ok(Arc::new(Self {
+        let app = Arc::new(Self {
             tree: ContentTree {
                 base: config.base,
                 overlay: config.overlay,
@@ -253,9 +256,16 @@ impl AppState {
             hashing: tokio::sync::Semaphore::new(2),
             line: lines,
             services: services::Services::new(&config.services).await,
+            signing: signing::Signing::default(),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
-        }))
+        });
+        // the operator's builds and images, signed before anything is served
+        // (signing.rs): serving then only reads
+        if let Err(e) = signing::refresh(&app).await {
+            tracing::error!("{e:#}");
+        }
+        Ok(app)
     }
 
     /// Cookies a browser only sends back over HTTPS.
@@ -945,41 +955,28 @@ pub struct WakeView {
     trust: line::Trust,
 }
 
-/// The folders a person's lapin may be in: the tribe's images, and
-/// those of their households.
-async fn lapin_dirs(app: &AppState, me: &Signed) -> Result<Option<Vec<PathBuf>>, ApiError> {
-    let Some(overlay) = app.tree.overlay.clone() else {
-        return Ok(None);
-    };
-    let mut dirs = vec![firmware::dir(&overlay)];
-    for (h, _) in app
-        .store
-        .read()
-        .await?
-        .households_of(&me.account.id)
-        .await?
-    {
-        dirs.push(household_dir(&overlay, &h.id).join("vl/fw"));
-    }
-    Ok(Some(dirs))
+/// The lapin the wake page offers: the tribe's only, the operator's own
+/// (the `--lapin` given at start, or put in `common/vl/fw`), the images
+/// clapier signs. Never a household's: a member could otherwise have
+/// another member's wake flow write their file into a new rabbit, and
+/// hand it the home Wi-Fi.
+async fn tribe_lapin(app: &AppState) -> Option<(wake::Lapin, Vec<u8>)> {
+    let overlay = app.tree.overlay.clone()?;
+    tokio::task::spawn_blocking(move || wake::newest_lapin(&overlay))
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn api_wake(
     State(app): State<Arc<AppState>>,
-    me: Signed,
+    _me: Signed,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<WakeView>, ApiError> {
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
     let address = wake::server_address(app.advertise.as_deref(), host, peer.ip());
-    let lapin = match lapin_dirs(&app, &me).await? {
-        Some(dirs) => tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
-            .await
-            .ok()
-            .flatten()
-            .map(|(lapin, _)| lapin),
-        None => None,
-    };
+    let lapin = tribe_lapin(&app).await.map(|(lapin, _)| lapin);
     Ok(Json(WakeView {
         lapin,
         server_from: address.as_ref().map(|(_, from)| *from),
@@ -992,21 +989,26 @@ async fn api_wake(
 }
 
 /// The newest lapin as the rabbit's update page takes it: a `.sim`.
-async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Response, ApiError> {
-    let Some(dirs) = lapin_dirs(&app, &me).await? else {
+async fn api_wake_sim(State(app): State<Arc<AppState>>, _me: Signed) -> Result<Response, ApiError> {
+    if app.tree.overlay.is_none() {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
-    };
-    let found = tokio::task::spawn_blocking(move || wake::newest_lapin_in(&dirs))
-        .await
-        .ok()
-        .flatten();
-    let Some((lapin, bin)) = found else {
+    }
+    let Some((lapin, bin)) = tribe_lapin(&app).await else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "no_lapin"));
     };
     let file = match &lapin.version {
         Some(version) => format!("lapin-{version}.sim"),
         None => lapin.name.replace(".bin", ".sim"),
     };
+    // signed as every image clapier hands (firmware.rs): the update page
+    // writes the trailer after the image, where nothing reads it
+    let served = signing::signed(&app, keys::FIRMWARE, &bin)
+        .await
+        .map_err(|e| {
+            tracing::error!("firmware not signed: {e:#}");
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed")
+        })?
+        .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed"))?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(
@@ -1015,7 +1017,7 @@ async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Re
         )
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(firmware::encode_sim(&bin)))
+        .body(Body::from(firmware::encode_sim(&served)))
         .expect("static response"))
 }
 
@@ -1201,15 +1203,32 @@ async fn api_firmware(
     let own = household_dir(&overlay, &owned.household)
         .join("vl/fw")
         .join(name);
-    let bin = match tokio::fs::read(&own).await {
-        Ok(bin) => bin,
-        Err(_) => tokio::fs::read(firmware::dir(&overlay).join(name))
-            .await
-            .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?,
+    let (bin, tribe) = match tokio::fs::read(&own).await {
+        Ok(bin) => (bin, false),
+        Err(_) => (
+            tokio::fs::read(firmware::dir(&overlay).join(name))
+                .await
+                .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?,
+            true,
+        ),
     };
     firmware::check(&bin)?;
+    // as it will be served: the tribe's signed, above whatever this rabbit
+    // took if it is to flash it (signing.rs); a household's as it is
+    // (firmware.rs: a rabbit given the program key refuses it)
+    let served = if tribe && firmware::served_from_tribe(&overlay, name, Some(&req.mac), None) {
+        signing::signed(&app, keys::FIRMWARE, &bin)
+            .await
+            .map_err(|e| {
+                tracing::error!("firmware not signed: {e:#}");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed")
+            })?
+            .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed"))?
+    } else {
+        bin
+    };
     let verb = if req.flash { "fw" } else { "fwcheck" };
-    let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &bin)))?;
+    let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &served)))?;
     let reply = order(&app, &req.mac, &cmd).await?;
     if req.flash {
         app.audit(
@@ -1223,7 +1242,7 @@ async fn api_firmware(
     }
     Ok(Json(Reply {
         reply: Some(reply),
-        bytes: Some(bin.len()),
+        bytes: Some(served.len()),
     }))
 }
 
@@ -1661,7 +1680,23 @@ async fn serve_vl(
         Some(resp) => resp,
         // never a household's folder for code
         None if brain::is_brain(&uri) => {
-            clapier_vl::respond_for(&app.tree, &method, &uri, None).await
+            let resp = clapier_vl::respond_for(&app.tree, &method, &uri, None).await;
+            brain::sign_response(&app, resp).await
+        }
+        // one of the tribe's firmware images, signed as lapin 0.2 takes it;
+        // a household's goes out as it is (firmware.rs)
+        None if firmware::image_name(&uri).is_some_and(|name| {
+            app.tree.overlay.as_deref().is_some_and(|overlay| {
+                firmware::served_from_tribe(
+                    overlay,
+                    name,
+                    mac.as_deref(),
+                    household.as_ref().map(Id::as_str),
+                )
+            })
+        }) =>
+        {
+            firmware::sign_response(&app, respond(&app.tree).await).await
         }
         None => respond(&app.tree).await,
     };

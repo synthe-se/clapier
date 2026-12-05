@@ -21,6 +21,8 @@ const WORDS: Record<string, () => string> = {
 	name_failed: m.error_name_failed,
 	fw_shape: m.error_fw_shape,
 	fw_size: m.error_fw_size,
+	fw_size_signed: m.error_fw_size_signed,
+	fw_sign_failed: m.error_fw_sign_failed,
 	fw_vectors: m.error_fw_vectors,
 	fw_name: m.error_file_name,
 	fw_missing: m.error_fw_missing,

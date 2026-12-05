@@ -44,6 +44,16 @@ impl Rabbit {
     /// The call, byte for byte as garenne/line.mtl writes it; the
     /// HTTP answer's head; the rabbit then holds the line.
     async fn call(addr: SocketAddr, key: Option<&Key>, nr: [u8; 8]) -> Result<Rabbit, String> {
+        Rabbit::call_saying(addr, key, nr, b"garenne 0.16.0").await
+    }
+
+    /// The same, its HELLO saying `hello`.
+    async fn call_saying(
+        addr: SocketAddr,
+        key: Option<&Key>,
+        nr: [u8; 8],
+        hello: &[u8],
+    ) -> Result<Rabbit, String> {
         let mut sock = TcpStream::connect(addr).await.unwrap();
         let request = format!(
             "GET /vl/line?m={MAC}&v=0.16.0&n={}&k={} HTTP/1.1\r\nHost: clapier.example.org\r\n\
@@ -89,7 +99,7 @@ impl Rabbit {
             r.session = Some(s);
         }
         let keyed = r.session.is_some();
-        r.send(Kind::Hello, 1, b"garenne 0.16.0", keyed).await;
+        r.send(Kind::Hello, 1, hello, keyed).await;
         Ok(r)
     }
 
@@ -346,45 +356,46 @@ async fn a_rabbit_let_go_while_away_forgets_its_key_at_its_next_call() {
     drop(r);
 }
 
+/// A garenne on lapin 0.2 tags every frame and says so in its HELLO:
+/// an untagged frame then ends its line. An older one is held to its HELLO.
 #[tokio::test]
-async fn the_bytecode_carries_its_signature() {
-    use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("garenne.bin");
-    std::fs::write(&bin, b"amber garenne").unwrap();
-    let app = AppState::new(None, Some(dir.path().to_path_buf()), None, Some(bin)).await;
-    let router = clapier::router(app.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
+async fn a_rabbit_that_tags_every_frame_is_held_to_it() {
+    let overlay = tempfile::tempdir().unwrap();
+    let (app, addr) = serve(overlay.path().to_path_buf()).await;
+    claim(&app).await;
+    let k = stored_key(&app);
+
+    let mut r = Rabbit::call_saying(addr, Some(&k), [0x44; 8], b"garenne 0.18.0 tag=all")
         .await
         .unwrap();
-    });
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    sock.write_all(format!("GET /vl/bc.jsp?m={MAC} HTTP/1.0\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    sock.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap();
-    let sig = head
-        .lines()
-        .find_map(|l| l.strip_prefix("x-garenne-signature: "))
-        .expect("a signature header");
+    until("the keyed line", || {
+        app.line.hub.line(MAC).is_some_and(|l| l.keyed)
+    })
+    .await;
+    r.send(Kind::Event, 0, b"button click", true).await;
+    r.send(Kind::Ping, 0, b"", true).await;
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
+    assert!(app.line.hub.line(MAC).is_some(), "tagged frames keep it");
+    r.send(Kind::Event, 0, b"button click", false).await;
+    until("the line ended", || app.line.hub.line(MAC).is_none()).await;
+
+    // a garenne of before: its HELLO tagged, the rest may ride untagged
+    let mut r = Rabbit::call(addr, Some(&k), [0x55; 8]).await.unwrap();
+    until("the keyed line again", || {
+        app.line.hub.line(MAC).is_some_and(|l| l.keyed)
+    })
+    .await;
+    r.send(Kind::Ping, 0, b"", false).await;
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
+    assert!(app.line.hub.line(MAC).is_some());
+}
+
+#[tokio::test]
+async fn trust_carries_the_pin_and_the_program_key() {
+    let app = AppState::new(None, None, None, None).await;
     let trust = clapier::line::trust(&app);
-    let key = clapier_line::auth::unhex(&trust.bytecode_key).unwrap();
-    let sig = clapier_line::auth::unhex(sig).unwrap();
-    assert!(
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &key)
-            .verify(body.as_bytes(), &sig)
-            .is_ok()
-    );
     assert_eq!(trust.line_pin.len(), 64);
+    assert_eq!(trust.bytecode_key.len(), 130);
 }
 
 /// A client that pins the server's raw public key, as a rabbit will.

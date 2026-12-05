@@ -157,4 +157,19 @@
 #define OPi2cRead 150
 #define OPi2cWrite 151
 
+// lapin 0.2's natives (nabgcc: lapin/natives.patch, docs/lapin-natives.md).
+// r3 and lapin 0.1 run them as no-ops that pop nothing.
+#define OPhmacSha256 152
+#define OPsha256 153
+#define OPcteq 154
+#define OPtlsStart 155
+#define OPtlsPut 156
+#define OPtlsGet 157
+#define OPtlsSend 158
+#define OPtlsRecv 159
+#define OPtlsState 160
+#define OPtlsClose 161
+#define OPkeysSet 162
+#define OPkeysRotate 163
+
 #endif // ! VBC_H_

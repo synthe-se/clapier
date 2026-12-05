@@ -562,12 +562,12 @@ pub(crate) async fn settle(
         {
             Some((h, _)) => h.id,
             None => {
-                let login = d
+                let own = d
                     .account(account)
                     .await?
-                    .map(|a| a.login)
+                    .map(|a| clapier_accounts::default_household_name(&a.login, &a.locale))
                     .unwrap_or_default();
-                d.create_household(&login, account).await?
+                d.create_household(&own, account).await?
             }
         },
     };

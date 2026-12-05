@@ -320,6 +320,70 @@ fun _t_ln_events =
         t_eq "pulses stay on the lan" body "ear 0";
     0;;
 
+// The bytecode's tag of a frame from the rabbit, whatever the firmware.
+fun _t_ln_bc_tag ks hdr body =
+    let crypto_native -> was in
+    (
+        set crypto_native = 0;
+        let ln_tag (hmac_prep ks) "R" hdr body -> t in
+        (set crypto_native = was; t)
+    );;
+
+// On lapin 0.2: the same keyed call, every frame tagged and checked.
+fun _t_ln_keyed_native =
+    set crypto_native = 1;
+    set _ln_key_prep = nil;
+    t_eq "native session key golden" (ln_session_key (hmac_prep T_LN_KEY) "\$01\$23\$45\$67\$89\$AB" (_t_rep "\$11" 8) (_t_rep "\$22" 8)) T_LN_KS;
+    _t_ln_dialed T_LN_KEY (_t_rep "\$11" 8);
+    _ln_data nil (strcat T_LN_101 T_LN_WELCOME_KEYED);
+    t_int "native: keyed line up" _ln_state LN_UP;
+    let hd (tl _t_ln_out) -> f in
+    let ln_head f -> [type flags len _ _] in
+    let strsub f LN_HDR len -> body in
+    (
+        t_int "native: hello" type LN_HELLO;
+        t_eq "native: the hello says every frame is tagged" body
+            (strcatlist "garenne " :: GARENNE_VERSION :: " tag=all" :: nil);
+        t_int "native: hello tagged" flags LN_F_TAGGED;
+        t_eq "native: hello verifies, the bytecode's way"
+            (strsub f (LN_HDR + len) LN_TAG) (_t_ln_bc_tag T_LN_KS (strsub f 0 LN_HDR) body)
+    );
+    let hd _t_ln_out -> f in
+    let ln_head f -> [type flags len _ _] in
+    (
+        t_int "native: the pulse" type LN_PING;
+        t_int "native: the pulse tagged" flags LN_F_TAGGED;
+        t_eq "native: the pulse verifies"
+            (strsub f (LN_HDR + len) LN_TAG) (_t_ln_bc_tag T_LN_KS (strsub f 0 LN_HDR) (strsub f LN_HDR len))
+    );
+    _ln_data nil T_LN_ORDER_KEYED;
+    let hd _t_ln_out -> f in
+    let ln_head f -> [type flags len seq ref] in
+    (
+        t_int "native: the answer" type LN_ANSWER;
+        t_int "native: the answer tagged" flags LN_F_TAGGED;
+        t_eq "native: the answer says" (strsub f LN_HDR len) "ok";
+        t_eq "native: the answer verifies"
+            (strsub f (LN_HDR + len) LN_TAG) (_t_ln_bc_tag T_LN_KS (strsub f 0 LN_HDR) "ok")
+    );
+    // an untagged PING from the server: every frame is checked now
+    _ln_data nil (_t_ln_frame LN_PING 3 0 "");
+    t_int "native: an untagged ping ends the line" _ln_state LN_WAIT;
+    set crypto_native = 0;
+    set _ln_key_prep = nil;
+    // without the natives, the same untagged ping is taken
+    _t_ln_dialed T_LN_KEY (_t_rep "\$11" 8);
+    _ln_data nil (strcat T_LN_101 T_LN_WELCOME_KEYED);
+    _ln_data nil (_t_ln_frame LN_PING 2 0 "");
+    t_int "bytecode: an untagged ping is answered" _ln_state LN_UP;
+    let hd _t_ln_out -> f in
+    let ln_head f -> [type flags _ _ _] in
+    (
+        t_int "bytecode: a pong" type LN_PONG;
+        t_int "bytecode: untagged" flags 0
+    );
+    0;;
+
 fun t_line =
     let net_mac -> km in
     let CLAPIER_HOST -> kh in
@@ -331,6 +395,7 @@ fun t_line =
         _t_ln_pure;
         _t_ln_open;
         _t_ln_keyed;
+        _t_ln_keyed_native;
         _t_ln_refused;
         _t_ln_events;
         _t_ln_claim_lan;

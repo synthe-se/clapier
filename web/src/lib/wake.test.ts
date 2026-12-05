@@ -7,6 +7,8 @@ import {
 	flashOutcome,
 	fresh,
 	isSim,
+	keysOk,
+	keysToSend,
 	newcomer,
 	next,
 	resume,
@@ -15,6 +17,7 @@ import {
 	serverOk,
 	setupFields,
 	setupUrl,
+	takesKeys,
 	wifiProblems,
 	type Event,
 	type State
@@ -189,6 +192,26 @@ describe('the setup form', () => {
 		expect(setupFields('x', 'k', 'wpa', 's')[1]).toEqual(['m', '32']);
 		// the rabbit decodes %XX byte by byte: UTF-8 comes back whole
 		expect(setupUrl('', setupFields('Café', '', 'open', 's'))).toContain('k=Caf%C3%A9');
+	});
+
+	it('gives lapin 0.2 and later the keys card, and nobody else', () => {
+		const keys = { pin: 'ab'.repeat(32), key: '04' + 'cd'.repeat(64) };
+		const fields = setupFields('Maison', 'longenough', 'wpa2', '192.168.1.10/vl', keys);
+		expect(fields.map(([k]) => k)).toEqual(['k', 'm', 'n', 'a', 'f', 'c', 'x', 'y', 'z']);
+		expect(fields[6]).toEqual(['x', keys.pin]);
+		expect(fields[7]).toEqual(['y', keys.key]);
+		expect(setupFields('Maison', 'longenough', 'wpa2', 's', null).map(([k]) => k)).not.toContain('x');
+		// keys that do not read are not sent: lapin would refuse the whole form
+		expect(keysOk({ pin: 'ab', key: keys.key })).toBe(false);
+		expect(keysOk({ pin: keys.pin, key: '05' + 'cd'.repeat(64) })).toBe(false);
+		expect(setupFields('x', 'longenough', 'wpa2', 's', { pin: 'zz', key: 'k' }).map(([k]) => k)).not.toContain('x');
+		expect([null, '0.1', '0.2', '0.10', '1.0'].map(takesKeys)).toEqual([false, false, true, true, true]);
+		// carried from home with the image, through a reload, and sent to lapin 0.2 only
+		const carried = run(fresh(), { type: 'carried', image: { version: '0.2', bytes: 1 } }, { type: 'keys', keys });
+		expect(keysToSend(carried)).toEqual(keys);
+		expect(keysToSend(resume(JSON.parse(JSON.stringify(carried)))!)).toEqual(keys);
+		expect(keysToSend(run(fresh(), { type: 'carried', image }, { type: 'keys', keys }))).toBeNull();
+		expect(run(carried, { type: 'again' }).keys).toEqual(keys);
 	});
 
 	it('says what keeps the rabbit from joining', () => {

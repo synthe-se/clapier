@@ -109,6 +109,12 @@ export interface Wake {
 	/** A new rabbit gets garenne at its first call. */
 	adoption: boolean;
 	/**
+	 * What a rabbit on lapin 0.2 is given to trust this clapier (docs/line.md): the pin of the
+	 * line's TLS key (64 hex), the port of the line over TLS (null while it is off), and the
+	 * program key that signs its garenne and firmware images (130 hex, 04 ‖ x ‖ y).
+	 */
+	trust: { line_pin: string; line_tls_port: number | null; bytecode_key: string };
+	/**
 	 * A clapier on the internet: a rabbit is claimed by the token its server field carries, and
 	 * by nothing else (docs/accounts.md, "Proof of presence").
 	 */

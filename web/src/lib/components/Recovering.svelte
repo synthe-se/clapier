@@ -57,14 +57,14 @@
 					</div>
 					<span class="help" id="rec-password-help">{m.door_password_help()}</span>
 				</div>
-				<div class="actions"><button class="btn primary" disabled={busy}>{m.recovering_password_go()}</button></div>
+				<div class="actions"><button class="btn" class:primary={!w.passkey} disabled={busy}>{m.recovering_password_go()}</button></div>
 			</form>
 		{/if}
 		{#if w.elsewhere}
 			<p><a class="btn primary" href={w.elsewhere}><Icon name="external-link" />{m.door_elsewhere_go({ origin: w.elsewhere.replace(/^https?:\/\//, '') })}</a></p>
 		{/if}
 		{#if error}<p class="form-error" role="alert">{error}</p>{/if}
-		<button class="link-btn quiet" onclick={() => who.signOut()}>{m.recovering_leave()}</button>
+		<button class="link-btn quiet" onclick={() => who.signOut()}>{m.sign_out()}</button>
 	</section>
 </div>
 

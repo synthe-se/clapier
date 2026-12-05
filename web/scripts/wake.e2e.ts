@@ -6,12 +6,14 @@
 // The stand-in plays a rabbit in setup mode on 127.0.0.1 (the page is pointed at it with
 // ?rabbit=, and Chrome is told to bypass the policy that keeps the page to 192.168.0.1):
 // it answers /u.htm, takes a POST to /c and checks the -violet- frame inside is lapin whole,
-// then goes away (it took it) or answers a page (it refused, with `refuse`); it comes back in
-// setup mode, takes /b.htm, says "Saved" and goes away; then it calls clapier as a rabbit
-// would, under the server field it was given (bc.jsp with its MAC, its line as garenne opens
-// it, a pulse, a control port that answers). The test checks what the rabbit was sent, and what
-// the page showed at each step (screenshots beside the script's output directory, WAKE_SHOTS,
-// if set).
+// signed as clapier hands every image (the image, then its 72-byte LFWR trailer), then goes
+// away (it took it) or answers a page (it refused, with `refuse`); it comes back in setup
+// mode, takes /b.htm, says "Saved" and goes away; then it calls clapier as a rabbit would,
+// under the server field it was given (bc.jsp with its MAC and its build, its line as garenne
+// opens it, a pulse, a control port that answers). The test checks what the rabbit was sent
+// (to lapin 0.2 and later, the keys card's fields too: the line's pin and the program key),
+// and what the page showed at each step (screenshots beside the script's output directory,
+// WAKE_SHOTS, if set).
 //
 // The person first makes the burrow's first account with a passkey (Chrome's virtual
 // authenticator stands in for the phone's), keeps their recovery codes, and the page asks a
@@ -26,6 +28,7 @@ import { createHash } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { connect } from 'node:net';
 import type { Socket } from 'bun';
+import { decodeSim, isSim, takesKeys } from '../src/lib/wake.ts';
 
 const [binaryArg, simArg, mode] = Bun.argv.slice(2);
 if (!binaryArg || !simArg) {
@@ -35,6 +38,9 @@ if (!binaryArg || !simArg) {
 const [binary, simPath] = [resolve(binaryArg), resolve(simArg)];
 const refuse = mode === 'refuse';
 const sim = readFileSync(simPath);
+// the image itself, and the build it names itself by (`lapin0.2`), as clapier reads them
+const image = Buffer.from(isSim(sim) ? decodeSim(sim) : sim);
+const build = /lapin(\d+\.\d+)/.exec(image.toString('latin1'))?.[1] ?? null;
 const MAC = '0019db0a0b0c';
 const shots = process.env.WAKE_SHOTS;
 const chrome =
@@ -107,8 +113,16 @@ function up() {
 					if (body.length < len) return;
 					posted = body;
 					log.push(`POST ${target} ${len} bytes`);
+					// the frame, then the image in it: lapin whole, its signature after it
 					const i = body.indexOf('-violet-');
-					const whole = i >= 0 && body.subarray(i, i + sim.length).equals(sim);
+					const hexLen = i >= 0 ? Number.parseInt(body.subarray(i + 8, i + 16).toString(), 16) : NaN;
+					const frame = Number.isNaN(hexLen) ? null : new Uint8Array(body.subarray(i, i + 24 + hexLen));
+					const got = frame && isSim(frame) ? Buffer.from(decodeSim(frame)) : null;
+					const whole =
+						got !== null &&
+						got.length === image.length + 72 &&
+						got.subarray(0, image.length).equals(image) &&
+						got.subarray(got.length - 4).toString() === 'LFWR';
 					if (whole && !refuse) {
 						// it writes and restarts: no answer, the network goes, then setup mode again
 						s.end();
@@ -195,7 +209,7 @@ function openLine(path: string) {
 async function callHome() {
 	const field = setup?.get('a') ?? '';
 	const path = field.slice(field.indexOf('/'));
-	await fetch(`http://127.0.0.1:${CLAPIER}${path}/bc.jsp?v=0.0.0.13&m=${MAC}&b=lapin0.1`).catch(() => {});
+	await fetch(`http://127.0.0.1:${CLAPIER}${path}/bc.jsp?v=0.0.0.13&m=${MAC}&b=lapin${build ?? '0.1'}`).catch(() => {});
 	openLine(`${path}/line`);
 	const pulse = createSocket('udp4');
 	const beat = () => pulse.send(`garenne 0.15.0 up=3s link=1 mac=${MAC}`, PULSE, '127.0.0.1');
@@ -291,6 +305,11 @@ try {
 	await waitFor(async () => (await text()).includes('is in this page'), 10_000, 'lapin carried');
 	const first = await text();
 	expect(/lapin 0\.\d+ is in this page/.test(first), 'step 1 names the lapin it carries');
+	// what the page carries to give the rabbit to trust this clapier (lapin 0.2 and later)
+	const trust = await js<{ line_pin: string; bytecode_key: string } | null>(
+		`fetch('/api/wake', { credentials: 'same-origin' }).then((r) => r.json()).then((w) => w.trust ?? null).catch(() => null)`
+	);
+	expect(trust !== null, 'the burrow says what the rabbit is to trust');
 	expect(first.includes(`192.168.1.10:${CLAPIER}/vl`), 'step 1 shows the address the rabbit will be given');
 	await shot('prepare');
 	expect(await click('I am ready'), 'step 1 → 2');
@@ -318,7 +337,7 @@ try {
 		ok = true;
 	} else {
 		await waitFor(async () => (await text()).includes('took lapin and is restarting'), 30_000, 'flash done');
-		expect(posted !== null && posted.includes(sim), 'the rabbit received lapin whole');
+		expect(posted !== null, 'the rabbit received lapin whole, signed');
 		await shot('flashed');
 		expect(await click('Next: its Wi-Fi'), 'step 4 → 5');
 		await waitFor(async () => (await step()) === 'wake-wifi', 3000, 'wifi step');
@@ -340,6 +359,10 @@ try {
 		expect(new RegExp(`^192\\.168\\.1\\.10:${CLAPIER}/vl/c/[a-z2-7]{14}$`).test(field), `the server, with a claim token in it, filled in by the page (${field})`);
 		expect(field.length <= 39, 'in the 39 characters the setup page keeps');
 		expect(q?.get('z') === '1', 'save and start (z=1)');
+		if (takesKeys(build)) {
+			expect(q?.get('x') === trust?.line_pin && /^[0-9a-f]{64}$/.test(q?.get('x') ?? ''), `lapin ${build}: the line's pin (x)`);
+			expect(q?.get('y') === trust?.bytecode_key && /^04[0-9a-f]{128}$/.test(q?.get('y') ?? ''), `lapin ${build}: the program key (y)`);
+		} else expect(!q?.has('x') && !q?.has('y'), `lapin ${build}: no keys card, no keys`);
 		await shot('waiting');
 		await waitFor(async () => (await text()).includes('Ask it for a sign'), 30_000, 'the new rabbit met');
 		expect(true, 'step 6 meets the rabbit that called with the token, claimed for her');

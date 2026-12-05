@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mark, body FROM signed WHERE key = ?1 ORDER BY mark, body",
+  "describe": {
+    "columns": [
+      {
+        "name": "mark",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signed",
+            "name": "mark"
+          }
+        }
+      },
+      {
+        "name": "body",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signed",
+            "name": "body"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "e9f2adefa3d10b2ea8e41a06fea70022e0c6bd6b1beda207998af28689713bf4"
+}
