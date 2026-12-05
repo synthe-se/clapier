@@ -591,3 +591,85 @@ async fn an_ipv6_network_has_one_budget() {
     let a = register(&b, "2001:db8:1:3::1", "x7", "short", "x@example.org").await;
     assert_eq!(a.code(), "password_short");
 }
+
+/// A request at a door: method, path, headers, body, the status it gets.
+type Knock = (
+    &'static str,
+    &'static str,
+    Vec<(&'static str, String)>,
+    Vec<u8>,
+    u16,
+);
+
+/// The doors that need no session take no write lock to refuse: a
+/// recovery code for a login nobody has, a link nobody was sent, a
+/// session nobody holds, a recovery asked for an address nobody gave.
+/// While a writer holds the database, each is answered at once, where it
+/// used to queue for the lock (five seconds, then `state_failed`).
+#[tokio::test]
+async fn refusals_at_the_doors_take_no_write_lock() {
+    let state = tempfile::tempdir().unwrap();
+    let outbox = Arc::new(Outbox::default());
+    let b = burrow(|c| {
+        c.state = Some(state.path().to_path_buf());
+        c.hosted = true;
+        c.public_origin = Some("https://clapier.example".into());
+        c.passwords = true;
+        c.mailer = Some(outbox.clone());
+    })
+    .await;
+    let json = |v: serde_json::Value| v.to_string().into_bytes();
+    let link = "ab".repeat(32);
+    let tries: [Knock; 5] = [
+        (
+            "POST",
+            "/api/signin/code",
+            vec![],
+            json(json!({ "login": "personne", "code": "abcd-efgh-ijkl" })),
+            401,
+        ),
+        (
+            "POST",
+            "/api/email/verify",
+            vec![],
+            json(json!({ "token": link })),
+            422,
+        ),
+        (
+            "POST",
+            "/api/recover/open",
+            vec![],
+            json(json!({ "token": link })),
+            422,
+        ),
+        (
+            "DELETE",
+            "/api/session",
+            vec![("cookie", format!("__Host-clapier={link}"))],
+            vec![],
+            204,
+        ),
+        // last: its work goes on after its answer
+        (
+            "POST",
+            "/api/recover",
+            vec![],
+            json(json!({ "address": "personne@example.org" })),
+            202,
+        ),
+    ];
+    let writer = b.app.store.write().await.unwrap();
+    for (method, path, mut headers, body, status) in tries {
+        headers.push(("x-forwarded-for", "203.0.113.9".into()));
+        headers.push(("content-type", "application/json".into()));
+        let a = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            send(b.addr, method, path, &headers, &body),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{path} waited for the write lock"));
+        assert_eq!(a.status, status, "{path}: {}", a.text());
+    }
+    drop(writer);
+    assert!(outbox.0.lock().unwrap().is_empty());
+}

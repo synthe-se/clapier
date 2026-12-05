@@ -951,6 +951,23 @@ impl Db {
         Ok(r.rows_affected() == 1)
     }
 
+    /// Whether `typed` is one of `account`'s recovery codes: a look, for
+    /// the door to refuse a wrong code without taking the write lock.
+    pub async fn has_recovery_code(&mut self, account: &Id, typed: &str) -> Result<bool, Fail> {
+        let (id, digest) = (
+            account.as_str(),
+            secret::digest(&secret::normalize_code(typed)),
+        );
+        let found = sqlx::query_scalar!(
+            "SELECT 1 FROM recovery_codes WHERE account = ?1 AND digest = ?2",
+            id,
+            digest
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(found.is_some())
+    }
+
     // ── passkeys ──
 
     pub async fn add_passkey(&mut self, account: &Id, entry: &PasskeyEntry) -> Result<(), Fail> {
@@ -1670,7 +1687,22 @@ impl Db {
     /// Uses a link: it is gone whether it was still good or not.
     pub async fn take_token(&mut self, token: &str) -> Result<Option<Token>, Fail> {
         let digest = secret::digest(token);
-        let t = sqlx::query!(
+        let t = self.find_token(&digest).await?;
+        sqlx::query!("DELETE FROM tokens WHERE digest = ?1", digest)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(t.filter(|t| t.expires > now()))
+    }
+
+    /// Whether a link was issued and not used yet, expired or not: what
+    /// [`Db::take_token`] would remove. A look, for the doors to refuse a
+    /// link nobody was sent without taking the write lock.
+    pub async fn token_known(&mut self, token: &str) -> Result<bool, Fail> {
+        Ok(self.find_token(&secret::digest(token)).await?.is_some())
+    }
+
+    async fn find_token(&mut self, digest: &str) -> Result<Option<Token>, Fail> {
+        Ok(sqlx::query!(
             r#"SELECT digest AS "digest!", account, purpose, address, expires FROM tokens WHERE digest = ?1"#,
             digest
         )
@@ -1687,11 +1719,7 @@ impl Db {
                 Purpose::Recover
             },
             expires: unix(r.expires),
-        });
-        sqlx::query!("DELETE FROM tokens WHERE digest = ?1", digest)
-            .execute(&mut *self.tx)
-            .await?;
-        Ok(t.filter(|t| t.expires > now()))
+        }))
     }
 
     // ── leaving ──

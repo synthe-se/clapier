@@ -214,6 +214,19 @@ address of its network, and would otherwise bring a fresh budget with
 each; a provider that gives a home a /56 or a /48 still gives it many,
 which the limits in all are there for.
 
+**The doors take no write lock to refuse.** The database has one writer
+at a time, and each commit waits for the disk: a door anybody may knock
+at must not queue its refusals behind the gestures of those signed in.
+A recovery code, a link from a mail, a sign-out cookie, a recovery asked
+for an address are looked up first in a read; a write is opened only
+when there is a row to change (a code to spend, a link to use, a session
+to close, a link to make). A failed recovery code is written to the
+audit trail when its login exists, naming it, after the answer (so that
+the answer's time says nothing of the login); a failed passkey sign-in
+when it spent a ceremony (begun within the sign-in limit); a try that
+names no one is not worth a write. Tested:
+`refusals_at_the_doors_take_no_write_lock`.
+
 **Open doors.** A hosted clapier that sends mail takes registrations from
 anybody by default (`--registration invite` closes them; without mail it
 is by invitation, as nothing could prove an address). What keeps that
@@ -244,7 +257,8 @@ were.
    account page) opens a recovery session.
 2. On a clapier that sends mail, a link sent to the account's *verified*
    address does the same (`/recover#<token>`, single use, 30 minutes). The
-   request answers the same whether an address has an account or not.
+   request answers the same whether an address has an account or not,
+   and as fast: it is answered before the link is made and sent.
 3. In a recovery session the person registers a new passkey (or, where
    passwords are allowed, sets one). **The old passkeys are removed and
    every session ends**: whoever lost them may not be the only one holding
