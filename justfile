@@ -27,6 +27,11 @@ web-dev:
 wake-e2e sim *mode: build
     cd web && bun scripts/wake.e2e.ts ../target/release/clapier "{{sim}}" {{mode}}
 
+# A rabbit's services (sleep, weather, voice) in a real Chrome, against this clapier, a stand-in
+# rabbit and a stand-in Open-Meteo (PIPER=… VOICES=… for the voice too; lame on the PATH)
+services-e2e: build
+    cd web && bun scripts/services.e2e.ts ../target/release/clapier
+
 # Licenses, advisories and dependency sources
 deny:
     cargo deny check

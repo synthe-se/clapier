@@ -18,6 +18,7 @@ pub mod line_tls;
 pub mod mail;
 pub mod orders;
 pub mod passkeys;
+pub mod services;
 pub mod wake;
 
 use std::{
@@ -88,6 +89,8 @@ pub struct Config {
     /// The lines rabbits open home (docs/line.md). Its pairing is
     /// set from `hosted`: first contact at home, claims only hosted.
     pub lines: clapier_line::Config,
+    /// What rabbits do by themselves: the weather's source, the voice.
+    pub services: services::Config,
 }
 
 impl Default for Config {
@@ -108,6 +111,7 @@ impl Default for Config {
             ctl_port: 9998,
             mailer: None,
             lines: clapier_line::Config::default(),
+            services: services::Config::default(),
         }
     }
 }
@@ -142,6 +146,8 @@ pub struct AppState {
     pub hashing: tokio::sync::Semaphore,
     /// The lines rabbits open to this burrow (`docs/line.md`).
     pub line: line::Lines,
+    /// Sleep hours, the weather, the voice (`services/`).
+    pub services: services::Services,
     started: Instant,
     journal: Journal,
 }
@@ -232,6 +238,7 @@ impl AppState {
                 line_keys,
                 config.state.as_deref(),
             ),
+            services: services::Services::new(&config.services).await,
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         }))
@@ -258,13 +265,20 @@ impl AppState {
     }
 
     /// The hourly chores: what has expired forgotten (sessions, links,
-    /// invitations, audit lines past a year), accounts whose address was
-    /// never verified removed after two days, with their files.
+    /// invitations, audit lines past a year) and, where an address is
+    /// required, accounts made with one never verified removed after two
+    /// days, with their files.
     pub async fn keep_house(&self) {
         let done = async {
             let mut d = self.store.write().await?;
             d.prune().await?;
-            let removed = d.purge_unverified().await?;
+            // only where an address is required (a hosted clapier): at
+            // home an address is a convenience, never a reason to forget
+            let removed = if self.email_required {
+                d.purge_unverified().await?
+            } else {
+                Default::default()
+            };
             d.commit().await?;
             Ok::<_, clapier_accounts::store::Fail>(removed)
         }
@@ -853,6 +867,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .merge(households::routes())
         .merge(claim::routes())
         .merge(leave::routes())
+        .merge(services::routes())
         .route("/assets/{*path}", get(web_asset))
         .route("/_clapier", get(|| async { Redirect::permanent("/") }))
         .route("/_clapier/", get(|| async { Redirect::permanent("/") }))
