@@ -1646,16 +1646,38 @@ fn record(
     } else {
         ""
     };
-    info!("{tag}{peer} {method} {uri} → {} {bytes} B", status.as_u16());
+    // the path only: the query names the rabbit (`m=`) and carries the
+    // ticket its key gives it (`t=`), a credential (docs/privacy.md)
+    info!(
+        "{tag}{peer} {method} {} → {} {bytes} B",
+        uri.path(),
+        status.as_u16()
+    );
     app.journal.record(Hit {
         at: Instant::now(),
         peer,
         method,
-        uri: uri.to_string(),
+        uri: without_ticket(uri),
         status,
         bytes,
         mac,
     });
+}
+
+/// A request as the journal keeps it and the web app shows it: without
+/// the ticket (`t=`), which opens a household's files to whoever holds it.
+fn without_ticket(uri: &Uri) -> String {
+    let kept: Vec<&str> = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|kv| !kv.is_empty() && !kv.starts_with("t="))
+        .collect();
+    if kept.is_empty() {
+        uri.path().to_string()
+    } else {
+        format!("{}?{}", uri.path(), kept.join("&"))
+    }
 }
 
 /// Everything the web app shows, in one answer: it asks every few
