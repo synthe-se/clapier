@@ -195,7 +195,7 @@ fun ln_slot_key slot mark =
     else strsub slot 8 32;;
 
 fun ln_request host mac nr kid =
-    strcatlist "GET " :: LN_PATH ::
+    strcatlist "GET " :: CLAPIER_LINE_PATH ::
         "?m=" :: (hex_str mac) :: "&v=" :: GARENNE_VERSION ::
         "&n=" :: (hex_str nr) :: "&k=" :: kid ::
         " HTTP/1.1\13\10Host: " :: host ::
