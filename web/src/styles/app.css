@@ -84,6 +84,7 @@ a { color: var(--accent); }
 	border: 0; background: transparent; cursor: pointer; color: var(--ink-muted);
 }
 .icon-btn:hover { background: var(--ground-raised); color: var(--ink); }
+.icon-btn[disabled] { opacity: 0.4; cursor: not-allowed; background: transparent; }
 /* a button that reads as a link: in the accent, underlined; `plain` in ink, underlined on
    hover; `quiet` muted */
 .link-btn {
@@ -283,7 +284,7 @@ kbd {
 .narrow .head .sub { font: var(--t-body); color: var(--ink-muted); }
 .narrow .more { display: grid; gap: var(--s-3); }
 .narrow .codes {
-	margin: 0; padding: var(--s-3) var(--s-4) var(--s-3) var(--s-6); display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+	margin: 0; padding: var(--s-3) var(--s-4) var(--s-3) var(--s-7); display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
 	gap: var(--s-2) var(--s-5); background: var(--ground); border-radius: var(--radius-m); font-size: 1rem;
 }
 
