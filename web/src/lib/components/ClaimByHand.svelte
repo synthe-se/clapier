@@ -3,8 +3,11 @@
 	// a claim token, types the server field that carries it into the rabbit's page, and the rabbit
 	// that then calls with it is theirs (crates/clapier/src/claim_token.rs). The proof that holds on
 	// the internet: only someone at the rabbit, on its own Wi-Fi in setup mode, can give it this.
+	// With it, what "Wake a rabbit" gives by itself: the clapier's two keys for the rabbit's
+	// "keys" card (lapin 0.2 and later), without which its line stays in plain.
 	import { m } from '#lib/paraglide/messages.js';
-	import { api, type ClaimToken, type ClaimTokenState } from '#lib/api.ts';
+	import { api, type ClaimToken, type ClaimTokenState, type Wake } from '#lib/api.ts';
+	import { keysOk } from '#lib/wake.ts';
 	import { live } from '#lib/live.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import Icon from './Icon.svelte';
@@ -15,11 +18,16 @@
 	const id = $props.id();
 	const text = $derived(issued ? (issued.field ?? `/vl/c/${issued.token}`) : '');
 
+	// the clapier's keys, as the rabbit's setup page takes them
+	let trust = $state<Wake['trust'] | null>(null);
+	const keys = $derived(trust && keysOk({ pin: trust.line_pin, key: trust.bytecode_key }) ? trust : null);
+
 	async function start() {
 		busy = true;
 		try {
 			issued = await api.claimToken();
 			said = null;
+			trust = (await api.wake().catch(() => null))?.trust ?? null;
 		} catch (e) {
 			ui.fail(e);
 		} finally {
@@ -49,12 +57,12 @@
 		return () => clearInterval(tick);
 	});
 
-	async function copy() {
+	async function copy(what = text, field = 'field') {
 		try {
-			await navigator.clipboard.writeText(text);
+			await navigator.clipboard.writeText(what);
 			ui.toast(m.byhand_copied());
 		} catch {
-			document.getElementById(`${id}-field`)?.focus();
+			document.getElementById(`${id}-${field}`)?.focus();
 		}
 	}
 </script>
@@ -74,8 +82,20 @@
 			<li>
 				<label class="label" for="{id}-field">{issued.field ? m.byhand_field() : m.byhand_field_unknown()}</label>
 				<input id="{id}-field" class="mono" readonly value={text} onfocus={(e) => e.currentTarget.select()} />
-				<div class="actions"><button class="btn" onclick={copy}><Icon name="copy" />{m.codes_copy()}</button></div>
+				<div class="actions"><button class="btn" onclick={() => copy()}><Icon name="copy" />{m.codes_copy()}</button></div>
 			</li>
+			{#if keys}
+				<li>
+					<p class="label">{m.byhand_keys()}</p>
+					<p class="hint">{m.byhand_keys_why()}</p>
+					<label class="label" for="{id}-pin">Server key pin</label>
+					<input id="{id}-pin" class="mono" readonly value={keys.line_pin} onfocus={(e) => e.currentTarget.select()} />
+					<div class="actions"><button class="btn" onclick={() => copy(keys.line_pin, 'pin')}><Icon name="copy" />{m.codes_copy()}</button></div>
+					<label class="label" for="{id}-key">Program key</label>
+					<input id="{id}-key" class="mono" readonly value={keys.bytecode_key} onfocus={(e) => e.currentTarget.select()} />
+					<div class="actions"><button class="btn" onclick={() => copy(keys.bytecode_key, 'key')}><Icon name="copy" />{m.codes_copy()}</button></div>
+				</li>
+			{/if}
 		</ol>
 		<p class="hint">{m.byhand_once({ minutes: Math.round(issued.expires_s / 60) })}</p>
 		{#if said?.state === 'taken'}
@@ -97,5 +117,6 @@
 <style>
 	.section { display: grid; gap: var(--s-3); }
 	.how { display: grid; gap: var(--s-3); padding-left: var(--s-4); }
+	.how li { display: grid; gap: var(--s-2); }
 	.how input { width: 100%; }
 </style>

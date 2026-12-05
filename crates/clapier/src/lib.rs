@@ -950,6 +950,7 @@ pub fn rabbit_router(app: Arc<AppState>) -> Router {
         .route("/vl/c/{*rest}", get(via_token))
         .route("/vl/{*path}", get(serve_content))
         .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(axum::Extension(line::OverTls))
         .with_state(app)
 }
 
@@ -2026,6 +2027,9 @@ pub struct StatusView {
     /// The MP3s a rabbit can stream, as /vl paths.
     sounds: Vec<Shelf<SoundView>>,
     journal: Vec<HitView>,
+    /// This clapier takes the rabbits' lines inside TLS (`--line-tls`): a
+    /// line that is not, there, is one whose rabbit was given no pin.
+    line_tls: bool,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -2210,5 +2214,6 @@ async fn api_status(
         firmwares,
         sounds,
         journal,
+        line_tls: app.line.tls_port.get().is_some(),
     }))
 }

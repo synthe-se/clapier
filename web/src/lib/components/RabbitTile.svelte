@@ -4,11 +4,12 @@
 	// in a toast and its live region.
 	import { Accordion, Slider } from 'bits-ui';
 	import { m } from '#lib/paraglide/messages.js';
-	import { api, needsPairing, type Firmware, type Rabbit, type Sound } from '#lib/api.ts';
+	import { api, callsInPlain, needsPairing, type Firmware, type Rabbit, type Sound } from '#lib/api.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { ago, bytes, duration } from '#lib/i18n.svelte.ts';
 	import { isAwake, earPose, earTurn, ears as parseEars, mac as formatMac } from '#lib/format.ts';
 	import { live } from '#lib/live.svelte.ts';
+	import { route } from '#lib/route.svelte.ts';
 	import Claim from './Claim.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
@@ -265,6 +266,14 @@
 				<p>{m.pair_how()}</p>
 				<div class="actions"><button class="btn" onclick={() => (pairing = true)}><Icon name="key" />{m.pair_again()}</button></div>
 			{/if}
+		</div>
+	{/if}
+
+	{#if callsInPlain(rabbit, live.status)}
+		<div class="callout warn pair" role="status">
+			<p class="warn-text">{m.plain_line({ name })}</p>
+			<p>{m.plain_line_how()}</p>
+			<div class="actions"><a class="btn" href="/wake" onclick={(e) => route.follow(e, 'wake')}><Icon name="key" />{m.plain_line_go()}</a></div>
 		</div>
 	{/if}
 

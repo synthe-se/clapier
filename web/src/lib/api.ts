@@ -38,6 +38,8 @@ export interface Line {
 	up_s: number;
 	/** Both sides proved the rabbit's key at this call. */
 	keyed: boolean;
+	/** It runs inside TLS: the rabbit was given this clapier's pin at its setup. */
+	tls: boolean;
 	said: string | null;
 	said_s: number | null;
 }
@@ -48,6 +50,13 @@ export interface Line {
  * again.
  */
 export const needsPairing = (r: Pick<Rabbit, 'line'>): boolean => !!r.line && !r.line.keyed;
+
+/**
+ * A rabbit calls in plain a clapier that takes lines inside TLS: it was never given this
+ * clapier's pin (set up by hand, or on a firmware older than lapin 0.2). Only its setup mode
+ * can give it: the "Wake a rabbit" page does.
+ */
+export const callsInPlain = (r: Pick<Rabbit, 'line'>, status: Pick<Status, 'line_tls'> | null): boolean => !!status?.line_tls && !!r.line && !r.line.tls;
 
 /** A rabbit nobody owns, near this browser: to claim. */
 export interface Nearby {
@@ -94,6 +103,8 @@ export interface Status {
 	firmwares: Firmware[];
 	sounds: Sound[];
 	journal: Hit[];
+	/** This clapier takes the rabbits' lines inside TLS. */
+	line_tls: boolean;
 }
 
 /** What the "Wake a rabbit" page carries away before the phone leaves home (`/api/wake`). */

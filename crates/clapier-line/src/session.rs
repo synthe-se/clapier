@@ -240,6 +240,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
     let view = LineView {
         id: 0,
         via: adm.via.clone(),
+        tls: adm.tls,
         mac: mac.clone(),
         peer: adm.peer,
         since: Instant::now(),

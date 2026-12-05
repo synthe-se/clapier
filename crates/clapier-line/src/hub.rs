@@ -261,6 +261,8 @@ pub struct LineView {
     pub version: String,
     /// What the call came with in its path ([`Admission::via`]).
     pub via: Option<String>,
+    /// The call came inside TLS ([`Admission::tls`]).
+    pub tls: bool,
 }
 
 struct Line {
@@ -326,6 +328,9 @@ pub struct Admission {
     /// its path (clapier: a claim token). The hub carries it to the
     /// line's view and its `Up` event, and reads nothing in it.
     pub via: Option<String>,
+    /// Set by the server after [`Hub::admit`]: the call came inside TLS
+    /// (its own port for the rabbits). Carried to the line's view.
+    pub tls: bool,
 }
 
 impl Drop for Admission {
@@ -466,6 +471,7 @@ impl Hub {
             peer,
             mode,
             via: None,
+            tls: false,
         })
     }
 

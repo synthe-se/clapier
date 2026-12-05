@@ -54,6 +54,11 @@ pub const CONTESTED_FOR: Duration = Duration::from_secs(15 * 60);
 #[derive(Clone, Debug)]
 pub struct Via(pub String);
 
+/// Marks every request of the line's TLS port (`rabbit_router`): a line
+/// upgraded from one runs inside TLS.
+#[derive(Clone, Copy)]
+pub struct OverTls;
+
 impl Lines {
     pub fn new(
         config: clapier_line::Config,
@@ -245,6 +250,7 @@ pub async fn call_in(
         }
     };
     admission.via = req.extensions().get::<Via>().map(|v| v.0.clone());
+    admission.tls = req.extensions().get::<OverTls>().is_some();
     // First contact (home only): an owned rabbit calling without its key
     // is given it back only from the home network, by a caller no other
     // open line disputes. From anywhere else, it takes a claim (a token,
@@ -481,6 +487,8 @@ pub struct LineInfo {
     pub up_s: u64,
     /// Both sides proved the rabbit's key at this call.
     pub keyed: bool,
+    /// It runs inside TLS (the rabbit was given this server's pin).
+    pub tls: bool,
     /// What it last said over the line, and how long ago.
     pub said: Option<String>,
     pub said_s: Option<u64>,
@@ -492,6 +500,7 @@ pub fn line_info(app: &AppState, mac: &str) -> Option<LineInfo> {
     Some(LineInfo {
         up_s: line.since.elapsed().as_secs(),
         keyed: line.keyed,
+        tls: line.tls,
         said_s: said.as_ref().map(|(at, _)| at.elapsed().as_secs()),
         said: said.map(|(_, text)| text),
     })

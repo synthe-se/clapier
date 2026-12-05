@@ -241,6 +241,8 @@ async fn a_client_set_up_as_lapin_opens_the_line_inside_tls() {
     // the hub holds it as any line
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(app.line.hub.is_up(MAC), "the line is up");
+    // and knows it came inside TLS: what the web app tells its people
+    assert!(app.line.hub.line(MAC).unwrap().tls);
 }
 
 /// A rabbit whose setup page was given a claim token calls by
