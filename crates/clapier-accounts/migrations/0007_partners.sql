@@ -1,7 +1,7 @@
 -- Rabbits paired ("mariage d'oreilles": a hand moves one's ears, the
 -- other's follow), and the relations between households that pairs
 -- across two of them stand on. docs/partners.md says how they work.
--- (0005 is taken by the scheduled services.)
+-- (5 and 6 are the natives' and the scheduled services'.)
 
 -- One household invites another: a code, used once within a week, then
 -- a relation both sides are in until either ends it. Nothing is shared
