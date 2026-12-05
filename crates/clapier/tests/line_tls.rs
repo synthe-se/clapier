@@ -434,3 +434,48 @@ async fn the_plain_port_cuts_a_slow_head_too() {
     let (head, _) = read_head(&mut whole).await.unwrap();
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
 }
+
+/// A body trickled is cut in seconds: what a slow upload costs a
+/// connection of the plain port. A body that comes is taken.
+#[tokio::test]
+async fn a_slow_body_is_cut_and_a_whole_one_taken() {
+    let overlay = tempfile::tempdir().unwrap();
+    let app = AppState::new(None, Some(overlay.path().to_path_buf()), None, None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limits = Limits {
+        body_grace: Duration::from_millis(300),
+        body_gap: Duration::from_millis(300),
+        ..Limits::PLAIN
+    };
+    tokio::spawn(clapier::conns::serve(
+        listener,
+        clapier::router(app.clone()),
+        clapier::conns::Gate::new(limits),
+        None,
+    ));
+    let body = r#"{"login":"Léa","password":"carotte des bois"}"#;
+    let head = format!(
+        "POST /api/setup HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut slow = TcpStream::connect(addr).await.unwrap();
+    slow.write_all(head.as_bytes()).await.unwrap();
+    slow.write_all(&body.as_bytes()[..10]).await.unwrap();
+    let took = closed_within(&mut slow, Duration::from_secs(3))
+        .await
+        .expect("cut");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let mut whole = TcpStream::connect(addr).await.unwrap();
+    whole
+        .write_all(
+            format!("{head}{body}")
+                .replace("HTTP/1.1\r\n", "HTTP/1.1\r\nConnection: close\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (head, _) = read_head(&mut whole).await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+}

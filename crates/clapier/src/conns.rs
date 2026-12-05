@@ -5,24 +5,35 @@
 //! plain one (the web app, the rabbits' fetches and plain lines) and the
 //! line's TLS port (rabbits only).
 //!
+//! A request body must keep coming: each piece within `body_gap` of the
+//! last, the whole within `body_grace` plus its declared length at
+//! `body_rate` (10 s and 64 KB/s: a JSON body has 10 s, a 4 MB sound
+//! about 74 s), never past `body_max`. A caller trickling a body holds
+//! its connection seconds, not the HTTP phase's minutes, so that
+//! slow uploads cannot fill the plain port's connections.
+//!
 //! A line upgraded from a request is no longer counted against its
 //! address nor timed here: hyper hands its connection over and the
 //! line keeps it under its own rules (keepalive, `docs/line.md`), and
 //! the hub caps the lines held (`--max-lines`).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::ConnectInfo;
-use hyper::body::Incoming;
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::service::Service as _;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
+use tokio::time::{Instant, Sleep};
 use tokio_rustls::TlsAcceptor;
 use tracing::debug;
 
@@ -41,6 +52,13 @@ pub struct Limits {
     pub http: Duration,
     /// Bytes of a request head, its start line included.
     pub head_max: usize,
+    /// A request body: the longest wait between two of its pieces...
+    pub body_gap: Duration,
+    /// ...and for the whole, this long plus its declared length at
+    /// `body_rate` bytes a second, `body_max` at most.
+    pub body_grace: Duration,
+    pub body_rate: u64,
+    pub body_max: Duration,
 }
 
 impl Limits {
@@ -54,6 +72,11 @@ impl Limits {
         head: Duration::from_secs(10),
         http: Duration::from_secs(60),
         head_max: 8 * 1024,
+        // a rabbit sends no body
+        body_gap: Duration::from_secs(5),
+        body_grace: Duration::from_secs(5),
+        body_rate: 64 * 1024,
+        body_max: Duration::from_secs(10),
     };
     /// The plain port: browsers too, their uploads, a proxy's kept
     /// connections.
@@ -64,6 +87,10 @@ impl Limits {
         head: Duration::from_secs(30),
         http: Duration::from_secs(600),
         head_max: 16 * 1024,
+        body_gap: Duration::from_secs(10),
+        body_grace: Duration::from_secs(10),
+        body_rate: 64 * 1024,
+        body_max: Duration::from_secs(120),
     };
 }
 
@@ -145,6 +172,69 @@ impl Gate {
     }
 }
 
+/// A request body under the limits on its time (see the module's text):
+/// past them it fails, the handler answers with an error and the
+/// connection is closed.
+struct Timed {
+    inner: Incoming,
+    gap: Duration,
+    next: Pin<Box<Sleep>>,
+    whole: Pin<Box<Sleep>>,
+}
+
+impl Timed {
+    fn new(inner: Incoming, limits: &Limits) -> Timed {
+        let declared = inner.size_hint().exact().unwrap_or(u64::MAX);
+        let whole = limits
+            .body_grace
+            .saturating_add(Duration::from_secs(declared / limits.body_rate.max(1)))
+            .min(limits.body_max);
+        let now = Instant::now();
+        Timed {
+            inner,
+            gap: limits.body_gap,
+            next: Box::pin(tokio::time::sleep_until(now + limits.body_gap)),
+            whole: Box::pin(tokio::time::sleep_until(now + whole)),
+        }
+    }
+}
+
+impl Body for Timed {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                this.next.as_mut().reset(Instant::now() + this.gap);
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => {
+                if this.whole.as_mut().poll(cx).is_ready() || this.next.as_mut().poll(cx).is_ready()
+                {
+                    Poll::Ready(Some(Err("the request body came too slowly".into())))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// One connection's HTTP: the caller's address where the routes look for
 /// it, the head bounded in size and time, the whole bounded in time
 /// unless upgraded. `direct`: nothing proxies this port, so no
@@ -155,7 +245,8 @@ where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let svc = TowerToHyperService::new(router);
-    let service = hyper::service::service_fn(move |mut req: hyper::Request<Incoming>| {
+    let service = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
+        let mut req = req.map(|body| Timed::new(body, &limits));
         if direct {
             req.headers_mut().remove("x-forwarded-for");
         }
