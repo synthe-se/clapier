@@ -891,10 +891,12 @@ pub fn router(app: Arc<AppState>) -> Router {
 
 /// What the line's TLS port serves: what a rabbit asks of its clapier,
 /// and nothing else. Its call (`/vl/line`, upgraded) and its files under
-/// `/vl/`, as the plain port serves them; no web app, no `/api`.
+/// `/vl/`, as the plain port serves them, by the path its setup page was
+/// given too (`/vl/c/<token>/...`); no web app, no `/api`.
 pub fn rabbit_router(app: Arc<AppState>) -> Router {
     Router::new()
         .route(clapier_line::PATH, get(line::call_in))
+        .route("/vl/c/{*rest}", get(via_token))
         .route("/vl/{*path}", get(serve_content))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(app)

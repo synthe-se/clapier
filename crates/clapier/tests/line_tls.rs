@@ -122,9 +122,13 @@ async fn tls_port(limits: Limits) -> (Arc<AppState>, SocketAddr, tempfile::TempD
 }
 
 fn call_request() -> String {
+    call_by("/vl/line")
+}
+
+fn call_by(path: &str) -> String {
     format!(
-        "GET /vl/line?m={MAC}&v=0.18.0&n=1111111111111111&k=0 HTTP/1.1\r\nHost: clapier.example.org\r\n\
-         User-Agent: garenne/0.18.0\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n"
+        "GET {path}?m={MAC}&v=0.19.0&n=1111111111111111&k=0 HTTP/1.1\r\nHost: clapier.example.org\r\n\
+         User-Agent: garenne/0.19.0\r\nConnection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n"
     )
 }
 
@@ -229,7 +233,7 @@ async fn a_client_set_up_as_lapin_opens_the_line_inside_tls() {
     let welcome = read_frame(&mut tls, &mut rest).await;
     assert_eq!(welcome.header.kind, Kind::Welcome as u8);
     assert_eq!(welcome.body[1], 0, "an open line: nobody owns this rabbit");
-    send_frame(&mut tls, Kind::Hello, 1, 1, b"garenne 0.18.0").await;
+    send_frame(&mut tls, Kind::Hello, 1, 1, b"garenne 0.19.0").await;
     send_frame(&mut tls, Kind::Ping, 2, 0, b"").await;
     let pong = read_frame(&mut tls, &mut rest).await;
     assert_eq!(pong.header.kind, Kind::Pong as u8);
@@ -237,6 +241,28 @@ async fn a_client_set_up_as_lapin_opens_the_line_inside_tls() {
     // the hub holds it as any line
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(app.line.hub.is_up(MAC), "the line is up");
+}
+
+/// A rabbit whose setup page was given a claim token calls by
+/// `/vl/c/<token>/line`, on this port as on the plain one: the same
+/// line, the token carried to it.
+#[tokio::test]
+async fn the_line_opens_by_the_token_path_inside_tls() {
+    let (app, addr, _overlay) = tls_port(Limits::TLS).await;
+    let mut tls = tls_connect(addr, app.line.keys.line.pin()).await.unwrap();
+    tls.write_all(call_by("/vl/c/abcdefghijklmn/line").as_bytes())
+        .await
+        .unwrap();
+    let (head, mut rest) = read_head(&mut tls).await.unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let welcome = read_frame(&mut tls, &mut rest).await;
+    assert_eq!(welcome.header.kind, Kind::Welcome as u8);
+    send_frame(&mut tls, Kind::Hello, 1, 1, b"garenne 0.19.0").await;
+    send_frame(&mut tls, Kind::Ping, 2, 0, b"").await;
+    let pong = read_frame(&mut tls, &mut rest).await;
+    assert_eq!(pong.header.kind, Kind::Pong as u8);
+    let line = app.line.hub.line(MAC).expect("the line is up");
+    assert_eq!(line.via.as_deref(), Some("abcdefghijklmn"));
 }
 
 #[tokio::test]
@@ -264,6 +290,9 @@ async fn the_tls_port_serves_rabbits_only() {
         ("/health", "404"),
         // the call, malformed: it reaches the line's own route
         ("/vl/line?m=zz", "400"),
+        ("/vl/c/abcdefghijklmn/line?m=zz", "400"),
+        // a token's path leads under /vl and nowhere else
+        ("/vl/c/abcdefghijklmn/../../api/status", "404"),
     ] {
         let mut tls = tls_connect(addr, pin.clone()).await.unwrap();
         tls.write_all(
@@ -392,7 +421,7 @@ async fn a_line_outlives_the_http_limit() {
     let (head, mut rest) = read_head(&mut tls).await.unwrap();
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     read_frame(&mut tls, &mut rest).await;
-    send_frame(&mut tls, Kind::Hello, 1, 1, b"garenne 0.18.0").await;
+    send_frame(&mut tls, Kind::Hello, 1, 1, b"garenne 0.19.0").await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     send_frame(&mut tls, Kind::Ping, 2, 0, b"").await;
     let pong = read_frame(&mut tls, &mut rest).await;
