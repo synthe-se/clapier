@@ -1259,8 +1259,13 @@ async fn household_bytes(dir: &std::path::Path) -> u64 {
     total
 }
 
+/// Uploads are counted and kept one at a time: two sent together would
+/// otherwise both pass the same count, and both be kept.
+static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Refuses an upload that would take a household past its quota (on a
-/// hosted clapier), counting what it would replace as freed.
+/// hosted clapier), counting what it would replace as freed. Called with
+/// [`KEEPING`] held until the upload is kept.
 async fn within_quota(
     app: &AppState,
     dir: &std::path::Path,
@@ -1274,7 +1279,7 @@ async fn within_quota(
         .await
         .map(|m| m.len())
         .unwrap_or(0);
-    if household_bytes(dir).await - freed + adding as u64 > quota {
+    if household_bytes(dir).await.saturating_sub(freed) + adding as u64 > quota {
         return Err(ApiError {
             detail: Some(quota.to_string()),
             ..ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "quota")
@@ -1296,6 +1301,7 @@ async fn api_firmware_upload(
     let name = firmware::file_name(&name)?;
     let bin = firmware::image(&body)?;
     let dir = home.join("vl/fw");
+    let _counted = KEEPING.lock().await;
     within_quota(&app, &home, &dir.join(&name), bin.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {
@@ -1362,6 +1368,7 @@ async fn api_sound_upload(
         return Err(unprocessable("sound_shape"));
     }
     let dir = home.join("vl/sound");
+    let _counted = KEEPING.lock().await;
     within_quota(&app, &home, &dir.join(&name), body.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {

@@ -215,7 +215,8 @@ safe, each tested in `crates/clapier/tests/doors.rs`:
   anyone (`email_unverified` until then; the one running the clapier is
   not asked);
 - the registration limits above, per address and in all;
-- a household keeps 50 MB at most (`--quota-mb`);
+- a household keeps 50 MB at most (`--quota-mb`), uploads counted and
+  kept one at a time, so that several sent together cannot pass it;
 - an account whose address is never proven is deleted two days after it
   was made, with its household and files, by the hourly chores: an open
   door keeps nothing of those who only passed by.

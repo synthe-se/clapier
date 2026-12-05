@@ -488,3 +488,83 @@ async fn strangers_cannot_lock_out_the_invited() {
     .await;
     assert_eq!(a.status, 200, "the invited person got in: {}", a.text());
 }
+
+/// The operator's account, made with the code printed at start, and its
+/// household.
+async fn operator(b: &Burrow, ip: &str) -> (Person, String) {
+    let code = b.app.setup_code.clone().unwrap();
+    let a = send(
+        b.addr,
+        "POST",
+        "/api/setup",
+        &[
+            ("x-forwarded-for", ip.into()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": "Admin", "password": "carotte des bois", "code": code })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let cookie = a
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: __Host-clapier="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let admin = Person {
+        csrf: Some(csrf(b, &cookie).await),
+        cookie: Some(cookie),
+    };
+    let household = call(b, &admin, ip, "GET", "/api/session", json!({}))
+        .await
+        .json()["households"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (admin, household)
+}
+
+/// Uploads sent together are counted one after the other: room for three
+/// sounds exactly, twelve sent at once, three kept and the household
+/// exactly full.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uploads_sent_together_stay_within_the_quota() {
+    const SOUND: usize = 3000;
+    let b = open_doors(Arc::new(Outbox::default()), Some(3 * SOUND as u64)).await;
+    let (admin, household) = operator(&b, "198.51.100.1").await;
+    let mut sound = b"ID3".to_vec();
+    sound.resize(SOUND, 0);
+    let b = Arc::new(b);
+    let tries: Vec<_> = (0..12)
+        .map(|i| {
+            let (b, admin, sound) = (b.clone(), admin.clone(), sound.clone());
+            let path = format!("/api/sound/s{i}.mp3?household={household}");
+            tokio::spawn(async move { put(&b, &admin, "198.51.100.1", &path, &sound).await })
+        })
+        .collect();
+    let mut kept = 0;
+    for t in tries {
+        let a = t.await.unwrap();
+        match a.status {
+            200 => kept += 1,
+            507 => assert_eq!(a.code(), "quota"),
+            other => panic!("{other} {}", a.text()),
+        }
+    }
+    assert_eq!(kept, 3);
+    let dir = b
+        .overlay()
+        .join("households")
+        .join(&household)
+        .join("vl/sound");
+    let bytes: u64 = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum();
+    assert_eq!(bytes, 3 * SOUND as u64);
+}
