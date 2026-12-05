@@ -25,7 +25,7 @@
 
 
 // types de base
-#define NBcore 115 /******** A ACTUALISER! ************/
+#define NBcore 127 /******** A ACTUALISER! ************/
 char* corename[]=
 {NULL,NULL,NULL,NULL,NULL,"hd","tl","Secholn","Secho","Iecholn",					//10
 "Iecho","time_ms","tabnew","abs","min","max","rand","srand",					//8
@@ -41,7 +41,9 @@ char* corename[]=
 "ctoh","itobin2","listswitch","listswitchstr","corePP","corePush","corePull","coreBit0", //8
 "reboot","flashFirmware","strcmp","adp2wav","wav2adp","alaw2wav","wav2alaw",	//7
 "crypt","uncrypt","rfidGetList","rfidRead","rfidWrite", // 5
-"i2cRead", "i2cWrite" // 2
+"i2cRead", "i2cWrite", // 2
+// lapin 0.2 (nabgcc's lapin/natives.patch, docs/lapin-natives.md): 12
+"hmacSha256","sha256","cteq","tlsStart","tlsPut","tlsGet","tlsSend","tlsRecv","tlsState","tlsClose","keysSet","keysRotate"
 };
 
 
@@ -61,7 +63,8 @@ OPnetSeqAdd,OPstrgetword,OPstrputword,OPatoi,OPhtoi,OPitoa,OPctoa,OPitoh,
 OPctoh,OPitobin2,OPlistswitch,OPlistswitchstr,OPcorePP,OPcorePush,OPcorePull,OPcoreBit0,
 OPreboot,OPflashFirmware,OPstrcmp,OPadp2wav,OPwav2adp,OPalaw2wav,OPwav2alaw,
 OPcrypt,OPuncrypt,OPrfidGetList,OPrfidRead,OPrfidWrite,
-OPi2cRead, OPi2cWrite
+OPi2cRead, OPi2cWrite,
+OPhmacSha256,OPsha256,OPcteq,OPtlsStart,OPtlsPut,OPtlsGet,OPtlsSend,OPtlsRecv,OPtlsState,OPtlsClose,OPkeysSet,OPkeysRotate
 };
 
 int corecode[]=
@@ -79,7 +82,8 @@ int corecode[]=
 1,1,2,2,0,1,1,2,
 2,3,2,5,5,6,6,
 5,5,0,2,3,
-2,3
+2,3,
+2,1,2,1,4,1,4,1,1,1,2,2
 };
 
 char* coretype[]=
@@ -104,7 +108,8 @@ char* coretype[]=
  "fun[I]S","fun[I]S","fun[list[u0 u1] u0]u1","fun[list[S u1] S]u1","fun[]I","fun[u0]u0","fun[I]I","fun[u0 I]u0",
  "fun[I I]I","fun[S I I]I","fun[S S]I","fun[S I S I I]S","fun[S I S I I]S","fun[S I S I I I]S","fun[S I S I I I]S",
  "fun[S I I I I]I","fun[S I I I I]I","fun[]list S","fun[S I]S","fun[S I S]I",
- "fun[I I]S", "fun[I S I]I"
+ "fun[I I]S", "fun[I S I]I",
+ "fun[S S]S","fun[S]S","fun[S S]I","fun[S]I","fun[I S I I]I","fun[I]S","fun[I S I I]I","fun[I]S","fun[I]I","fun[I]I","fun[S S]I","fun[S S]I"
 };
 
 
