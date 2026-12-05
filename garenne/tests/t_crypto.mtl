@@ -27,6 +27,31 @@ fun t_lapin_natives =
     t_int "native cteq differs" (cteq "abcd" "abce") 0;
     t_int "native cteq length" (cteq "abc" "abcd") 0;
     t_int "native cteq nil" (cteq nil "") 0;
+    // which firmware has them, by its identity card
+    t_true "card lapin 0.2" (card_has_natives "LAPN lapin0.2 up=1 link=wpa3");
+    t_true "card lapin 0.10" (card_has_natives "LAPN lapin0.10 up=1");
+    t_true "card lapin 1.0" (card_has_natives "LAPN lapin1.0");
+    t_true "card lapin 0.1: none" (!(card_has_natives "LAPN lapin0.1 up=1 link=wpa3"));
+    t_true "no card: the C firmware" (!(card_has_natives "no identity card: the C firmware"));
+    t_true "card cut short" (!(card_has_natives "LAPN lapin0."));
+    t_true "card without a dot" (!(card_has_natives "LAPN lapin2 up=1"));
+    t_true "no card at all" (!(card_has_natives nil));
+    // with them, garenne's HMAC, comparison and digest are the natives',
+    // and give what the bytecode gives
+    set crypto_native = 1;
+    let hmac_prep "Jefe" -> prep in
+    (
+        t_true "native prep holds the key" (let prep -> [ist _ _] in ist == nil);
+        t_eq "native hmac_with rfc4231 2" (hmac_with prep "what do ya want for nothing?")
+            (_t_unhex "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    );
+    t_eq "native hmac long key" (hmac_sha256 (_t_rep "\$AA" 131) "Test Using Larger Than Block-Size Key - Hash Key First")
+        (_t_unhex "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    t_true "native ct_equal same" (ct_equal "abcd" "abcd");
+    t_true "native ct_equal differs" (!(ct_equal "abcd" "abce"));
+    t_eq "native digest256" (digest256 "abc") (sha256_bc "abc");
+    set crypto_native = 0;
+    t_true "bytecode prep again" (let hmac_prep "Jefe" -> [ist _ _] in ist != nil);
     0;;
 
 // The simulator's TLS stand-in (mtl_simu/lapin.c): the contract's slots,

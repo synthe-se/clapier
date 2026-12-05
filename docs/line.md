@@ -167,6 +167,19 @@ rabbit knows it talks to the server that gave it its key.
   the rabbit draws from a generator each call reseeds. A keyed call
   costs about eleven blocks (1.5 s) once, nine (1.2 s) after; the rabbit
   makes none while it speaks.
+- **Every frame, on lapin 0.2.** A garenne whose firmware's identity
+  card says lapin 0.2 or later (`LAPN lapin0.2 ...`, `card_has_natives`)
+  takes HMAC-SHA256, SHA-256 and the constant-time comparison from the
+  firmware (`hmacSha256`, `sha256`, `cteq`: well under a millisecond a
+  frame) and then tags every frame it sends and checks every frame it
+  receives. It says so in its HELLO, `garenne 0.18.0 tag=all`, which its
+  tag vouches for; from then on the server ends the line at an untagged
+  frame from it (`clapier-line`, `tags_all`). Both ways compatible: an
+  older server tags everything on a keyed line already and checks any
+  tagged frame, and reads nothing of the HELLO's text; an older garenne,
+  or this one on r3 or lapin 0.1, says nothing and is held to its HELLO
+  as before. The wire, the version (`clapier/1`) and the keys are
+  unchanged.
 - **When keys are given.** After a claim, on the line that proved it
   (`claim` then `line::hand_key`). At home, also to an owned rabbit
   that calls without its key (claimed while away, or taken over by the

@@ -84,6 +84,8 @@ fun garenne_init =
     hsrv_init;
     link_init;
     dns_init;
+    // lapin 0.2's natives, by its identity card: before any key is used
+    set crypto_native = card_has_natives fw_card;
     line_init;
     set button_cb = #_garenne_button;
     set ears_moved_cb = #_garenne_ear_moved;
