@@ -304,7 +304,7 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
 
     // A flood from one address: refused with a pause, and nothing held.
     let mut refused = 0;
-    for _ in 0..40 {
+    for _ in 0..100 {
         if let Err(head) = Rabbit::call(addr, Some(&foreign), [1; 8]).await
             && head.starts_with("HTTP/1.1 429")
         {

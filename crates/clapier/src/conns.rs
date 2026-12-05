@@ -45,8 +45,10 @@ pub struct Limits {
 
 impl Limits {
     /// The line's TLS port: rabbits, whose call is one short request.
+    /// 64 handshakes at once from one address: fifty rabbits behind one
+    /// router (or a shared IPv4) back from a power cut all at once.
     pub const TLS: Limits = Limits {
-        per_address: 16,
+        per_address: 64,
         total: 1024,
         handshake: Duration::from_secs(10),
         head: Duration::from_secs(10),

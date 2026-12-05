@@ -65,9 +65,12 @@ impl Default for Config {
             keepalive_s: 50,
             pairing: Pairing::FirstContact,
             max_lines: 10_000,
-            max_per_address: 32,
-            calls_burst: 20,
-            calls_every: Duration::from_secs(3),
+            // one public address may be a collector's house, or a shared
+            // IPv4 (CGNAT) that hundreds of homes leave through
+            max_per_address: 1024,
+            // a power cut puts every rabbit behind it back at once
+            calls_burst: 64,
+            calls_every: Duration::from_secs(1),
             hello_timeout: Duration::from_secs(15),
             max_pending: 8,
             server: format!("clapier {}", env!("CARGO_PKG_VERSION")),
