@@ -8,7 +8,12 @@
 //!
 //! Data only - the UDP socket and HTTP hooks live in the `clapier`
 //! binary, rendering in `clapier-pages`.
+//!
+//! Bounded: a MAC is anyone's to name in a request, so the register
+//! keeps `CAP` named rabbits and forgets the oldest of those its `keep`
+//! rule does not hold (clapier: owned, or holding a line).
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -109,18 +114,92 @@ pub struct Rabbit {
     pub pulse: Option<Pulse>,
     pub status: Option<Status>,
     pub last_status: Option<Instant>,
+    /// The last time anything was heard of it: what eviction goes by.
+    pub last_seen: Instant,
 }
 
-/// A thread-safe register of every rabbit seen since startup. Bounded
-/// by the LAN itself - a rabbit is a physical object.
+impl Rabbit {
+    fn blank(ip: IpAddr) -> Self {
+        Rabbit {
+            mac: None,
+            ip,
+            last_boot: None,
+            last_pulse: None,
+            pulse: None,
+            status: None,
+            last_status: None,
+            last_seen: Instant::now(),
+        }
+    }
+
+    /// Folds what `other` knew of the same rabbit into this one.
+    fn fold(&mut self, other: Rabbit) {
+        if other.last_pulse > self.last_pulse {
+            self.last_pulse = other.last_pulse;
+            self.pulse = other.pulse;
+        }
+        if other.last_status > self.last_status {
+            self.last_status = other.last_status;
+            self.status = other.status;
+        }
+        self.last_boot = self.last_boot.max(other.last_boot);
+        self.last_seen = self.last_seen.max(other.last_seen);
+    }
+}
+
+/// How many named rabbits the register keeps before it forgets the
+/// oldest that nothing keeps (`Fleet::with`).
+pub const CAP: usize = 4096;
+/// Nameless entries (pulses with no MAC, a LAN's older garennes).
+const NAMELESS_CAP: usize = 256;
+
+/// Which MACs must never be forgotten: owned ones, those holding a line.
+pub type Keep = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
+#[derive(Default)]
+struct Register {
+    named: HashMap<String, Rabbit>,
+    nameless: Vec<Rabbit>,
+}
+
+/// A thread-safe register of the rabbits seen since startup, by MAC.
+/// Bounded: anyone may ask in any MAC's name, so past `cap` named
+/// entries the oldest a `keep` rule does not hold are forgotten, an
+/// eighth at a time.
 pub struct Fleet {
-    rabbits: Mutex<Vec<Rabbit>>,
+    rabbits: Mutex<Register>,
+    cap: usize,
+    keep: Keep,
 }
 
 impl Fleet {
     pub fn new() -> Self {
+        Self::with(CAP, Box::new(|_| false))
+    }
+
+    pub fn with(cap: usize, keep: Keep) -> Self {
         Self {
-            rabbits: Mutex::new(Vec::new()),
+            rabbits: Mutex::new(Register::default()),
+            cap: cap.max(1),
+            keep,
+        }
+    }
+
+    /// Room for one more named rabbit: the oldest an eighth of those
+    /// nothing keeps are forgotten when the register is full.
+    fn make_room(&self, r: &mut Register) {
+        if r.named.len() < self.cap {
+            return;
+        }
+        let mut loose: Vec<(Instant, String)> = r
+            .named
+            .iter()
+            .filter(|(mac, _)| !(self.keep)(mac))
+            .map(|(mac, rabbit)| (rabbit.last_seen, mac.clone()))
+            .collect();
+        loose.sort();
+        for (_, mac) in loose.into_iter().take((self.cap / 8).max(1)) {
+            r.named.remove(&mac);
         }
     }
 
@@ -130,58 +209,64 @@ impl Fleet {
     /// else the register held for the same rabbit is folded into it, so
     /// a rabbit is never listed twice - a re-lease used to leave one
     /// entry per address it had lived at.
-    fn entry<'a>(rabbits: &'a mut Vec<Rabbit>, mac: Option<&str>, ip: IpAddr) -> &'a mut Rabbit {
-        let found = mac
-            .and_then(|mac| rabbits.iter().position(|r| r.mac.as_deref() == Some(mac)))
-            .or_else(|| rabbits.iter().position(|r| r.mac.is_none() && r.ip == ip))
-            .or_else(|| {
+    fn entry<'a>(&self, r: &'a mut Register, mac: Option<&str>, ip: IpAddr) -> &'a mut Rabbit {
+        let now = Instant::now();
+        match mac {
+            Some(mac) => {
+                let mut kept = match r.named.remove(mac) {
+                    Some(kept) => kept,
+                    None => {
+                        self.make_room(r);
+                        Rabbit::blank(ip)
+                    }
+                };
+                kept.mac = Some(mac.to_string());
+                kept.ip = ip; // a re-lease moves the rabbit, follow it
+                kept.last_seen = now;
+                // the nameless one living here was this rabbit
+                let mut i = 0;
+                while i < r.nameless.len() {
+                    if r.nameless[i].ip == ip {
+                        let other = r.nameless.remove(i);
+                        kept.fold(other);
+                    } else {
+                        i += 1;
+                    }
+                }
+                r.named.entry(mac.to_string()).insert_entry(kept).into_mut()
+            }
+            None => {
+                if let Some(i) = r.nameless.iter().position(|n| n.ip == ip) {
+                    let e = &mut r.nameless[i];
+                    e.last_seen = now;
+                    return e;
+                }
                 // a signed pulse may be all that names a rabbit: without
                 // a MAC to go by, whoever lives at this address is it
-                mac.is_none()
-                    .then(|| rabbits.iter().position(|r| r.ip == ip))
-                    .flatten()
-            });
-        let index = found.unwrap_or_else(|| {
-            rabbits.push(Rabbit {
-                mac: None,
-                ip,
-                last_boot: None,
-                last_pulse: None,
-                pulse: None,
-                status: None,
-                last_status: None,
-            });
-            rabbits.len() - 1
-        });
-        let mut kept = rabbits.remove(index);
-        if let Some(mac) = mac {
-            kept.mac = Some(mac.to_string());
-        }
-        kept.ip = ip; // a re-lease moves the rabbit, follow it
-        let same = |r: &Rabbit| match (&r.mac, &kept.mac) {
-            (Some(a), Some(b)) => a == b,
-            (None, _) => r.ip == ip,
-            (Some(_), None) => false,
-        };
-        let mut i = 0;
-        while i < rabbits.len() {
-            if same(&rabbits[i]) {
-                let other = rabbits.remove(i);
-                if other.last_pulse > kept.last_pulse {
-                    kept.last_pulse = other.last_pulse;
-                    kept.pulse = other.pulse;
+                if let Some(mac) = r
+                    .named
+                    .iter()
+                    .find(|(_, n)| n.ip == ip)
+                    .map(|(m, _)| m.clone())
+                {
+                    let e = r.named.get_mut(&mac).expect("just found");
+                    e.last_seen = now;
+                    return e;
                 }
-                if other.last_status > kept.last_status {
-                    kept.last_status = other.last_status;
-                    kept.status = other.status;
+                if r.nameless.len() >= NAMELESS_CAP
+                    && let Some(oldest) = r
+                        .nameless
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, n)| n.last_seen)
+                        .map(|(i, _)| i)
+                {
+                    r.nameless.remove(oldest);
                 }
-                kept.last_boot = kept.last_boot.max(other.last_boot);
-            } else {
-                i += 1;
+                r.nameless.push(Rabbit::blank(ip));
+                r.nameless.last_mut().expect("just pushed")
             }
         }
-        rabbits.push(kept);
-        rabbits.last_mut().expect("just pushed")
     }
 
     /// An HTTP request carrying a valid `m` param: bind the MAC to the
@@ -189,7 +274,7 @@ impl Fleet {
     /// `boot` marks a `bc.jsp` fetch, the rabbit's first breath.
     pub fn seen_http(&self, mac: &str, ip: IpAddr, boot: bool, at: Instant) {
         let mut rabbits = self.rabbits.lock().expect("fleet lock");
-        let entry = Self::entry(&mut rabbits, Some(mac), ip);
+        let entry = self.entry(&mut rabbits, Some(mac), ip);
         if boot {
             entry.last_boot = Some(at);
         }
@@ -199,7 +284,7 @@ impl Fleet {
     /// one living there), or open an entry until an HTTP request names it.
     pub fn pulse(&self, ip: IpAddr, pulse: Pulse, at: Instant) {
         let mut rabbits = self.rabbits.lock().expect("fleet lock");
-        let entry = Self::entry(&mut rabbits, pulse.mac.as_deref(), ip);
+        let entry = self.entry(&mut rabbits, pulse.mac.as_deref(), ip);
         entry.last_pulse = Some(at);
         entry.pulse = Some(pulse);
     }
@@ -208,7 +293,13 @@ impl Fleet {
     /// the poller only asks rabbits the register already knows.
     pub fn status(&self, ip: IpAddr, status: Status, at: Instant) {
         let mut rabbits = self.rabbits.lock().expect("fleet lock");
-        if let Some(entry) = rabbits.iter_mut().find(|r| r.ip == ip) {
+        let r = &mut *rabbits;
+        if let Some(entry) = r
+            .nameless
+            .iter_mut()
+            .chain(r.named.values_mut())
+            .find(|e| e.ip == ip)
+        {
             entry.status = Some(status);
             entry.last_status = Some(at);
         }
@@ -218,15 +309,38 @@ impl Fleet {
     /// (behind one router, several rabbits share an address).
     pub fn status_of(&self, mac: &str, status: Status, at: Instant) {
         let mut rabbits = self.rabbits.lock().expect("fleet lock");
-        if let Some(entry) = rabbits.iter_mut().find(|r| r.mac.as_deref() == Some(mac)) {
+        if let Some(entry) = rabbits.named.get_mut(mac) {
             entry.status = Some(status);
             entry.last_status = Some(at);
         }
     }
 
+    /// The rabbit wearing `mac`, if the register holds it.
+    pub fn get(&self, mac: &str) -> Option<Rabbit> {
+        self.rabbits
+            .lock()
+            .expect("fleet lock")
+            .named
+            .get(mac)
+            .cloned()
+    }
+
+    /// How many entries the register holds.
+    pub fn len(&self) -> usize {
+        let r = self.rabbits.lock().expect("fleet lock");
+        r.named.len() + r.nameless.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Every rabbit seen so far, named ones first, in MAC order.
     pub fn snapshot(&self) -> Vec<Rabbit> {
-        let mut rabbits = self.rabbits.lock().expect("fleet lock").clone();
+        let mut rabbits: Vec<Rabbit> = {
+            let r = self.rabbits.lock().expect("fleet lock");
+            r.named.values().chain(r.nameless.iter()).cloned().collect()
+        };
         rabbits.sort_by(|a, b| match (&a.mac, &b.mac) {
             (Some(a), Some(b)) => a.cmp(b),
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -405,6 +519,27 @@ mod tests {
         let pulse = parse_pulse("garenne 0.8.2 up=7s link=4").unwrap();
         fleet.pulse(ip(160), pulse, now);
         assert_eq!(fleet.snapshot()[0].pulse.as_ref().unwrap().uptime_s, 7);
+    }
+
+    #[test]
+    fn the_register_is_bounded_and_keeps_what_matters() {
+        let kept = "0019db9c2815";
+        let fleet = Fleet::with(1000, Box::new(move |mac| mac == kept));
+        let now = Instant::now();
+        fleet.seen_http(kept, ip(155), true, now);
+        let t = Instant::now();
+        for n in 0..20_000u32 {
+            fleet.seen_http(&format!("00aa{n:08x}"), ip(9), true, now);
+        }
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "linear, not quadratic: {:?}",
+            t.elapsed()
+        );
+        assert!(fleet.len() <= 1000, "{}", fleet.len());
+        assert!(fleet.get(kept).is_some(), "what is kept is never forgotten");
+        assert!(fleet.get("00aa00004e1f").is_some(), "the newest stay");
+        assert!(fleet.get("00aa00000000").is_none(), "the oldest go");
     }
 
     #[test]

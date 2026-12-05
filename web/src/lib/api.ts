@@ -108,6 +108,95 @@ export interface Wake {
 	overlay: boolean;
 	/** A new rabbit gets garenne at its first call. */
 	adoption: boolean;
+	/**
+	 * What a rabbit on lapin 0.2 is given to trust this clapier (docs/line.md): the pin of the
+	 * line's TLS key (64 hex), the port of the line over TLS (null while it is off), and the
+	 * program key that signs its garenne and firmware images (130 hex, 04 ‖ x ‖ y).
+	 */
+	trust: { line_pin: string; line_tls_port: number | null; bytecode_key: string };
+	/**
+	 * A clapier on the internet: a rabbit is claimed by the token its server field carries, and
+	 * by nothing else (docs/accounts.md, "Proof of presence").
+	 */
+	hosted: boolean;
+}
+
+/** A claim token: the secret the rabbit's setup page is given, in its server field. */
+export interface ClaimToken {
+	token: string;
+	/** The server field to type into the rabbit's setup page; null when clapier cannot tell it, or the token does not fit. */
+	field: string | null;
+	expires_s: number;
+}
+
+/** Where a token's rabbit stands (crates/clapier/src/claim_token.rs). */
+export interface ClaimTokenState {
+	state: 'waiting' | 'booted' | 'press' | 'claimed' | 'keyed' | 'taken' | 'expired';
+	/** The rabbit that called with it. */
+	mac: string | null;
+	expires_s: number;
+}
+
+// ── what a rabbit does by itself (crates/clapier/src/services) ──
+
+export type Lang = 'fr' | 'en';
+export type Sky = 'sun' | 'clouds' | 'fog' | 'rain' | 'snow' | 'storm';
+/** One weekday: when it wakes, when it goes to sleep (`HH:MM`; a bedtime not after waking is the next morning's). */
+export interface Day {
+	wake: string;
+	sleep: string;
+}
+/** Monday first. */
+export interface Week {
+	days: Day[];
+}
+export interface Place {
+	name: string;
+	lat: number;
+	lon: number;
+}
+export interface WeatherSettings {
+	place: Place;
+	/** Said aloud once a day at this hour (`HH:MM`), when the burrow has a voice. */
+	speak_at?: string;
+}
+export interface Credit {
+	lang: Lang;
+	voice: string;
+	from: string | null;
+	link: string | null;
+	licence: string | null;
+}
+export interface Services {
+	tz: string;
+	lang: Lang;
+	/** The household never said where and how the rabbit speaks. */
+	clock_set: boolean;
+	/** The languages the burrow's voice speaks: none, no voice here. */
+	voice: Lang[];
+	credits: Credit[];
+	weather_ready: boolean;
+	asleep: boolean;
+	/** A hand on it ("sleep now", "wake now"), until a time (seconds) or the next gesture. */
+	hold: { asleep: boolean; until: number | null } | null;
+	/** The week's next change. */
+	next: { at: number; asleep: boolean } | null;
+	sleep: { enabled: boolean; settings: Week };
+	weather: { enabled: boolean; settings: WeatherSettings | null };
+	clock: { enabled: boolean };
+	report: { now: { sky: Sky; celsius: number; day: boolean } | null; age_s: number | null; failed: boolean } | null;
+}
+export interface Found {
+	name: string;
+	region: string;
+	lat: number;
+	lon: number;
+	tz: string | null;
+}
+export interface Tried {
+	said: string | null;
+	sky: Sky | null;
+	celsius: number | null;
 }
 
 export interface Reply {
@@ -273,6 +362,18 @@ export const api = {
 	keepFirmware: (file: File, household: string) =>
 		call<Reply>(`firmware/${encodeURIComponent(file.name)}?${q(household)}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: file }),
 
+	// ── what it does by itself ──
+	services: (mac: string) => call<Services>(`rabbits/${mac}/services`),
+	setClock: (mac: string, tz: string, lang: Lang) => send<void>('PUT', `rabbits/${mac}/clock`, { tz, lang }),
+	setService: (mac: string, kind: 'sleep' | 'weather' | 'clock', enabled: boolean, settings: unknown = {}) =>
+		send<void>('PUT', `rabbits/${mac}/services/${kind}`, { enabled, settings }),
+	/** "Sleep now" (true) or "wake now" (false): until its week agrees. */
+	sleep: (mac: string, asleep: boolean) => post<void>(`rabbits/${mac}/sleep`, { asleep }),
+	/** A service right now, with settings not kept yet if given. */
+	tryService: (mac: string, kind: 'weather' | 'clock', settings?: unknown) => post<Tried>(`rabbits/${mac}/try/${kind}`, { settings }),
+	say: (mac: string, text: string) => post<Tried>(`rabbits/${mac}/say`, { text }),
+	places: (q: string, lang: Lang) => call<Found[]>(`places?q=${encodeURIComponent(q)}&lang=${lang}`),
+
 	// ── getting in ──
 	setup: (login: string, password: string, locale: string, code?: string, email?: string) => post<Codes>('setup', { login, password, locale, code, email }),
 	register: (login: string, password: string, locale: string, invitation?: string, email?: string) => post<Codes>('register', { login, password, locale, invitation, email }),
@@ -311,5 +412,8 @@ export const api = {
 	// ── claiming ──
 	claim: (mac: string, proof: 'colours' | 'button', household?: string) => post<ClaimStart>('claim', { mac, proof, household }),
 	answer: (mac: string, colours: [number, number, number]) => post<{ round: number | null; claimed: boolean }>('claim/answer', { mac, colours }),
-	cancelClaim: (mac: string) => send<void>('DELETE', `claim/${mac}`)
+	cancelClaim: (mac: string) => send<void>('DELETE', `claim/${mac}`),
+	/** A claim token, for the rabbit the person sets up next (its setup page's server field carries it). */
+	claimToken: (household?: string) => post<ClaimToken>('claim/token', { household }),
+	claimTokenState: (token: string) => post<ClaimTokenState>('claim/token/state', { token })
 };

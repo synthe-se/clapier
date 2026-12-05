@@ -15,6 +15,7 @@
 	import Partner from './Partner.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
 	import Select from './Select.svelte';
+	import Services from './Services.svelte';
 
 	interface Props {
 		rabbit: Rabbit;
@@ -432,6 +433,15 @@
 							<Icon name="volume-2" busy={busy === 'vol'} />{m.action_volume()}
 						</button>
 					</div>
+				</Accordion.Content>
+			</Accordion.Item>
+
+			<Accordion.Item value="services" class="more-item">
+				<Accordion.Header level={4}>
+					<Accordion.Trigger class="more-trigger"><Icon name="sun-moon" />{m.section_services()}<Icon name="chevron-down" class="chev" /></Accordion.Trigger>
+				</Accordion.Header>
+				<Accordion.Content class="more-body">
+					<Services mac={rabbit.mac} {name} />
 				</Accordion.Content>
 			</Accordion.Item>
 

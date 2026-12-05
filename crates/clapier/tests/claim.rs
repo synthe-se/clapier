@@ -243,8 +243,11 @@ async fn a_rabbit_claimed_by_its_button() {
     assert!(common::owned(&b, MAC).await, "claimed by the press");
 }
 
+/// Hosted, no rabbit is offered by address, far or near: anyone may
+/// fetch in any MAC's name from their own address (claims there go by a
+/// token, `tests/claim_token.rs`).
 #[tokio::test]
-async fn a_rabbit_far_away_is_not_offered() {
+async fn hosted_no_rabbit_is_offered_by_its_address() {
     let port = control_port();
     let b = burrow(|c| {
         c.ctl_port = port.port;
@@ -299,7 +302,7 @@ async fn a_rabbit_far_away_is_not_offered() {
         .await
         .json();
     assert_eq!(s["nearby"], json!([]), "{s}");
-    // one at Léa's own address is
+    // nor one at Léa's own address: whoever asked in its name from there
     common::send(
         b.addr,
         "GET",
@@ -311,5 +314,5 @@ async fn a_rabbit_far_away_is_not_offered() {
     let s = common::send(b.addr, "GET", "/api/status", &cookie, b"")
         .await
         .json();
-    assert_eq!(s["nearby"][0]["mac"], "0019db00000b");
+    assert_eq!(s["nearby"], json!([]), "{s}");
 }

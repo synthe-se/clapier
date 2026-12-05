@@ -1,0 +1,339 @@
+// The line over TLS. lapin 0.2 does TLS 1.3 in the firmware (sans-IO:
+// nabgcc's docs/lapin-natives.md, "TLS"); garenne owns the TCP
+// connection and carries the records between it and the natives:
+//
+//   TCP data in  -> kept in _tls_in -> tlsPut (as much as it takes now)
+//   tlsGet       -> tcp_write (handshake, alerts, sealed records)
+//   plain out    -> kept in _tls_out -> tlsSend (as much as fits now)
+//   tlsRecv      -> the layer above, as a TCP_EV_DATA
+//
+// The layer above (the line) sees the same events as from TCP: CONNECTED
+// once TLS is open (the server proved the key the rabbit pins), DATA in
+// plain, CLOSED after the server's close_notify, ERROR otherwise. A TCP
+// close before close_notify is a cut, never the end of the data (TLS 1.3
+// tells them apart by close_notify alone). TLS_EV_REFUSED says the
+// server is not the one pinned, or does not speak what lapin speaks: a
+// failure that calling again at once would only repeat.
+//
+// The firmware does its public-key work and deciphers records in steps
+// between the main loop's turns, so a pump task looks every 20 ms while
+// something is under way (the handshake, bytes not yet taken, a record
+// put and not yet read) and every 250 ms otherwise; TCP data pumps at
+// once. Past 4 KB of TCP bytes the firmware has not taken, the receive
+// window closes; it opens again under 2 KB.
+//
+// One connection at a time, the line's; the firmware has two slots,
+// both garenne's (a slot a call left behind is taken back).
+
+const TLS_BUSY_MS = 20;;
+const TLS_IDLE_MS = 250;;
+const TLS_BUSY_FOR_MS = 1500;;   // after bytes taken or given, looked at often this long
+const TLS_IN_MAX = 4096;;
+// After the server's FIN, how long its last records (close_notify among
+// them) may take to be deciphered before the end is taken for a cut:
+// lapin deciphers between the main loop's turns, 512 bytes a step of
+// about 25 ms, a full 16 KB record in about 0.8 s.
+const TLS_FIN_MS = 2000;;
+const TLS_EV_REFUSED = 5;;       // after TCP_EV_ERROR (4): see above
+
+// 1 once the identity card says lapin 0.2 or later: the natives are
+// there. r3 and lapin 0.1 run the opcodes as nothing (they pop nothing,
+// push nothing): garenne never calls them there.
+var tls_native = 0;;
+
+var _tls_slot = -1;;
+var _tls_conn = nil;;
+var _tls_cb = nil;;          // fun [Tcp I S] I, as a TCP callback
+var _tls_tcp_up = 0;;
+var _tls_up = 0;;            // 0 handshaking, 1 open, 2 the server closed (each said above once)
+var _tls_in = "";;
+var _tls_out = "";;
+var _tls_shut = 0;;
+var _tls_busy_until = 0;;
+var _tls_start_ms = 0;;
+var _tls_task_on = 0;;
+var _tls_fin_ms = nil;;      // when TCP said the server closed, nil before
+var _tls_tx_hook = nil;;     // test seam: fun [S] I, in place of tcp_write
+var tls_open_ms = nil;;      // the last handshake, from tlsStart to open
+var tls_why = "-";;
+var stat_tls_opens = 0;;
+var stat_tls_fails = 0;;
+
+fun _tls_digits s i =
+    if i >= (strlen s) then i
+    else let strget s i -> c in
+    if (c >= 48) && (c <= 57) then _tls_digits s (i + 1) else i;;
+
+// "LAPN lapinM.N ...": lapin M.N, with the natives from 0.2 on.
+fun tls_card_ok card =
+    if (card == nil) || ((strlen card) < 13) || (vstrcmp card 0 "LAPN lapin" 0 10) then 0
+    else let _tls_digits card 10 -> dot in
+    if (dot == 10) || (dot >= (strlen card)) || ((strget card dot) != 46) then 0
+    else let _tls_digits card (dot + 1) -> e in
+    if (e == (dot + 1)) || ((e - dot) > 4) || ((dot - 10) > 3) then 0
+    else let atoi (strsub card 10 (dot - 10)) -> major in
+    let atoi (strsub card (dot + 1) (e - dot - 1)) -> minor in
+    (major > 0) || (minor >= 2);;
+
+// The name sent as SNI: none for an address (RFC 6066 has no room for one).
+fun _tls_sni host = if (host == nil) || ((_quad host) != nil) then "" else host;;
+
+fun _tls_write_tcp bytes =
+    if _tls_tx_hook != nil then call _tls_tx_hook [bytes]
+    else if _tls_conn != nil then tcp_write _tls_conn bytes
+    else 0;;
+
+// Everything the firmware has to send, in order, once TCP can carry it.
+fun _tls_flush =
+    if (_tls_slot < 0) || !_tls_tcp_up then 0
+    else let tlsGet _tls_slot -> out in
+    if out == nil then 0
+    else (_tls_write_tcp out; _tls_flush);;
+
+fun _tls_drain slot = if (tlsGet slot) != nil then _tls_drain slot else 0;;
+
+// The end of the connection, whoever asks: the slot is closed (a
+// close_notify on an open connection, sent unless dead) and given back
+// once its last bytes are out; then TCP, closed after them or dropped.
+fun tls_close conn dead =
+    let _tls_slot -> s in
+    let _tls_tcp_up -> up in
+    (
+        if s >= 0 then
+        (
+            tlsClose s;
+            if dead || !up then _tls_drain s else _tls_flush;
+            _tls_drain s;
+            0
+        )
+        else 0;
+        set _tls_slot = -1;
+        set _tls_conn = nil;
+        set _tls_cb = nil;
+        set _tls_tcp_up = 0;
+        set _tls_fin_ms = nil;
+        set _tls_in = "";
+        set _tls_out = "";
+        if conn == nil then 0
+        else if dead then tcp_abort conn
+        else if (tcp_close conn) == 0 then tcp_abort conn
+        else 0
+    );;
+
+fun _tls_report ev data = if _tls_cb != nil then call _tls_cb [_tls_conn ev data] else 0;;
+
+fun tls_state_why st =
+    if st == (-42) then "-42 bad_certificate: not the server we pin"
+    else if st == (-51) then "-51 decrypt_error: the server's proof does not verify"
+    else if st == (-70) then "-70 protocol_version: not TLS 1.3"
+    else if st == (-20) then "-20 bad_record_mac: a record that does not open"
+    else if st == 0 then "the slot was lost"
+    else if st <= (-256) then strcat "the server sent alert " (itoa (-256 - st))
+    else strcat "alert " (itoa (0 - st));;
+
+// Failures that say the server is not the one pinned, or cannot speak
+// what lapin speaks: the same call would fail the same way at once.
+fun tls_refusal st open =
+    if st <= (-256) then !open
+    else (st == (-40)) || (st == (-42)) || (st == (-47)) || (st == (-51)) || (st == (-70))
+        || (st == (-80)) || (st == (-109)) || (st == (-110));;
+
+fun _tls_failed st =
+    set stat_tls_fails = stat_tls_fails + 1;
+    set tls_why = tls_state_why st;
+    // the alert, for the server to know why
+    _tls_flush;
+    log_send (strcat "tls: failed, " tls_why);
+    _tls_report (if tls_refusal st (_tls_up != 0) then TLS_EV_REFUSED else TCP_EV_ERROR)
+        (strcat "tls " tls_why);
+    if _tls_slot >= 0 then tls_close _tls_conn 0 else 0;;
+
+// TCP bytes to the firmware: as many as it takes now (none while it
+// works on a key, or while a record's data waits for tlsRecv).
+fun _tls_take =
+    let strlen _tls_in -> n in
+    if (_tls_slot < 0) || (n == 0) then 0
+    else let tlsPut _tls_slot _tls_in 0 n -> k in
+    if k <= 0 then k
+    else
+    (
+        set _tls_in = strsub _tls_in k (n - k);
+        set _tls_busy_until = time_ms + TLS_BUSY_FOR_MS;
+        k
+    );;
+
+// Plain bytes to the firmware: as many as fit in its records now.
+fun _tls_give =
+    let strlen _tls_out -> n in
+    if (_tls_slot < 0) || (n == 0) then 0
+    else let tlsSend _tls_slot _tls_out 0 n -> k in
+    if k <= 0 then k
+    else
+    (
+        set _tls_out = strsub _tls_out k (n - k);
+        set _tls_busy_until = time_ms + TLS_BUSY_FOR_MS;
+        k
+    );;
+
+fun _tls_window =
+    if _tls_conn == nil then 0
+    else let strlen _tls_in -> n in
+    if (n > TLS_IN_MAX) && !_tls_shut then (set _tls_shut = 1; tcp_set_rwnd _tls_conn 0)
+    else if (n <= (TLS_IN_MAX >> 1)) && _tls_shut then (set _tls_shut = 0; tcp_set_rwnd _tls_conn TCP_WINDOW)
+    else 0;;
+
+// Each record's plain bytes up, the firmware taking the next meanwhile.
+fun _tls_deliver =
+    if _tls_slot < 0 then 0
+    else let tlsRecv _tls_slot -> p in
+    if p == nil then 0
+    else
+    (
+        _tls_report TCP_EV_DATA p;
+        if _tls_slot >= 0 then (_tls_take; _tls_deliver) else 0
+    );;
+
+fun _tls_check =
+    let tlsState _tls_slot -> st in
+    if st < 0 then _tls_failed st
+    else
+    (
+        if (st >= 2) && (_tls_up == 0) then
+        (
+            set _tls_up = 1;
+            set tls_open_ms = time_ms - _tls_start_ms;
+            set stat_tls_opens = stat_tls_opens + 1;
+            log_send (strcatlist "tls: open in " :: (itoa tls_open_ms) :: " ms" :: nil);
+            _tls_report TCP_EV_CONNECTED nil
+        )
+        else 0;
+        _tls_deliver;
+        if _tls_slot < 0 then 0
+        else let tlsState _tls_slot -> now in
+        if now < 0 then _tls_failed now
+        else if (now == 3) && (_tls_up == 1) then
+            (set _tls_up = 2; _tls_report TCP_EV_CLOSED nil)
+        else 0
+    );;
+
+// The state is read before anything is drained: a failure leaves its
+// alert in tlsGet, and the slot reads free once that is given.
+fun _tls_pump =
+    if (_tls_slot < 0) || !_tls_tcp_up then 0
+    else let tlsState _tls_slot -> st in
+    if st <= 0 then _tls_failed st
+    else let _tls_take -> k in
+    if k < 0 then _tls_failed k
+    else let _tls_give -> g in
+    if g < 0 then _tls_failed g
+    else
+    (
+        _tls_flush;
+        _tls_window;
+        _tls_check;
+        if _tls_slot >= 0 then (if _tls_give >= 0 then _tls_flush else 0) else 0
+    );;
+
+// The server's FIN, and no close_notify read in the time its last
+// records take: a cut, never the end of the data.
+fun _tls_fin_check =
+    if (_tls_fin_ms == nil) || (_tls_slot < 0) then 0
+    else if (time_ms - _tls_fin_ms) < TLS_FIN_MS then 0
+    else
+    (
+        if _tls_up == 2 then _tls_report TCP_EV_CLOSED nil
+        else
+        (
+            set tls_why = "the connection was cut short";
+            log_send (strcat "tls: " tls_why);
+            _tls_report TCP_EV_ERROR (strcat "tls " tls_why)
+        );
+        if _tls_slot >= 0 then tls_close _tls_conn 1 else 0
+    );;
+
+fun _tls_task task =
+    if _tls_slot < 0 then (set _tls_task_on = 0; TaskStop)
+    else
+    (
+        _tls_pump;
+        _tls_fin_check;
+        if (_tls_up == 0) || (_tls_fin_ms != nil) || ((strlen _tls_in) > 0) || ((strlen _tls_out) > 0)
+            || ((_tls_busy_until - time_ms) > 0) then TaskWait TLS_BUSY_MS
+        else TaskWait TLS_IDLE_MS
+    );;
+
+// Both slots are garenne's: one a call left behind is taken back.
+fun _tls_reclaim =
+    tlsClose 0; _tls_drain 0;
+    tlsClose 1; _tls_drain 1;
+    0;;
+
+// The first step of a call: a slot, the key share begun at once (it
+// overlaps the name's resolution and the TCP connection). The slot, or
+// -2 when the rabbit holds no pin, -1 or -3 (docs/lapin-natives.md).
+fun tls_begin host =
+    if _tls_slot >= 0 then tls_close _tls_conn 1 else 0;
+    let _tls_sni host -> sni in
+    let tlsStart sni -> s0 in
+    let if s0 == (-1) then (_tls_reclaim; tlsStart sni) else s0 -> s in
+    (
+        if s >= 0 then
+        (
+            set _tls_slot = s;
+            set _tls_conn = nil;
+            set _tls_cb = nil;
+            set _tls_tcp_up = 0;
+            set _tls_fin_ms = nil;
+            set _tls_up = 0;
+            set _tls_in = "";
+            set _tls_out = "";
+            set _tls_shut = 0;
+            set _tls_start_ms = time_ms;
+            set _tls_busy_until = time_ms + TLS_BUSY_FOR_MS;
+            if !_tls_task_on then (set _tls_task_on = 1; task_start_ex "tls" TLS_BUSY_MS #_tls_task; 0)
+            else 0
+        )
+        else 0;
+        s
+    );;
+
+fun _tls_tcp_ev conn ev data =
+    if (conn != _tls_conn) || (_tls_slot < 0) then 0
+    else if ev == TCP_EV_CONNECTED then (set _tls_tcp_up = 1; _tls_pump)
+    else if ev == TCP_EV_DATA then (set _tls_in = strcat _tls_in data; _tls_pump)
+    // its last records may still be deciphering: the pump reads them,
+    // and _tls_fin_check says what the end was
+    else if ev == TCP_EV_CLOSED then
+    (
+        set _tls_fin_ms = time_ms;
+        set _tls_busy_until = time_ms + TLS_BUSY_FOR_MS;
+        _tls_pump
+    )
+    else
+    (
+        _tls_report TCP_EV_ERROR data;
+        if _tls_slot >= 0 then tls_close _tls_conn 1 else 0
+    );;
+
+// TCP to the server's TLS port, for the slot tls_begin took. cb hears
+// what a TCP callback hears, TLS undone.
+fun tls_connect ip port cb =
+    set _tls_cb = cb;
+    set _tls_conn = tcp_connect ip port #_tls_tcp_ev;
+    _tls_conn;;
+
+// Plain bytes out, once open (and after the server closed its side, as
+// TLS allows): kept until the firmware has room.
+fun tls_write conn bytes =
+    if (conn != _tls_conn) || (_tls_slot < 0) || (_tls_up == 0) || (bytes == nil) then 0
+    else
+    (
+        set _tls_out = strcat _tls_out bytes;
+        // a failure waits for the pump, which reads it before the alert goes
+        if _tls_give >= 0 then _tls_flush else 0;
+        1
+    );;
+
+fun tls_init =
+    set tls_native = tls_card_ok fw_card;
+    0;;

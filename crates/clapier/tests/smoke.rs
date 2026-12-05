@@ -326,10 +326,11 @@ async fn adoption_installs_garenne_on_first_boot_fetch() {
         .await
         .expect("join");
     assert_eq!(got, bytecode, "the new rabbit gets clapier's garenne");
-    // its burrow is made; its brain is not copied there, so that the next
-    // garenne reaches it without anyone deploying
-    assert!(overlay.join("rabbits/001122aabbcc").is_dir());
-    assert!(!overlay.join("rabbits/001122aabbcc/vl/bc.jsp").exists());
+    // nothing is made on the disk for it: anyone may ask in any MAC's
+    // name; its folder appears when its household first keeps something
+    // there (its name, its sounds), and its brain is never copied, so
+    // that the next garenne reaches it without anyone deploying
+    assert!(!overlay.join("rabbits/001122aabbcc").exists());
 }
 
 /// A new garenne reaches every rabbit that is not pinned at its next
@@ -492,6 +493,27 @@ async fn the_wake_page_carries_lapin_and_the_address() {
     let fw = overlay.join("common/vl/fw");
     std::fs::create_dir_all(&fw).expect("mkdir fw");
     std::fs::write(fw.join("lapin-0.1.bin"), &bin).expect("write lapin");
+    // a newer "lapin" a member keeps in a household of hers: never offered
+    // (anyone in a household could have another's wake flow write their
+    // file into a new rabbit, and hand it the home Wi-Fi), never signed
+    let mut theirs = bin.clone();
+    theirs[core + 64..core + 72].copy_from_slice(b"lapin0.9");
+    let household = {
+        let mut d = b.app.store.write().await.unwrap();
+        let acc = d.by_login("Léa").await.unwrap().unwrap();
+        let h = d
+            .create_household("Les lapins de Léa", &acc.id)
+            .await
+            .unwrap();
+        d.commit().await.unwrap();
+        h
+    };
+    let hdir = overlay
+        .join("households")
+        .join(household.as_str())
+        .join("vl/fw");
+    std::fs::create_dir_all(&hdir).expect("mkdir household fw");
+    std::fs::write(hdir.join("lapin-0.9.bin"), &theirs).expect("write theirs");
 
     let json = common::send(b.addr, "GET", "/api/wake", &with_host("192.168.1.10"), b"")
         .await
@@ -512,7 +534,12 @@ async fn the_wake_page_carries_lapin_and_the_address() {
             .contains("filename=\"lapin-0.1.sim\"")
     );
     assert!(sim.body.starts_with(b"-violet-") && sim.body.ends_with(b"-violet-"));
-    assert_eq!(clapier::firmware::image(&sim.body), Ok(bin));
+    // signed, as every image clapier hands: the image, then its trailer
+    let signed = clapier::firmware::image(&sim.body).expect("a firmware");
+    assert_eq!(signed.len(), bin.len() + clapier::keys::TRAILER);
+    assert_eq!(&signed[..bin.len()], bin.as_slice());
+    let key = clapier_line::auth::unhex(&clapier::line::trust(&b.app).bytecode_key).unwrap();
+    assert!(clapier::keys::verify(&key, &signed, clapier::keys::FIRMWARE).is_some());
 }
 
 /// The address given with --advertise wins over anything guessed.

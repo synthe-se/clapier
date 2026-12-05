@@ -36,6 +36,9 @@ var CLAPIER_IP = "\$C0\$A8\$01\$67";;  // 192.168.1.103 (the Pi)
 // garenne can use.
 var CLAPIER_HOST = nil;;
 var CLAPIER_PORT = 80;;
+// The path the line is called at: the server field's when it carries a
+// claim token (url_line_path), else /vl/line.
+var CLAPIER_LINE_PATH = "/vl/line";;
 
 // Our MAC, cached from the netMac native at rx_init time.
 var net_mac = nil;;

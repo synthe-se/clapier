@@ -506,7 +506,7 @@ async fn households_related_by_a_code_pair_a_rabbit_each_and_a_block_ends_it() {
     let a = tom
         .call(b, "POST", "/api/relations/peek", json!({ "code": code }))
         .await;
-    assert_eq!(a.json()["household"], "Léa", "{}", a.text());
+    assert_eq!(a.json()["household"], "La maisonnée de Léa", "{}", a.text());
     let a = tom
         .call(
             b,
@@ -564,7 +564,7 @@ async fn households_related_by_a_code_pair_a_rabbit_each_and_a_block_ends_it() {
     let p = view.json()["rabbits"][0]["partner"].clone();
     assert_eq!(
         (p["name"].as_str(), p["household"].as_str()),
-        (Some("Garen"), Some("Léa"))
+        (Some("Garen"), Some("La maisonnée de Léa"))
     );
 
     // a hand on Garen: Pompon follows, across the households

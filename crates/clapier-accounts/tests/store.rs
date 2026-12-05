@@ -66,6 +66,47 @@ async fn a_rabbit_is_seen_by_its_household_only() {
 }
 
 #[tokio::test]
+async fn services_survive_a_restart_and_go_with_their_rabbit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = "0019db000001";
+    {
+        let store = Store::open(dir.path()).await.unwrap();
+        let mut d = store.write().await.unwrap();
+        let (lea, _, h1, _) = two_households(&mut d).await;
+        // nobody's rabbit has no services
+        assert_eq!(
+            d.set_service(mac, "clock", true, "{}").await.unwrap_err(),
+            "unknown_rabbit".into()
+        );
+        d.claim(mac, &h1, Some(&lea)).await.unwrap();
+        d.set_service(mac, "clock", true, "{}").await.unwrap();
+        d.set_service(mac, "sleep", false, r#"{"days":[]}"#)
+            .await
+            .unwrap();
+        d.set_clock(mac, "Europe/Paris", "fr").await.unwrap();
+        d.service_ran(mac, "clock", 1_800_000_000).await.unwrap();
+        // set again: on, its last run kept
+        d.set_service(mac, "clock", false, "{}").await.unwrap();
+        d.commit().await.unwrap();
+        store.close().await;
+    }
+    let store = Store::open(dir.path()).await.unwrap();
+    let mut d = store.write().await.unwrap();
+    let rows = d.services_of(mac).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "clock");
+    assert!(!rows[0].enabled);
+    assert_eq!(rows[0].last_run, Some(1_800_000_000));
+    assert_eq!(d.all_services().await.unwrap().len(), 2);
+    assert_eq!(d.clock_of(mac).await.unwrap().unwrap().tz, "Europe/Paris");
+    assert!(d.set_clock(mac, "Europe/Paris", "de").await.is_err());
+    // let go: its services and clock with it
+    d.release(mac).await.unwrap();
+    assert!(d.services_of(mac).await.unwrap().is_empty());
+    assert!(d.all_clocks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_rabbit_let_go_loses_its_key() {
     for (store, _dir) in both().await {
         let mut d = store.write().await.unwrap();
@@ -368,6 +409,15 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
             store.maintain().await.is_ok(),
             "the maintenance table is there"
         );
+        let mut d = store.read().await.unwrap();
+        assert!(
+            d.all_services().await.unwrap().is_empty(),
+            "the services' table is there"
+        );
+        drop(d);
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("k").await, Ok(1), "the signing tables are there");
+        d.commit().await.unwrap();
         store.close().await;
     }
 }
@@ -395,6 +445,51 @@ async fn the_vacuum_step_survives_an_interruption() {
     let h = store.health().await.unwrap();
     let last = MIGRATOR.iter().map(|m| m.version).max().unwrap();
     assert_eq!((h.schema, h.auto_vacuum), (last, 2));
+}
+
+#[tokio::test]
+async fn the_signing_sequence_rises_and_the_set_is_replaced_whole() {
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("key a").await, Ok(1));
+        assert_eq!(d.next_seq("key a").await, Ok(2));
+        assert_eq!(d.next_seq("key b").await, Ok(1), "one sequence per key");
+        assert_eq!(d.signature_of("key a", "LPRG", "body").await, Ok(None));
+        let set = vec![
+            ("LPRG".to_string(), "body".to_string(), vec![7; 64]),
+            ("LFWR".to_string(), "image".to_string(), vec![8; 64]),
+        ];
+        d.replace_signed("key a", 2, &set).await.unwrap();
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body").await,
+            Ok(Some((2, vec![7; 64])))
+        );
+        assert_eq!(
+            d.signature_of("key a", "LFWR", "body").await,
+            Ok(None),
+            "a program's is not an image's"
+        );
+        assert_eq!(
+            d.signed_set("key a").await.unwrap(),
+            [
+                ("LFWR".to_string(), "image".to_string()),
+                ("LPRG".to_string(), "body".to_string())
+            ]
+        );
+        // a new set, at a new seq: what left it is gone
+        d.replace_signed("key a", 3, &set[..1]).await.unwrap();
+        assert_eq!(d.signature_of("key a", "LFWR", "image").await, Ok(None));
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            3
+        );
+        assert!(d.signed_set("key b").await.unwrap().is_empty());
+        d.commit().await.unwrap();
+    }
 }
 
 /// Many accounts, each with something to weigh, then all deleted.

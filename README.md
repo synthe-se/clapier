@@ -114,6 +114,7 @@ it, the journal: what the rabbits asked the burrow for, newest first.
 | **Sound** | Every MP3 of the burrow, a volume in percent, and an MP3 dropped from the browser (4 MB at most). |
 | **Firmware** | Drop a `.sim`, have the rabbit check it, flash it. |
 | **Wake a rabbit** | At `/wake`: lapin into a new rabbit from a phone, then your Wi-Fi and this burrow's address, step by step; at the end it is yours. |
+| **What it does by itself** | It sleeps at night (each weekday its hours: lights off, ears down, silent), shows the weather on its belly (sun, clouds, fog, rain, snow, storm), says the hour, says what you type. Put to sleep or woken by hand, each service tried on the spot. |
 | **Ear pairing** | Two rabbits paired: move one's ears by hand, the other's go to the same place (each counted from its own "up"), with a live hint on both tiles. Two of a household, or one each with a friendly household (`/friends`: a code used once, accept, decline, block). A voice recorded in the browser, or a sound of the library, sent to the partner (the voice needs LAME on the server). See [docs/partners.md](docs/partners.md). |
 | **Let it go** | An owner gives a rabbit up: its name and settings go, it keeps working, and whoever has it at hand can make it theirs. |
 
@@ -240,6 +241,55 @@ the web app sends the same verbs through clapier's gate.
 The rabbit also answers on its own: `http://<rabbit>/status` is its
 state, line by line.
 
+## What a rabbit does by itself
+
+Each rabbit's tile has a section of services, each on or off, with a
+sentence of what it does and a way to try it now. Its hours are counted
+in its own time zone; asleep, it hears nothing from its services. How it
+works, what is kept and what is proven: [docs/services.md](docs/services.md).
+
+- **Sleep at night**: an hour it wakes and an hour it sleeps, per
+  weekday; asleep, its lights go off, its ears down, it is silent.
+- **The weather on its belly**: a place found by name, its sky in one of
+  six patterns, from [Open-Meteo](https://open-meteo.com/) (no key; free
+  for non-commercial use; `--weather-url off` turns it off).
+- **The talking clock** and **make it say**, with a voice on the server
+  itself (below): the hour after its own chime, a sentence typed.
+
+### A voice, on the server itself (optional)
+
+The voice is [Piper](https://github.com/OHF-Voice/piper1-gpl)
+(`piper-tts` 1.9.0, **GPL-3.0-or-later**), which clapier **runs as a
+separate program and never links**: it writes the sentence on Piper's
+input and reads the WAV back, then [LAME](https://lame.sourceforge.io/)
+(LGPL, also a separate program) makes it the MP3 the rabbit likes (mono,
+32 kHz, constant 48 kbit/s). Neither is in clapier's archive: the one
+running it installs them, with their licences.
+
+```console
+$ python3 -m venv /opt/piper && /opt/piper/bin/pip install piper-tts==1.9.0
+$ cd /opt/piper && mkdir voices && cd voices
+$ base=https://huggingface.co/rhasspy/piper-voices/resolve/main
+$ for v in fr/fr_FR/siwis/medium/fr_FR-siwis-medium en/en_GB/cori/medium/en_GB-cori-medium; do
+    curl -fLO "$base/$v.onnx" && curl -fLO "$base/$v.onnx.json"; done
+$ ./clapier … --piper /opt/piper/bin/piper-tts --voices /opt/piper/voices   # lame on the PATH, or --lame
+```
+
+Without them, nothing that needs a voice is offered. Each medium voice
+is 60 MB; Piper and its runtime about 65 MB, plus Python.
+
+**What it costs the machine, measured** (2026-12-05, `fr_FR-siwis-medium`,
+on an Apple M1 Max; a modest x86_64 core is slower, perhaps two to three
+times): Piper starts in 0.5 s; an hour said takes 1.25 s and 175 MB at
+most, 174 characters 2.7 s and 303 MB, and nothing once said: what is
+said is kept, and every rabbit is served the same file. Bounded by
+design: one sentence at a time and eight waiting at most, at the lowest
+CPU priority (`nice -n 19`), 45 seconds at most; the next hour made ahead
+from ten to the hour (no burst at :00, however many rabbits); typed
+sentences 200 characters at most, twenty an hour per household. No Piper
+stays resident between sentences (it would keep 310 MB). A systemd unit
+may add `CPUQuota=50%` for clapier and its voice together.
+
 ## The burrow's files
 
 ```
@@ -250,6 +300,8 @@ overlay/households/<id>/vl/   a household's sounds and images, for its rabbits o
 overlay/rabbits/<mac>/vl/     one rabbit's own: its bc.jsp, its choreographies
 overlay/rabbits/<mac>/name    what you called it
 overlay/rabbits/<mac>/ears-up where its ears stand when they are up
+overlay/common/vl/.voice/     what the voice said for everyone (the hours), kept 40 days
+overlay/households/<id>/vl/.voice/  what was typed for a household's rabbits, kept a day
 overlay/state/clapier.db      accounts, households, sessions, the audit trail (SQLite, private)
 ```
 
@@ -336,3 +388,22 @@ showed the way.
 
 MIT. Fonts: Cal Sans and Borel (OFL 1.1, in `web/src/fonts`), Fraunces
 (OFL 1.1).
+
+### Credits for the services
+
+- **Weather data by [Open-Meteo.com](https://open-meteo.com/)**, CC BY 4.0;
+  places from [GeoNames](https://www.geonames.org/), CC BY 4.0.
+- **The French voice**, Piper's `fr_FR-siwis-medium`: trained on [The
+  SIWIS French Speech Synthesis Database](https://datashare.ed.ac.uk/handle/10283/2353)
+  (J. Yamagishi, P.-E. Honnet, P. Garner, A. Lazaridis; University of
+  Edinburgh, CSTR), CC BY 4.0 as its model card says, fine-tuned from a
+  voice of Cori Samuel (below).
+- **The English voice**, Piper's `en_GB-cori-medium`: trained on the
+  [Hi-Fi Multi-Speaker English TTS Dataset](https://www.openslr.org/109/)
+  (NVIDIA; E. Bakhturina, V. Lavrukhin, B. Ginsburg, Y. Zhang), read by
+  Cori Samuel for LibriVox, CC BY 4.0.
+- [Piper](https://github.com/OHF-Voice/piper1-gpl) (GPL-3.0-or-later) and
+  [LAME](https://lame.sourceforge.io/) (LGPL) are run beside clapier, not
+  part of it.
+
+The web app credits each voice and the weather where they are used.

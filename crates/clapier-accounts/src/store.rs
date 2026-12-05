@@ -39,6 +39,9 @@ use sqlx::sqlite::{
 };
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+mod services;
+pub use services::{Clock, ServiceRow};
+
 use crate::audit::Entry;
 use crate::{
     Account, Email, Household, Id, Invitation, Membership, Ownership, PasskeyEntry, Purpose,
@@ -956,6 +959,23 @@ impl Db {
         Ok(r.rows_affected() == 1)
     }
 
+    /// Whether `typed` is one of `account`'s recovery codes: a look, for
+    /// the door to refuse a wrong code without taking the write lock.
+    pub async fn has_recovery_code(&mut self, account: &Id, typed: &str) -> Result<bool, Fail> {
+        let (id, digest) = (
+            account.as_str(),
+            secret::digest(&secret::normalize_code(typed)),
+        );
+        let found = sqlx::query_scalar!(
+            "SELECT 1 FROM recovery_codes WHERE account = ?1 AND digest = ?2",
+            id,
+            digest
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(found.is_some())
+    }
+
     // ── passkeys ──
 
     pub async fn add_passkey(&mut self, account: &Id, entry: &PasskeyEntry) -> Result<(), Fail> {
@@ -1675,7 +1695,22 @@ impl Db {
     /// Uses a link: it is gone whether it was still good or not.
     pub async fn take_token(&mut self, token: &str) -> Result<Option<Token>, Fail> {
         let digest = secret::digest(token);
-        let t = sqlx::query!(
+        let t = self.find_token(&digest).await?;
+        sqlx::query!("DELETE FROM tokens WHERE digest = ?1", digest)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(t.filter(|t| t.expires > now()))
+    }
+
+    /// Whether a link was issued and not used yet, expired or not: what
+    /// [`Db::take_token`] would remove. A look, for the doors to refuse a
+    /// link nobody was sent without taking the write lock.
+    pub async fn token_known(&mut self, token: &str) -> Result<bool, Fail> {
+        Ok(self.find_token(&secret::digest(token)).await?.is_some())
+    }
+
+    async fn find_token(&mut self, digest: &str) -> Result<Option<Token>, Fail> {
+        Ok(sqlx::query!(
             r#"SELECT digest AS "digest!", account, purpose, address, expires FROM tokens WHERE digest = ?1"#,
             digest
         )
@@ -1692,11 +1727,7 @@ impl Db {
                 Purpose::Recover
             },
             expires: unix(r.expires),
-        });
-        sqlx::query!("DELETE FROM tokens WHERE digest = ?1", digest)
-            .execute(&mut *self.tx)
-            .await?;
-        Ok(t.filter(|t| t.expires > now()))
+        }))
     }
 
     // ── leaving ──
@@ -1786,6 +1817,79 @@ impl Db {
         sqlx::query!("DELETE FROM audit WHERE at < ?1", horizon)
             .execute(&mut *self.tx)
             .await?;
+        Ok(())
+    }
+
+    // ── signing (migrations/0005_signing.sql) ──
+
+    /// The seq and signature a body has in `key`'s signed set, under `mark`.
+    pub async fn signature_of(
+        &mut self,
+        key: &str,
+        mark: &str,
+        body: &str,
+    ) -> Result<Option<(u32, Vec<u8>)>, Fail> {
+        Ok(sqlx::query!(
+            "SELECT seq, signature FROM signed WHERE key = ?1 AND mark = ?2 AND body = ?3",
+            key,
+            mark,
+            body
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| (u32::try_from(r.seq).unwrap_or(u32::MAX), r.signature)))
+    }
+
+    /// `key`'s signed set: (mark, body digest) pairs, sorted.
+    pub async fn signed_set(&mut self, key: &str) -> Result<Vec<(String, String)>, Fail> {
+        Ok(sqlx::query!(
+            "SELECT mark, body FROM signed WHERE key = ?1 ORDER BY mark, body",
+            key
+        )
+        .fetch_all(&mut *self.tx)
+        .await?
+        .into_iter()
+        .map(|r| (r.mark, r.body))
+        .collect())
+    }
+
+    /// Takes the next seq of `key`'s sequence: 1 for a key never used.
+    /// Refused once the sequence is spent (2^32 - 1 sets).
+    pub async fn next_seq(&mut self, key: &str) -> Result<u32, Fail> {
+        let last = sqlx::query_scalar!(
+            "INSERT INTO signing_seq (key, last) VALUES (?1, 1) ON CONFLICT (key) DO UPDATE SET last = last + 1 RETURNING last",
+            key
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        u32::try_from(last).map_err(|_| Fail::Refused("seq_spent"))
+    }
+
+    /// Replaces `key`'s signed set: (mark, body digest, signature), all at
+    /// `seq`.
+    pub async fn replace_signed(
+        &mut self,
+        key: &str,
+        seq: u32,
+        set: &[(String, String, Vec<u8>)],
+    ) -> Result<(), Fail> {
+        let (seq, at) = (i64::from(seq), sql(now()));
+        sqlx::query!("DELETE FROM signed WHERE key = ?1", key)
+            .execute(&mut *self.tx)
+            .await?;
+        for (mark, body, signature) in set {
+            sqlx::query!(
+                "INSERT INTO signed (key, mark, body, seq, signature, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                key,
+                mark,
+                body,
+                seq,
+                signature,
+                at
+            )
+            .execute(&mut *self.tx)
+            .await?;
+        }
         Ok(())
     }
 

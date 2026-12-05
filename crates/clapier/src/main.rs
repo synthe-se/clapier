@@ -67,9 +67,9 @@ struct Args {
     max_lines: usize,
 
     /// Also offer the rabbits' line over TLS on this address (TLS 1.3,
-    /// a raw public key the rabbits pin; docs/line.md). Off by default
-    /// until the firmware speaks it
-    #[arg(long)]
+    /// a raw public key the rabbits pin; docs/line.md). Alone, on
+    /// 0.0.0.0:4434, the port every rabbit that holds a pin calls
+    #[arg(long, num_args = 0..=1, default_missing_value = "0.0.0.0:4434")]
     line_tls: Option<SocketAddr>,
 
     /// Where accounts, households and the audit trail are kept (private
@@ -146,8 +146,28 @@ struct Args {
     #[arg(long)]
     db_status: bool,
 
-    /// LAME's command, which makes a voice message for a paired rabbit the
-    /// MP3 it plays; without it, partners send library sounds only
+    /// Where the weather comes from: Open-Meteo's forecast API (no key,
+    /// free for non-commercial use, data CC BY 4.0), or `off`
+    #[arg(long, env = "CLAPIER_WEATHER_URL", default_value = clapier::services::weather::FORECAST)]
+    weather_url: String,
+
+    /// Where places are found by name: Open-Meteo's geocoding API
+    #[arg(long, env = "CLAPIER_GEOCODING_URL", default_value = clapier::services::weather::GEOCODING)]
+    geocoding_url: String,
+
+    /// Piper's command (piper-tts, or a built piper_exe): with --voices
+    /// and lame, rabbits speak (the hour, the weather, what is typed)
+    #[arg(long, env = "CLAPIER_PIPER")]
+    piper: Option<PathBuf>,
+
+    /// A folder with one Piper voice per language (fr*.onnx, en*.onnx,
+    /// each with its .onnx.json)
+    #[arg(long, env = "CLAPIER_VOICES")]
+    voices: Option<PathBuf>,
+
+    /// LAME's command, which makes what the voice says, and a voice message
+    /// for a paired rabbit, an MP3 the rabbit plays (mono, 32 kHz, constant
+    /// bitrate); without it, no voice, and partners send library sounds only
     #[arg(long, env = "CLAPIER_LAME", default_value = "lame")]
     lame: PathBuf,
 }
@@ -383,6 +403,16 @@ async fn main() -> Result<()> {
             max_lines: args.max_lines,
             ..clapier_line::Config::default()
         },
+        claim_token_ttl: clapier::claim_token::TOKEN_TTL,
+        services: clapier::services::Config {
+            forecast: (args.weather_url != "off").then(|| args.weather_url.clone()),
+            geocoding: args.geocoding_url.clone(),
+            voice: clapier::services::voice::Config {
+                piper: args.piper.clone(),
+                voices: args.voices.clone(),
+                lame: args.lame.clone(),
+            },
+        },
         lame: Some(args.lame.clone()),
     })
     .await?;
@@ -430,7 +460,17 @@ async fn main() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     });
-    if args.pulse_port != 0 {
+    // what rabbits do by themselves: their hours, the weather, the voice
+    tokio::spawn(clapier::services::schedule::run(app.clone()));
+    if args.hosted {
+        // The LAN's log channel is a broadcast nobody authenticates: on
+        // the internet, anyone could send a pulse naming any MAC, or a
+        // press. A hosted clapier hears its rabbits over their lines only.
+        info!(
+            "hosted: the log channel (udp {}) is not opened",
+            args.pulse_port
+        );
+    } else if args.pulse_port != 0 {
         tokio::spawn(clapier::listen_pulses(app.clone(), args.pulse_port));
     }
     if args.poll_secs != 0 {
@@ -450,7 +490,14 @@ async fn main() -> Result<()> {
             "the line over TLS on {addr}, pin {}",
             app.line.keys.line.pin()
         );
-        let tls_router = router.clone();
+        if addr.port() != clapier::line_tls::PORT {
+            warn!(
+                "rabbits call the line over TLS on port {}: forward it to {addr}",
+                clapier::line_tls::PORT
+            );
+        }
+        // rabbits only on that port: no web app, no API
+        let tls_router = clapier::rabbit_router(app.clone());
         tokio::spawn(async move {
             if let Err(e) = clapier::line_tls::serve(listener, tls_router).await {
                 warn!("the line over TLS stopped: {e}");
@@ -479,16 +526,18 @@ async fn main() -> Result<()> {
         ),
         (None, None) => unreachable!("rejected above"),
     }
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        // the rabbits are asked to call back spread over a minute
-        hub.bye_all("clapier is restarting").await;
-    })
-    .await?;
+    // every connection under the port's limits (conns.rs), until asked to stop
+    tokio::select! {
+        _ = clapier::conns::serve(
+            listener,
+            router,
+            clapier::conns::Gate::new(clapier::conns::Limits::PLAIN),
+            None,
+        ) => {}
+        _ = shutdown_signal() => {}
+    }
+    // the rabbits are asked to call back spread over a minute
+    hub.bye_all("clapier is restarting").await;
     // the planner's statistics kept, the log folded in and emptied
     app.store.close().await;
     info!("clapier shut down");

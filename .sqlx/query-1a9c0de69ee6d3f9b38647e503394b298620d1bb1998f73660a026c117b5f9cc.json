@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE services SET last_run = ?3 WHERE mac = ?1 AND kind = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "1a9c0de69ee6d3f9b38647e503394b298620d1bb1998f73660a026c117b5f9cc"
+}

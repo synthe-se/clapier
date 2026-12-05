@@ -26,6 +26,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true
+jiff.workspace = true
 percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,6 +39,7 @@ webauthn-rs.workspace = true
 webauthn-rs-proto.workspace = true
 
 [dev-dependencies]
+jiff.workspace = true
 # the tests' software authenticator: a P-256 key that signs like a passkey
 p256 = { version = "0.14", features = ["ecdsa"] }
 sha2 = "0.11"
