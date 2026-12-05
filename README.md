@@ -207,8 +207,11 @@ at once; a hosted clapier (`--hosted`) gives keys only after a claim.
 A rabbit on an older garenne is reached exactly as before, on its
 network.
 
-The line proves who is calling; it hides nothing: the rabbit cannot do
-TLS. [What that means](docs/line.md#keys-what-is-proved-and-what-is-not).
+The line proves who is calling. On a rabbit running lapin 0.2 that was
+given its server's pin (the "Wake a rabbit" page hands it over), the
+line also runs inside TLS 1.3, on port 4434, and never falls back to
+plain; on older firmwares, and on a rabbit given no pin, it is plain and
+hides nothing. [What that means](docs/line.md#keys-what-is-proved-and-what-is-not).
 
 A rabbit takes its brain from clapier at every start: a new clapier
 brings every rabbit its new garenne by itself. `just deploy <mac>` pins
