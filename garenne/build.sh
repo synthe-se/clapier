@@ -68,8 +68,13 @@ case "$MODE" in
     out="$(in_toolchain "timeout 8 $METAL/compiler/mtl_simu/mtl_simu --mac 0123456789ab \
       --logs init,vm --source /work/garenne/build/garenne-tests.mtl; true" \
       | perl -pe 's/\e\[[0-9;]*[A-Za-z]|\e\[[su]|\r//g')"
-    echo "$out" | grep -E 'FAIL|got|want|TESTS' || true
-    if echo "$out" | grep -q 'fail=0' && ! echo "$out" | grep -q 'FAIL'; then
+    # A failed test prints "FAIL <name>"; the compiler's listing has
+    # names with FAIL inside them (DNS_SERVFAIL), never at a line's start.
+    # Here-strings, not pipes: grep -q leaves at its first match, and the
+    # echo writing a long output into it would die of SIGPIPE, which
+    # pipefail takes for a failure.
+    grep -E '(^|\] )(FAIL |  got |  want |TESTS )' <<<"$out" || true
+    if grep -q 'fail=0' <<<"$out" && ! grep -qE '(^|\] )FAIL ' <<<"$out"; then
       echo "test suite green"
     else
       echo "test suite RED" >&2
