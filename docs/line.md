@@ -270,7 +270,7 @@ fetches it again at every start.
 
 Every `bc.jsp` is served with its signature (below).
 
-## TLS for the line (prepared; the firmware's natives come with lapin 0.2)
+## TLS for the line (lapin 0.2)
 
 **What rustls offers** (0.23.46, the latest release; read on docs.rs,
 not from memory): TLS 1.3 alone (`with_protocol_versions(&[&TLS13])`),
@@ -299,18 +299,73 @@ at most.
   rabbit cannot follow a WebPKI chain nor a key that renews every 90
   days; it pins one key that does not change.
 
+**The pin, exactly** (`keys.rs`, `P256::pin`): SHA-256 of the line
+key's DER SubjectPublicKeyInfo (91 bytes: the P-256 prefix, then the
+uncompressed point), in 64 hex digits; what `openssl pkey -pubout
+-outform DER | openssl dgst -sha256` gives of `line.pk8`. It is the key
+the listener presents, bare (RFC 7250), so the first entry of its
+Certificate message is that SPKI: what lapin hashes. `/api/wake`'s
+`trust.line_pin` is that pin, and the wake page hands it to lapin 0.2
+as the setup form's `x`. `crates/clapier/tests/pin.rs` checks it
+against the SPKI rustls itself derives from the private key.
+
+**What the listener speaks, against lapin's client** (nabgcc's
+`docs/lapin-natives.md`, "The protocol the server must speak"): TLS 1.3
+alone; `TLS_AES_128_GCM_SHA256` (lapin offers it first, then its two CCM
+suites, which rustls does not have); secp256r1 alone, which lapin's
+first ClientHello carries, so no HelloRetryRequest; the server's
+signature `ecdsa_secp256r1_sha256`; the raw public key, which lapin
+offers first in `server_certificate_type`; no session tickets (lapin
+offers no PSK mode, and each ticket would be a record it deciphers for
+nothing). `tests/pin.rs` holds a rustls client set as lapin is (those
+suites, group and scheme only, the raw key alone, SNI, a pin check on
+the first Certificate entry) and checks what it negotiates. Not tested
+from Rust: the CCM suites, X.509 offered second, `record_size_limit`
+(rustls ignores it and sends records of at most 16 KB, which lapin
+takes), and lapin's own client, which runs in nabgcc's emulator.
+
+**How garenne learns the port (proposed for the garenne side): it does
+not; it is 4433.** The setup page's server field is the boot's `bc.jsp`
+address and holds one port; lapin's keys card holds the pin and the
+program key and nothing else; anything learned over plain HTTP (the
+WELCOME, a header) can be removed on the path, which would keep the
+rabbit on the plain line. The port needs no proof (the pin proves the
+server, whatever the port), but a fixed one leaves nothing to remove:
+
+1. A rabbit that holds a pin (`tlsStart` gives a slot, not -2) calls
+   the line over TLS at its server's host (the settings' server, as
+   resolved for the plain line), port **4433**, `/vl/line` as before.
+2. If TCP to 4433 does not connect (refused, or no answer within the
+   dial's time) and the rabbit has never completed a handshake with
+   this server, it calls the plain line as today: a clapier at home
+   without `--line-tls`. Once a handshake completes (state 2), garenne
+   notes it beside its key (its slot at 0xE00, tied to the server's
+   mark) and never calls in plain again; a handshake that fails once
+   TCP is up (a wrong pin, -42; an impostor, -51; a downgrade, -70; any
+   alert) is never a reason to call in plain: it backs off and tries TLS
+   again. Before that first handshake, whoever blocks 4433 keeps the
+   rabbit on the plain line, where on lapin 0.2 every frame is tagged
+   anyway ("Every frame, on lapin 0.2"): TLS adds secrecy there.
+3. clapier: `--line-tls 0.0.0.0:4433`; hosted, TCP 4433 is opened to
+   the internet straight to clapier (not through Caddy), or forwarded
+   to whatever port clapier listens on. `trust.line_tls_port` says the
+   port clapier listens on, for the page and the one running it.
+
 **Keys** (implemented, `crates/clapier/src/keys.rs`): made at the first
 start, kept as PKCS#8 in `state/keys/line.pk8` and
 `state/keys/bytecode.pk8`, mode 600, beside the accounts' state (back
 them up with it; losing the line key strands every pinned rabbit until
 it is set up again).
 
-**Handing them to the rabbit**: `/api/wake` (the setup page's data) now
-carries `trust`: `line_pin` (64 hex), `line_tls_port` (when the
-listener runs) and `bytecode_key` (the uncompressed P-256 point, 130
-hex). The page's step 5, which sends the Wi-Fi and the server, would
-send these too, for lapin's setup page to keep in the settings sector.
-The setup page's fields are the firmware's to define.
+**Handing them to the rabbit** (implemented): `/api/wake` (the setup
+page's data) carries `trust`: `line_pin` (64 hex), `line_tls_port`
+(when the listener runs) and `bytecode_key`, the program key (the
+uncompressed P-256 point, 130 hex). The wake page carries them from home
+with lapin's image and, to a lapin of 0.2 or later, its step 5 sends
+them with the Wi-Fi and the server: `x` the pin and `y` the program
+key, the fields of lapin 0.2's keys card (nabgcc's `lapin/boot.patch`),
+which `keysSet` keeps in the settings sector. Without them a rabbit
+takes any program, as before.
 
 **Signed programs and images** (implemented, `crates/clapier/src/signing.rs`),
 as lapin 0.2 checks them (nabgcc's `docs/lapin-natives.md`):
@@ -361,34 +416,23 @@ firmware image, so one is never taken for the other.
   (names, sizes, times); what gets signed is found by looking at the
   operator's places, never chosen by a request, and no request writes.
 
-**What the server expects from the natives** (lapin 0.2):
-
-- a TLS 1.3 client: `TLS_AES_128_GCM_SHA256`, `secp256r1`, the server's
-  raw public key checked against a pin (SHA-256 of its SPKI) the
-  bytecode passes in, no certificates, no session resumption needed;
-  over garenne's own TCP (the native takes and gives TLS records, or
-  owns the socket: the ABI is lapin's to say);
-- HMAC-SHA256 (`key`, `msg` → 32 bytes): then every frame of the line
-  can be tagged, inside TLS or not;
-- the check of every program and image against the program key the
-  setup page kept (lapin 0.2 does it in `bytecode` and `flashFirmware`).
+**The natives** (lapin 0.2, opcodes 152 to 163): their contract is
+nabgcc's `docs/lapin-natives.md`. clapier's Metal compiler knows them
+(`vendor/metal`, as nabgcc's `lapin/natives.patch`), and its simulator
+runs `hmacSha256`, `sha256` and `cteq` for real and the TLS natives as a
+stand-in over plaintext records (`vendor/metal/compiler/mtl_simu/lapin.c`),
+for garenne's suite.
 
 Inside TLS the frames stay the same: the line's own keys still say
 which rabbit is calling; TLS adds secrecy and integrity against the
 path, the signature keeps the path from replacing the brain.
 
-## What lapin could add (proposed, not depended on)
+## What lapin added, and what it keeps clear
 
-- **A native HMAC-SHA256** (`hmacSha256 key msg` → 32 bytes). lapin
-  already carries SHA-256 for WPA3: the native would cost microseconds
-  where bytecode costs 133 ms a block, and every frame could be tagged
-  without a pause in the sound. The frame format already has room: the
-  flag is per frame, the policy (which frames must be tagged) is the
-  receiver's, and a garenne that finds the native can tag everything.
-- **A signed `bc.jsp`.** lapin also carries P-256: the boot bytecode
-  could refuse a bytecode not signed by its server's key (ECDSA, the
-  public key kept beside the server's address in the settings). That,
-  not the line, is what would stand against an attacker on the path.
+- **A native HMAC-SHA256**, and SHA-256 and `cteq` (lapin 0.2): every
+  frame is tagged ("Every frame, on lapin 0.2").
+- **Signed programs and images** (lapin 0.2): above, "Signed programs
+  and images".
 - **A reserved slot.** garenne keeps its key at 0xE00 in the settings
   sector, clear of Violet's 226 bytes, lapin's identity card (0xF00)
   and its last word; lapin should not use it.
