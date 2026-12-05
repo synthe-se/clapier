@@ -1433,7 +1433,7 @@ const UPLOAD_TIME: Duration = Duration::from_secs(120);
 /// An upload's bytes, `limit` at most (`None` beyond), read in its turn
 /// (its household's, then one of the four); the turn is held until what
 /// was read is kept.
-async fn read_upload(
+pub(crate) async fn read_upload(
     household: &Id,
     body: Body,
     limit: usize,

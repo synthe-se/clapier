@@ -375,8 +375,12 @@ pub async fn follow(app: Arc<AppState>) {
                 } else {
                     info!("🐰 {mac}: {text}");
                 }
-                // ears a hand moved: perhaps a partner to follow them
-                if let Some(pose) = text.strip_prefix("ears ") {
+                // ears a hand moved: perhaps a partner to follow them. Said
+                // on a keyed line only: on an open one anyone may say it in
+                // the rabbit's name, and would move its partner's ears
+                if let Some(pose) = text.strip_prefix("ears ")
+                    && app.line.hub.line(&mac).is_some_and(|l| l.keyed)
+                {
                     crate::partners::heard(&app, &mac, pose).await;
                 }
                 // A press said as an event proves nothing: anyone may hold

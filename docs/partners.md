@@ -58,9 +58,12 @@ On `ears A B` from rabbit X (`partners::heard`):
    the echo guard; within a second of the report (measured in the tests:
    well under).
 
-At home, a rabbit holding its line is heard on its line only (it is keyed;
-the broadcast is not); one without its line is heard on the log channel,
-by its address in the fleet register, and reached on its control port.
+A line is heard **only when keyed**: on an open line anyone may call in a
+rabbit's name (docs/line.md) and say its ears were moved, and would move
+its partner's; what an open line says of ears goes nowhere. At home, a
+rabbit holding its line is heard on its line only (the broadcast is not
+keyed); one without its line is heard on the log channel, by its address
+in the fleet register, and reached on its control port.
 
 The live hint: the burrow keeps, in memory, the last move each rabbit's
 hand made and what became of it (followed, away, silent, echo); the web
@@ -101,8 +104,11 @@ library), through the person's rabbit `mac`, to its partner:
 - **The voice.** The browser records (`MediaRecorder`), or takes a
   recording the person picks (a phone's voice memo), decodes and resamples
   it with Web Audio (no library) to 16-bit PCM, mono, 32 kHz, the first 20
-  seconds, and sends a WAV. The burrow checks it (that shape, 20 s at
-  most, 1.3 MB) and makes it the MP3 a rabbit plays with **LAME, run as a
+  seconds, and sends a WAV. The burrow reads it in its household's upload
+  turn (one at a time a household, four on the whole clapier, as a sound
+  or an image: docs/accounts.md), after it knows the message may go (a
+  partner, awake, the sender within their count), checks it (that shape,
+  20 s at most, 1.3 MB) and makes it the MP3 a rabbit plays with **LAME, run as a
   separate program** (LGPL, never linked), exactly as the services' voice
   does: `lame --quiet -t -m m --resample 32 --cbr -b 48`, at the lowest
   priority (`nice -n 19`), one at a time, killed after 30 s, its output

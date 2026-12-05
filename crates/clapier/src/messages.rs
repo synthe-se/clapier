@@ -232,12 +232,13 @@ impl Encoder {
     }
 }
 
-/// The person's rabbit `mac`, and its partner: whom a message goes to.
-async fn partner_through(app: &AppState, me: &Signed, mac: &str) -> Result<String, ApiError> {
+/// The person's rabbit `mac`, and its partner: whom a message goes to;
+/// with the household the rabbit is of.
+async fn partner_through(app: &AppState, me: &Signed, mac: &str) -> Result<(Id, String), ApiError> {
     if !mac_ok(mac) {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown_rabbit"));
     }
-    me.rabbit(app, mac).await?;
+    let household = me.rabbit(app, mac).await?.household;
     app.limits
         .take(&format!("message:{}", me.account.id), SEND)
         .map_err(too_many)?;
@@ -252,7 +253,7 @@ async fn partner_through(app: &AppState, me: &Signed, mac: &str) -> Result<Strin
     if !crate::partners::reachable(app, &partner) {
         return Err(ApiError::new(StatusCode::CONFLICT, "rabbit_away"));
     }
-    Ok(partner)
+    Ok((household, partner))
 }
 
 /// Keeps `mp3` in the partner's folder and has it play it.
@@ -319,21 +320,45 @@ async fn prune(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A voice refused before it is read: what is left of it is read and
+/// dropped as it comes, kept nowhere, so that the refusal reaches a
+/// browser still sending it (a connection closed under an upload reads
+/// there as a network failure, not as the reason).
+async fn refused(body: axum::body::Body, refusal: ApiError) -> ApiError {
+    use http_body_util::BodyExt;
+    let mut body = http_body_util::Limited::new(body, WAV_MAX);
+    let dropped = async { while let Some(Ok(_)) = body.frame().await {} };
+    let _ = tokio::time::timeout(Duration::from_secs(10), dropped).await;
+    refusal
+}
+
 /// `PUT /api/rabbits/{mac}/message`: a voice (a WAV, as above) to the
-/// partner of the person's rabbit `mac`.
+/// partner of the person's rabbit `mac`. Read in its household's upload
+/// turn, as a sound or an image is (`read_upload`): what is refused is
+/// refused before a byte of it is kept, and never many are read at once.
 async fn api_voice(
     State(app): State<Arc<AppState>>,
     me: Signed,
     Path(mac): Path<String>,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Result<StatusCode, ApiError> {
-    if !app.messages.ready() {
-        return Err(ApiError::new(StatusCode::CONFLICT, "no_encoder"));
-    }
-    let Some(overlay) = app.tree.overlay.clone() else {
-        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+    let asked = async {
+        if !app.messages.ready() {
+            return Err(ApiError::new(StatusCode::CONFLICT, "no_encoder"));
+        }
+        let Some(overlay) = app.tree.overlay.clone() else {
+            return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+        };
+        let (household, partner) = partner_through(&app, &me, &mac).await?;
+        Ok((overlay, household, partner))
     };
-    let partner = partner_through(&app, &me, &mac).await?;
+    let (overlay, household, partner) = match asked.await {
+        Ok(asked) => asked,
+        Err(refusal) => return Err(refused(body, refusal).await),
+    };
+    let (_turn, body) = crate::read_upload(&household, body, WAV_MAX).await?;
+    let body =
+        body.ok_or_else(|| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "message_length"))?;
     pcm_of_wav(&body).map_err(|c| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, c))?;
     let work = inbox(&overlay, &partner);
     tokio::fs::create_dir_all(&work)
@@ -390,7 +415,7 @@ async fn api_sound(
     if !meta.is_file() || meta.len() > SOUND_MAX {
         return Err(unknown());
     }
-    let partner = partner_through(&app, &me, &mac).await?;
+    let (_, partner) = partner_through(&app, &me, &mac).await?;
     let mp3 = tokio::fs::read(&file).await.map_err(|_| unknown())?;
     deliver(&app, &me, &mac, &partner, mp3).await
 }

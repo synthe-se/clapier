@@ -335,6 +335,38 @@ async fn at_home_a_rabbit_without_its_line_is_ordered_through_its_control_port()
     }
 }
 
+/// Garen is away. Someone calls in its name, without its key, and says
+/// its ears were moved: an open line is anyone's, and moves no partner.
+#[tokio::test]
+async fn ears_said_on_an_open_line_move_no_partner() {
+    let h = home().await;
+    let (b, lea) = (&h.b, &h.lea);
+    let a = lea
+        .call(
+            b,
+            "POST",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": NOISETTE }),
+        )
+        .await;
+    assert_eq!(a.status, 204, "{}", a.text());
+    let mut noisette = Rabbit::call(b, NOISETTE).await;
+    let mut stranger = common::rabbit::Rabbit::call(b.addr, "/vl/line", GAREN, None, None)
+        .await
+        .unwrap();
+    common::rabbit::until("the stranger's open line", || {
+        b.app.line.hub.line(GAREN).is_some_and(|l| !l.keyed)
+    })
+    .await;
+    stranger.send(Kind::Event, 0, b"ears 6 2", false).await;
+    assert_eq!(noisette.order(Duration::from_millis(400)).await, None);
+    // the rabbit itself, with its key, is followed
+    drop(stranger);
+    let mut garen = Rabbit::call(b, GAREN).await;
+    garen.hand_moved("6 2").await;
+    assert_eq!(noisette.order(SOON).await.as_deref(), Some("ears 6 2"));
+}
+
 #[tokio::test]
 async fn a_partner_away_is_passed_over_not_queued() {
     let port = control_port();
