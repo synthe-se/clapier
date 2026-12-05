@@ -179,11 +179,11 @@ fun ln_must_verify type =
 fun ln_ticket key_prep = hex_str (strsub (hmac_with key_prep "clapier ticket") 0 16);;
 
 // What names a key without showing it: 4 bytes of its hash, in hex.
-fun ln_kid key = if key == nil then "0" else hex_str (strsub (sha256 key) 0 4);;
+fun ln_kid key = if key == nil then "0" else hex_str (strsub (digest256 key) 0 4);;
 
 // The server a key belongs to: its host, lowercased, and port.
 fun ln_server_mark host port =
-    strsub (sha256 (strcatlist (ln_lower host) :: ":" :: (itoa port) :: nil)) 0 4;;
+    strsub (digest256 (strcatlist (ln_lower host) :: ":" :: (itoa port) :: nil)) 0 4;;
 
 fun ln_slot_make mark key = strcatlist LN_SLOT_MAGIC :: mark :: key :: nil;;
 
@@ -268,7 +268,7 @@ fun _ln_send type ref body = _ln_send_ex type ref body 0;;
 // the generator the TCP initial sequence numbers come from, so a
 // stranger off the path cannot guess where the line's bytes sit.
 fun _ln_nonce =
-    let strsub (sha256 (strcatlist net_mac :: (itoa time_ms) :: (itoa netRssi) ::
+    let strsub (digest256 (strcatlist net_mac :: (itoa time_ms) :: (itoa netRssi) ::
         (itoa stat_rx_frames) :: (itoa rand) :: (itoa stat_ln_dials) :: _ln_seed :: nil)) 0 8 -> n in
     (
         srand ((strgetword n 0) ^ ((strgetword n 2) << 8) ^ (strgetword n 4));

@@ -9,16 +9,85 @@ fun _t_unhex s =
         out
     );;
 
+// lapin 0.2's natives as the simulator gives them (vendor/metal's
+// mtl_simu/lapin.c): the same vectors, and the same answers as the
+// bytecode's.
+fun t_lapin_natives =
+    t_eq "native sha256 abc" (sha256 "abc")
+        (_t_unhex "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    t_eq "native sha256 = bytecode, 119 bytes" (sha256 (_t_rep "a" 119)) (sha256_bc (_t_rep "a" 119));
+    t_true "native sha256 nil" (nil == sha256 nil);
+    t_eq "native hmac rfc4231 1" (hmacSha256 (_t_rep "\$0B" 20) "Hi There")
+        (_t_unhex "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+    t_eq "native hmac rfc4231 6"
+        (hmacSha256 (_t_rep "\$AA" 131) "Test Using Larger Than Block-Size Key - Hash Key First")
+        (_t_unhex "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    t_true "native hmac nil" (nil == hmacSha256 "k" nil);
+    t_int "native cteq same" (cteq "abcd" "abcd") 1;
+    t_int "native cteq differs" (cteq "abcd" "abce") 0;
+    t_int "native cteq length" (cteq "abc" "abcd") 0;
+    t_int "native cteq nil" (cteq nil "") 0;
+    0;;
+
+// The simulator's TLS stand-in (mtl_simu/lapin.c): the contract's slots,
+// states and buffers, over plaintext records (type, 3 3, length, payload).
+fun t_lapin_tls =
+    let "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" -> pin in
+    let strcat "\$16\$03\$03\$00\$21\$02" (_t_unhex pin) -> hello in
+    (
+        keysSet nil nil;
+        t_int "tls no pin" (tlsStart "x") (-2);
+        t_int "keys malformed" (keysSet "00" nil) (-1);
+        t_int "keys set" (keysSet pin nil) 0;
+        t_int "tls name over 64" (tlsStart (_t_rep "a" 65)) (-3);
+        let tlsStart "clapier.example" -> s in
+        (
+            t_int "tls slot" s 0;
+            t_int "tls handshaking" (tlsState s) 1;
+            t_eq "tls client hello" (tlsGet s) (strcat "\$16\$03\$03\$00\$10\$01" "clapier.example");
+            t_int "tls send before open" (tlsSend s "early" 0 5) 0;
+            t_int "tls put hello" (tlsPut s hello 0 strlen hello) (strlen hello);
+            t_int "tls open" (tlsState s) 2;
+            t_int "tls send" (tlsSend s "hello" 0 5) 5;
+            t_eq "tls sealed" (tlsGet s) "\$17\$03\$03\$00\$05hello";
+            t_true "tls nothing more" (nil == tlsGet s);
+            let "\$17\$03\$03\$00\$02hi\$17\$03\$03\$00\$02yo" -> two in
+            (
+                t_int "tls one record at a time" (tlsPut s two 0 strlen two) 7;
+                t_int "tls nothing while data waits" (tlsPut s two 7 7) 0;
+                t_eq "tls recv" (tlsRecv s) "hi";
+                t_int "tls then the next" (tlsPut s two 7 7) 7;
+                t_eq "tls recv next" (tlsRecv s) "yo"
+            );
+            t_int "tls close" (tlsClose s) 0;
+            t_eq "tls close_notify" (tlsGet s) "\$15\$03\$03\$00\$02\$01\$00";
+            t_int "tls free" (tlsState s) 0
+        );
+        let tlsStart "" -> s in
+        let strcat "\$16\$03\$03\$00\$21\$02" (_t_rep "\$EE" 32) -> wrong in
+        (
+            tlsGet s;
+            t_int "tls wrong pin" (tlsPut s wrong 0 strlen wrong) (-42);
+            t_int "tls failed state" (tlsState s) (-42);
+            t_eq "tls alert sent" (tlsGet s) "\$15\$03\$03\$00\$02\$02\$2A";
+            t_int "tls failed slot free" (tlsState s) 0
+        );
+        t_int "tls bad slot" (tlsState 2) (-1);
+        t_int "keys rotate refused" (keysRotate "" "") (-1);
+        keysSet nil nil;
+        0
+    );;
+
 fun t_crypto =
-    t_eq "sha256 empty" (sha256 "")
+    t_eq "sha256 empty" (sha256_bc "")
         (_t_unhex "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    t_eq "sha256 abc" (sha256 "abc")
+    t_eq "sha256 abc" (sha256_bc "abc")
         (_t_unhex "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     // 56 bytes: the padding spills into a second block
     t_eq "sha256 two blocks"
-        (sha256 "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        (sha256_bc "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
         (_t_unhex "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-    t_eq "sha256 119 bytes" (sha256 (_t_rep "a" 119))
+    t_eq "sha256 119 bytes" (sha256_bc (_t_rep "a" 119))
         (_t_unhex "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb");
     // RFC 4231, test cases 1, 2 and 6
     t_eq "hmac rfc4231 1" (hmac_sha256 (_t_rep "\$0B" 20) "Hi There")
@@ -38,4 +107,6 @@ fun t_crypto =
     t_true "ct_equal same" (ct_equal "abcd" "abcd");
     t_true "ct_equal differs late" (!(ct_equal "abcd" "abce"));
     t_true "ct_equal length" (!(ct_equal "abc" "abcd"));
+    t_lapin_natives;
+    t_lapin_tls;
     0;;
