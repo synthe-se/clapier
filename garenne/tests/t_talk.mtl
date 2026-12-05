@@ -1,0 +1,270 @@
+// Push-to-talk: the hold the button offers, the cues, the voice framed
+// for the line with its bounds, the burrow's word. The codec is the
+// simulator's stand-in (talk.mtl, SIMU): what the recorder delivers is
+// handed to _tk_rec_cb by the test, what leaves for the line is
+// captured (_tk_send_hook).
+
+var _t_tk_sent = nil;;     // bodies of the VOICE frames, newest first
+var _t_tk_evs = nil;;      // button events, newest first
+var _t_tk_offered = 0;;
+var _t_tk_take = 0;;
+
+fun _t_tk_capture body = set _t_tk_sent = body :: _t_tk_sent; 1;;
+fun _t_tk_ev ev = set _t_tk_evs = ev :: _t_tk_evs; 0;;
+fun _t_tk_hold now = set _t_tk_offered = _t_tk_offered + 1; _t_tk_take;;
+
+fun _t_tk_count l = if l == nil then 0 else 1 + _t_tk_count (tl l);;
+
+fun _t_tk_btn_reset take =
+    set _btn_state = 0;
+    set _t_tk_evs = nil;
+    set _t_tk_offered = 0;
+    set _t_tk_take = take;
+    set button_cb = #_t_tk_ev;
+    set button_hold_cb = #_t_tk_hold;
+    0;;
+
+fun _t_tk_button =
+    // offered at a second, refused (it cannot talk): the long press as before
+    _t_tk_btn_reset 0;
+    btn_step 1 0; btn_step 1 950;
+    t_int "not offered before a second" _t_tk_offered 0;
+    btn_step 1 1000;
+    t_int "offered at a second" _t_tk_offered 1;
+    t_int "refused, still a press" _btn_state 1;
+    btn_step 1 1200;
+    t_int "offered once" _t_tk_offered 1;
+    btn_step 1 1500;
+    t_true "long press at 1.5 s when refused" ((_t_tk_evs != nil) && ((hd _t_tk_evs) == BTN_EV_LONG));
+    btn_step 0 1600;
+    t_int "long released" _btn_state 0;
+
+    // taken: no long press, the release is the hold's
+    _t_tk_btn_reset 1;
+    btn_step 1 0; btn_step 1 1000;
+    t_int "taken by the hold" _btn_state 5;
+    btn_step 1 1500; btn_step 1 9000;
+    t_true "no long press while held" (_t_tk_evs == nil);
+    btn_step 0 9050;
+    t_true "release said" ((_t_tk_evs != nil) && ((hd _t_tk_evs) == BTN_EV_HOLD_END));
+    t_int "one event" (_t_tk_count _t_tk_evs) 1;
+    t_int "back to idle" _btn_state 0;
+
+    // shorter than a second: a click, never offered
+    _t_tk_btn_reset 1;
+    btn_step 1 0; btn_step 1 900; btn_step 0 950; btn_step 0 1500;
+    t_int "a click is not offered" _t_tk_offered 0;
+    t_true "a click" ((_t_tk_evs != nil) && ((hd _t_tk_evs) == BTN_EV_CLICK));
+
+    // a double click whose second press lingers: still a double
+    _t_tk_btn_reset 1;
+    btn_step 1 0; btn_step 0 100; btn_step 1 300; btn_step 1 1600; btn_step 0 1700;
+    t_int "the second press is not offered" _t_tk_offered 0;
+    t_true "a double" ((_t_tk_evs != nil) && ((hd _t_tk_evs) == BTN_EV_DOUBLE));
+
+    set button_cb = nil;
+    set button_hold_cb = nil;
+    set _btn_state = 0;
+    0;;
+
+// The listen cue, against the bytes of an independent writer (Python,
+// tests' comment in talk.mtl): MThd, one track, C6 then G6.
+const T_TK_LISTEN = "\$4D\$54\$68\$64\$00\$00\$00\$06\$00\$00\$00\$01\$00\$60\$4D\$54\$72\$6B\$00\$00\$00\$1E\$00\$FF\$51\$03\$07\$A1\$20\$00\$C0\$0B\$00\$90\$54\$64\$10\$80\$54\$40\$00\$90\$5B\$64\$18\$80\$5B\$40\$00\$FF\$2F\$00";;
+const T_TK_AWAY = "\$4D\$54\$68\$64\$00\$00\$00\$06\$00\$00\$00\$01\$00\$60\$4D\$54\$72\$6B\$00\$00\$00\$1E\$00\$FF\$51\$03\$07\$A1\$20\$00\$C0\$0B\$00\$90\$4C\$64\$24\$80\$4C\$40\$04\$90\$48\$64\$30\$80\$48\$40\$00\$FF\$2F\$00";;
+
+fun _t_tk_cues =
+    t_eq "listen cue" _tk_cue_listen T_TK_LISTEN;
+    t_eq "away cue" _tk_cue_away T_TK_AWAY;
+    0;;
+
+// n bytes of recorded blocks, the fifth byte standing for the loudness
+// the simulator's recVol reads.
+fun _t_tk_blocks n level =
+    let strnew n -> s in
+    (
+        for i = 0; i < n do strset s i (i & 255);
+        strset s 4 level;
+        s
+    );;
+
+fun _t_tk_reset =
+    set _t_tk_sent = nil;
+    set _tk_send_hook = #_t_tk_capture;
+    set audio_busy = #_tk_busy;
+    set _tk_state = TK_IDLE;
+    set _tk_on = 0;
+    set _tk_flash_until = nil;
+    set _ln_state = LN_UP;
+    set stat_ln_ups = 7;
+    0;;
+
+// [part body] of the newest frame; nil when none.
+fun _t_tk_last =
+    if _t_tk_sent == nil then nil
+    else let hd _t_tk_sent -> b in [(strget b 0) (strsub b 1 ((strlen b) - 1))];;
+
+fun _t_tk_data_bytes l =
+    if l == nil then 0
+    else (if (strget (hd l) 0) == TK_DATA then (strlen (hd l)) - 1 else 0) + _t_tk_data_bytes (tl l);;
+
+fun _t_tk_max_frame l =
+    if l == nil then 0
+    else let _t_tk_max_frame (tl l) -> m in if (strlen (hd l)) > m then strlen (hd l) else m;;
+
+fun _t_tk_ready =
+    _t_tk_reset;
+    t_true "not ready untold" (!talk_ready);
+    t_int "a hold untold is not taken" (talk_hold 0) 0;
+    t_eq "talk on" (ctl_exec "talk on") "ok talk on";
+    t_true "ready once told on this line" talk_ready;
+    set stat_ln_ups = 8;
+    t_true "a new line forgets it" (!talk_ready);
+    talk_verb "on";
+    set _ln_state = LN_WAIT;
+    t_true "no line, no talk" (!talk_ready);
+    set _ln_state = LN_UP;
+    t_true "ready again" talk_ready;
+    t_eq "talk off" (ctl_exec "talk off") "ok talk off";
+    t_true "off" (!talk_ready);
+    t_eq "a word it does not know" (ctl_exec "talk loud") "err talk on|off|sent|away|alone|wait|failed";
+    0;;
+
+fun _t_tk_voice =
+    _t_tk_reset;
+    talk_verb "on";
+    t_int "the hold is taken" (talk_hold 1000) 1;
+    t_int "the cue first" _tk_state TK_CUE;
+    t_true "the codec is busy" _aud_busy;
+    t_eq "a play meanwhile is refused" (ctl_exec "play /vl/x.mp3") "err busy: recording";
+    // the cue is fed to the codec
+    _tk_cue_cb 2048;
+    t_eq "the listen cue fed" _tk_sim_cue T_TK_LISTEN;
+    talk_step 1300;
+    t_int "still the cue" _tk_state TK_CUE;
+    t_true "nothing sent during the cue" (_t_tk_sent == nil);
+    talk_step 1400;
+    t_int "listening after the cue" _tk_state TK_REC;
+    let _t_tk_last -> [part body] in
+    (
+        t_int "begin first" part TK_BEGIN;
+        t_eq "IMA ADPCM at 8 kHz" body "\$01\$1F\$40"
+    );
+    t_int "recording" _tk_sim_rec 1;
+    // five deliveries of two blocks, loud
+    for i = 0; i < 5 do _tk_rec_cb (_t_tk_blocks 512 200);
+    t_int "two frames full" (_t_tk_data_bytes _t_tk_sent) 2046;
+    t_int "the rest kept, under a frame" (strlen _tk_buf) 514;
+    t_true "the level shown" ((tk_level_leds 40000) > 48);
+    talk_release 4000;
+    t_int "recorder stopped" _tk_sim_rec 0;
+    t_int "waiting for the burrow" _tk_state TK_WAIT;
+    let _t_tk_last -> [part body] in
+    (
+        t_int "end last" part TK_END;
+        t_eq "the bytes sent" body "\$00\$00\$0A\$00"
+    );
+    t_int "every byte sent" (_t_tk_data_bytes _t_tk_sent) 2560;
+    t_true "no frame over the line's 1024" ((_t_tk_max_frame _t_tk_sent) <= 1024);
+    t_int "begin, three data, end" (_t_tk_count _t_tk_sent) 5;
+    t_true "the codec free again" (!_aud_busy);
+    // the burrow's word
+    t_eq "sent" (ctl_exec "talk sent") "ok talk";
+    t_int "idle" _tk_state TK_IDLE;
+    t_int "counted" stat_tk_sent 1;
+    _tk_cue_cb 2048;
+    t_eq "its cue" _tk_sim_cue _tk_cue_sent;
+    talk_step (time_ms + 2000);
+    t_int "the nose breathes again" leds_nose_breathing 1;
+    0;;
+
+fun _t_tk_short =
+    _t_tk_reset;
+    talk_verb "on";
+    talk_hold 0;
+    talk_step 400;
+    _tk_rec_cb (_t_tk_blocks 1792 10);
+    talk_release 900;
+    let _t_tk_last -> [part body] in t_int "a slip is cancelled" part TK_CANCEL;
+    t_int "no data framed but the full one" (_t_tk_data_bytes _t_tk_sent) 1023;
+    t_int "idle after a slip" _tk_state TK_IDLE;
+    t_eq "said why" stat_tk_last "short";
+
+    // let go during the cue: nothing at all
+    _t_tk_reset;
+    talk_verb "on";
+    talk_hold 0;
+    talk_release 200;
+    t_true "nothing sent" (_t_tk_sent == nil);
+    t_int "idle" _tk_state TK_IDLE;
+    0;;
+
+var _t_tk_buf_max = 0;;
+
+fun _t_tk_long =
+    _t_tk_reset;
+    set _t_tk_buf_max = 0;
+    talk_verb "on";
+    talk_hold 0;
+    talk_step 400;
+    // twelve seconds' worth, a kilobyte at a time
+    for i = 0; i < 48 do
+    (
+        _tk_rec_cb (_t_tk_blocks 1024 90);
+        if (strlen _tk_buf) > _t_tk_buf_max then set _t_tk_buf_max = strlen _tk_buf else 0
+    );
+    t_int "kept to ten seconds" _tk_bytes TK_MAX_BYTES;
+    t_true "the buffer stays under a frame" (_t_tk_buf_max < TK_FRAME);
+    t_int "still listening until the task" _tk_state TK_REC;
+    talk_step 500;
+    t_int "the time is up" _tk_state TK_WAIT;
+    t_int "every kept byte sent" (_t_tk_data_bytes _t_tk_sent) TK_MAX_BYTES;
+    t_true "no frame over 1024" ((_t_tk_max_frame _t_tk_sent) <= 1024);
+    let _t_tk_last -> [part body] in t_eq "the end says 40704" body "\$00\$00\$9F\$00";
+    _tk_cue_cb 2048;
+    t_eq "the time-is-up cue" _tk_sim_cue _tk_cue_full;
+    talk_release 13000;
+    t_int "the late release changes nothing" _tk_state TK_WAIT;
+    // no word from the burrow: idle, nothing claimed
+    talk_step (400 + TK_VERDICT_MS + 100);
+    t_int "no word, idle" _tk_state TK_IDLE;
+    0;;
+
+fun _t_tk_drops =
+    // the line drops while it listens
+    _t_tk_reset;
+    talk_verb "on";
+    talk_hold 0;
+    talk_step 400;
+    _tk_rec_cb (_t_tk_blocks 512 50);
+    set stat_ln_ups = 8;
+    talk_step 600;
+    t_int "dropped" _tk_state TK_IDLE;
+    t_int "recorder stopped" _tk_sim_rec 0;
+    t_eq "why" stat_tk_last "the line dropped";
+
+    // no partner any more: the next hold reboots
+    _t_tk_reset;
+    talk_verb "on";
+    talk_verb "alone";
+    t_true "alone: the hold is the reboot's again" (!talk_ready);
+    _t_tk_reset;
+    talk_verb "on";
+    talk_verb "away";
+    t_true "away: the hold still talks" talk_ready;
+    _tk_cue_cb 2048;
+    t_eq "the away cue" _tk_sim_cue T_TK_AWAY;
+    talk_verb "off";
+    set _tk_send_hook = nil;
+    set audio_busy = nil;
+    set _ln_state = LN_IDLE;
+    0;;
+
+fun t_talk =
+    _t_tk_button;
+    _t_tk_cues;
+    _t_tk_ready;
+    _t_tk_voice;
+    _t_tk_short;
+    _t_tk_long;
+    _t_tk_drops;
+    0;;

@@ -2,20 +2,31 @@
 // long press. The long press is the local recovery lever: it reboots
 // the rabbit even when the radio no longer listens (the night of the
 // dead RX taught us to keep one door that needs no network).
+//
+// A press held a second is first offered to the hold callback (the
+// push-to-talk, talk.mtl): when it takes it, the press is its own
+// until let go (BTN_EV_HOLD_END), and no long press follows. When it
+// does not (the rabbit cannot talk now), the press goes on to the long
+// press as before.
 
 const BTN_T_DOUBLE = 500;;   // second press must start within this
+const BTN_T_HOLD = 1000;;    // held this long: offered to the hold callback
 const BTN_T_LONG = 1500;;    // held this long = long press
 const BTN_TICK_MS = 50;;
 
 const BTN_EV_CLICK = 1;;
 const BTN_EV_DOUBLE = 2;;
 const BTN_EV_LONG = 3;;
+const BTN_EV_HOLD_END = 4;;  // the press the hold callback took, let go
 
 // Machine states: 0 idle, 1 first press down, 2 released once (double
-// window open), 3 second press down, 4 long fired (waiting release).
+// window open), 3 second press down, 4 long fired (waiting release),
+// 5 taken by the hold callback (waiting release).
 var _btn_state = 0;;
 var _btn_since = 0;;
+var _btn_offered = 0;;  // this press was offered to the hold callback
 var button_cb = nil;;   // fun [ev] _, wired by the app
+var button_hold_cb = nil;;  // fun [now] I: 1 takes a press held BTN_T_HOLD
 var button_last_ev = 0;;
 
 #ifdef SIMU
@@ -33,13 +44,24 @@ fun _btn_fire ev =
 // the tests can replay timed sequences.
 fun btn_step pressed now =
     if _btn_state == 0 then
-        (if pressed then (set _btn_state = 1; set _btn_since = now; 0) else 0)
+        (if pressed then (set _btn_state = 1; set _btn_since = now; set _btn_offered = 0; 0) else 0)
     else if _btn_state == 1 then
     (
         if !pressed then (set _btn_state = 2; set _btn_since = now; 0)
-        else if (now - _btn_since) >= BTN_T_LONG then
-            (set _btn_state = 4; _btn_fire BTN_EV_LONG; 0)
-        else 0
+        else
+        (
+            if (!_btn_offered) && ((now - _btn_since) >= BTN_T_HOLD) then
+            (
+                set _btn_offered = 1;
+                if button_hold_cb == nil then 0
+                else if call button_hold_cb [now] then (set _btn_state = 5; 0)
+                else 0
+            )
+            else 0;
+            if (_btn_state == 1) && ((now - _btn_since) >= BTN_T_LONG) then
+                (set _btn_state = 4; _btn_fire BTN_EV_LONG; 0)
+            else 0
+        )
     )
     else if _btn_state == 2 then
     (
@@ -50,6 +72,8 @@ fun btn_step pressed now =
     )
     else if _btn_state == 3 then
         (if !pressed then (set _btn_state = 0; _btn_fire BTN_EV_DOUBLE; 0) else 0)
+    else if _btn_state == 5 then
+        (if !pressed then (set _btn_state = 0; _btn_fire BTN_EV_HOLD_END; 0) else 0)
     else
         (if !pressed then (set _btn_state = 0; 0) else 0);;
 

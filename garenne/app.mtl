@@ -21,10 +21,7 @@ fun garenne_link_watch task =
         else GARENNE_COLOR_NOLINK;
     TaskRun;;
 
-// Click blinks (the link watch restores the color within 500 ms),
-// double click proves the fetch path, long press is the no-network
-// recovery lever.
-fun _garenne_button ev =
+fun _garenne_gesture ev =
     if ev == BTN_EV_CLICK then claim_press else 0;
     line_event (if ev == BTN_EV_CLICK then "button click"
         else if ev == BTN_EV_DOUBLE then "button double" else "button long");
@@ -39,6 +36,14 @@ fun _garenne_button ev =
     else if ev == BTN_EV_LONG then
         (log_send "button: long press, rebooting"; reboot_soon)
     else 0;;
+
+// Click blinks (the link watch restores the color within 500 ms),
+// double click proves the fetch path, long press is the no-network
+// recovery lever. A hold the push-to-talk took (talk.mtl) is its own:
+// letting go sends the voice.
+fun _garenne_button ev =
+    if ev == BTN_EV_HOLD_END then talk_release time_ms
+    else _garenne_gesture ev;;
 
 fun _garenne_ear_moved n =
     line_event (strcat "ear " (itoa n));
@@ -99,11 +104,13 @@ fun garenne_init =
     set crypto_native = card_has_natives fw_card;
     line_init;
     set button_cb = #_garenne_button;
+    set button_hold_cb = #talk_hold;
     set ears_moved_cb = #_garenne_ear_moved;
     set ears_found_cb = #_garenne_ears_found;
     set audio_state_cb = #_garenne_audio_state;
     ears_init;
     button_init;
+    talk_init;
     choreo_init;
     task_start_ex "heartbeat" 1000 #garenne_heartbeat;
     task_start_ex "link" 500 #garenne_link_watch;

@@ -55,6 +55,12 @@ var stat_audio_pauses = 0;;  // times the stream window closed on the high mark
 // nothing, so there is never a restore without a perk.
 var audio_state_cb = nil;;
 
+// Whether another holds the codec (the push-to-talk records with it):
+// fun [] I, nil when nobody does. A play asked meanwhile is refused.
+var audio_busy = nil;;
+
+fun _aud_busy = if audio_busy == nil then 0 else call audio_busy [];;
+
 fun _aud_set_state s =
     let _aud_state -> old in
     (
@@ -183,17 +189,23 @@ fun _aud_gc_task task =
     if _aud_state != AUD_IDLE then (gc; 0) else 0;
     TaskRun;;
 
-// Stream a path from clapier and play it as it lands.
+// Stream a path from clapier and play it as it lands; 0 when the
+// codec is recording (audio_busy).
 fun audio_play path =
-    audio_stop;
-    gc;
-    _aud_set_state AUD_BUFFER;
-    set _aud_conn = http_stream CLAPIER_IP CLAPIER_PORT
-        (strcat path rabbit_query)
-        #_aud_chunk #_aud_done;
-    tcp_set_rwnd _aud_conn AUDIO_WND;
-    log_send (strcat "audio: streaming " path);
-    1;;
+    if _aud_busy then
+        (log_send (strcat "audio: recording, not playing " path); 0)
+    else
+    (
+        audio_stop;
+        gc;
+        _aud_set_state AUD_BUFFER;
+        set _aud_conn = http_stream CLAPIER_IP CLAPIER_PORT
+            (strcat path rabbit_query)
+            #_aud_chunk #_aud_done;
+        tcp_set_rwnd _aud_conn AUDIO_WND;
+        log_send (strcat "audio: streaming " path);
+        1
+    );;
 
 fun audio_status =
     if _aud_state == AUD_IDLE then "idle"

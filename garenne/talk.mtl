@@ -1,0 +1,361 @@
+// Push-to-talk, as Violet's rabbits had it: hold the head, speak, let
+// go, and the voice goes to the rabbit this one is paired with, which
+// plays it (docs/partners.md, "A voice from the rabbit").
+//
+// The gesture. A press held for a second is the rabbit's to listen,
+// when it can: its line is up and its clapier said `talk on` on that
+// line (it has a partner, and the burrow can make the voice an MP3).
+// Then a short rising cue, the nose turns red, the body lights show
+// how loud the voice comes in; letting go sends it. Ten seconds at
+// most: a falling cue says the time is up, and what was said goes. Less
+// than half a second of voice is a slip, dropped. When it cannot talk
+// (no line, no partner, an older clapier), the hold is what it always
+// was: at a second and a half, the reboot lever, the one way back that
+// needs no network.
+//
+// The voice. The codec records IMA ADPCM, 8 kHz, 4 bits: 256-byte
+// blocks of 505 samples, about 4 KB a second. It goes up the line as
+// it comes, in VOICE frames (type 10, untagged, as the events: the
+// line's handshake vouched for the connection), so that letting go
+// leaves at most a frame to send:
+//
+//   1 BEGIN  format (1: IMA ADPCM, mono, 256-byte blocks), rate (2 bytes)
+//   2 DATA   up to 1023 bytes of the codec's blocks, in order
+//   3 END    the bytes sent, 4 bytes: the burrow checks it got them all
+//   4 CANCEL drop what came
+//
+// The rabbit keeps at most a frame and the codec's last delivery: the
+// rest is TCP's to send (its queue, bounded by the ten seconds). The
+// burrow answers with an order: `talk sent`, `away` (the partner is
+// not reachable, or is busy), `alone` (no partner any more), `wait`
+// (too many lately) or `failed`; each its cue and its light.
+//
+// Recording and playing share the codec: the hold stops what plays,
+// and a `play` while the rabbit listens is refused (audio_busy).
+
+const TK_IDLE = 0;;
+const TK_CUE = 1;;     // the "speak now" cue plays; recording follows
+const TK_REC = 2;;     // the codec records, the frames leave
+const TK_WAIT = 3;;    // sent; the burrow's word awaited
+
+const TK_RATE = 8000;;
+const TK_GAIN = 0;;            // the codec's automatic gain control
+const TK_BLOCK = 256;;
+const TK_MAX_BYTES = 40704;;   // 159 blocks: ten seconds and 40 ms
+const TK_MIN_BYTES = 2048;;    // 8 blocks: half a second
+const TK_FRAME = 1023;;        // ADPCM bytes in a DATA frame (1024 with its part byte)
+const TK_CUE_MS = 400;;        // the listen cue's length, and a little
+const TK_MAX_MS = 11000;;      // a recorder that stays silent is stopped anyway
+const TK_VERDICT_MS = 45000;;  // the burrow's word: LAME and the partner's answer
+const TK_FLASH_MS = 1500;;
+const TK_GC_MS = 2000;;
+const TK_TICK_MS = 100;;
+
+const LN_VOICE = 10;;
+const TK_BEGIN = 1;;
+const TK_DATA = 2;;
+const TK_END = 3;;
+const TK_CANCEL = 4;;
+const TK_FORMAT_IMA = 1;;
+
+var _tk_on = 0;;          // the burrow said `talk on`...
+var _tk_on_line = 0;;     // ...on this line (stat_ln_ups then)
+var _tk_state = 0;;
+var _tk_since = 0;;
+var _tk_buf = "";;        // recorded, not yet framed: under a frame
+var _tk_bytes = 0;;       // recorded and kept, this voice
+var _tk_full = 0;;        // the ten seconds ran out
+var _tk_gc_ms = 0;;
+var _tk_flash_until = nil;;
+var _tk_cue = nil;;       // the cue the codec is being fed, nil when none
+var _tk_cue_at = 0;;
+var _tk_send_hook = nil;; // test seam: fun [body] I, in place of the line
+var stat_tk_voices = 0;;
+var stat_tk_sent = 0;;
+var stat_tk_bytes = 0;;
+var stat_tk_last = "-";;
+
+// ---- the codec --------------------------------------------------------
+
+proto _tk_rec_cb 1;;
+proto _tk_cue_cb 1;;
+
+#ifdef SIMU
+var _tk_sim_rec = 0;;
+var _tk_sim_cue = nil;;
+fun _tk_hw_rec_start = set _tk_sim_rec = 1; 0;;
+fun _tk_hw_rec_stop = set _tk_sim_rec = 0; 0;;
+fun _tk_hw_level s = strget s 4;;
+fun _tk_hw_play_start = 0;;
+fun _tk_hw_feed s i = set _tk_sim_cue = s; (strlen s) - i;;
+fun _tk_hw_eof = 0;;
+fun _tk_hw_play_stop = 0;;
+#else
+fun _tk_hw_rec_start = recStart TK_RATE TK_GAIN #_tk_rec_cb;;
+fun _tk_hw_rec_stop = recStop;;
+fun _tk_hw_level s = recVol s 0;;
+fun _tk_hw_play_start = playStart 1024 #_tk_cue_cb;;
+fun _tk_hw_feed s i = playFeed s i nil;;
+fun _tk_hw_eof = playFeed nil nil nil;;
+fun _tk_hw_play_stop = playStop;;
+#endif
+
+// ---- the cues: two notes of a vibraphone, a MIDI file the codec plays
+
+fun _tk_note gap note len =
+    strcatlist (ctoa gap) :: "\$90" :: (ctoa note) :: "\$64" ::
+        (ctoa len) :: "\$80" :: (ctoa note) :: "\$40" :: nil;;
+
+// Format 0, 96 ticks a quarter at 120 a minute (a tick is 5.2 ms);
+// every delta under 128, so one byte each.
+fun tk_midi a la gap b lb =
+    let strcatlist "\$00\$FF\$51\$03\$07\$A1\$20\$00\$C0\$0B" ::
+        (_tk_note 0 a la) :: (_tk_note gap b lb) :: "\$00\$FF\$2F\$00" :: nil -> ev in
+    strcatlist "MThd\$00\$00\$00\$06\$00\$00\$00\$01\$00\$60MTrk" ::
+        (word2 0) :: (word2 (strlen ev)) :: ev :: nil;;
+
+fun _tk_cue_listen = tk_midi 84 16 0 91 24;;   // C6 G6: speak now
+fun _tk_cue_full = tk_midi 91 16 0 84 24;;     // G6 C6: the time is up
+fun _tk_cue_sent = tk_midi 88 12 0 96 30;;     // E6 C7: it went
+fun _tk_cue_away = tk_midi 76 36 4 72 48;;     // E5 C5, slow: its partner is not there
+fun _tk_cue_no = tk_midi 60 14 10 60 14;;      // C4 C4: no
+
+fun _tk_cue_cb free =
+    if _tk_cue == nil then 0
+    else if _tk_cue_at >= (strlen _tk_cue) then (set _tk_cue = nil; _tk_hw_eof; 0)
+    else (set _tk_cue_at = _tk_cue_at + (_tk_hw_feed _tk_cue _tk_cue_at); 0);;
+
+// The codec is free (nothing plays, nothing records): a cue on it.
+fun _tk_play cue =
+    set _tk_cue = cue;
+    set _tk_cue_at = 0;
+    _aud_hw_vol audio_vol;
+    _tk_hw_play_start;
+    0;;
+
+// While the rabbit listens, the codec is not audio.mtl's.
+fun _tk_busy = (_tk_state == TK_CUE) || (_tk_state == TK_REC);;
+
+// ---- the lights ----------------------------------------------------------
+
+fun _tk_body c = led LED_BODY_LEFT c; led LED_BODY_MIDDLE c; led LED_BODY_RIGHT c; 0;;
+
+fun _tk_rest =
+    _tk_body RGB_BLACK;
+    set leds_nose_breathing = 1;
+    0;;
+
+fun _tk_isqrt_from n r = if ((r + 1) * (r + 1)) > n then r else _tk_isqrt_from n (r + 1);;
+fun _tk_isqrt n = if n <= 0 then 0 else if n > 65025 then 255 else _tk_isqrt_from n 0;;
+
+// The body as a level meter: the loudness of a block (the codec's own
+// measure, recVol), its square root, three steps.
+fun tk_level_leds v =
+    let _tk_isqrt v -> r in
+    (
+        led LED_BODY_LEFT (if r > 8 then 0xff2000 else RGB_BLACK);
+        led LED_BODY_MIDDLE (if r > 24 then 0xff2000 else RGB_BLACK);
+        led LED_BODY_RIGHT (if r > 48 then 0xff2000 else RGB_BLACK);
+        r
+    );;
+
+// ---- the line ----------------------------------------------------------
+
+fun _tk_line_ok = (_ln_state == LN_UP) && (_tk_on_line == stat_ln_ups);;
+
+// Whether a hold is the rabbit's to listen now.
+fun talk_ready = _tk_on && _tk_line_ok && (_tk_state != TK_CUE) && (_tk_state != TK_REC);;
+
+fun _tk_send part body =
+    let strcat (ctoa part) body -> b in
+    if _tk_send_hook != nil then call _tk_send_hook [b]
+    else _ln_send LN_VOICE 0 b;;
+
+fun _tk_word4 n = strcat (word2 ((n >> 16) & 0xFFFF)) (word2 (n & 0xFFFF));;
+
+// Every whole frame the buffer holds goes; the rest waits for more.
+fun _tk_flush =
+    if (strlen _tk_buf) < TK_FRAME then 0
+    else
+    (
+        _tk_send TK_DATA (strsub _tk_buf 0 TK_FRAME);
+        set _tk_buf = strsub _tk_buf TK_FRAME ((strlen _tk_buf) - TK_FRAME);
+        _tk_flush
+    );;
+
+// ---- the voice -----------------------------------------------------------
+
+// What the codec recorded: whole blocks, as many as came since the last
+// call. Kept up to the ten seconds, framed as they fill.
+fun _tk_rec_cb s =
+    if _tk_state != TK_REC then 0
+    else let TK_MAX_BYTES - _tk_bytes -> room in
+    let if (strlen s) > room then strsub s 0 room else s -> kept in
+    (
+        if (strlen kept) >= TK_BLOCK then (tk_level_leds (_tk_hw_level kept); 0) else 0;
+        set _tk_buf = strcat _tk_buf kept;
+        set _tk_bytes = _tk_bytes + (strlen kept);
+        _tk_flush;
+        // the ten seconds: the task ends it, out of the codec's callback
+        if _tk_bytes >= TK_MAX_BYTES then (set _tk_full = 1; 0) else 0
+    );;
+
+fun _tk_record now =
+    _tk_hw_play_stop;
+    set _tk_cue = nil;
+    set _tk_state = TK_REC;
+    set _tk_since = now;
+    set _tk_gc_ms = now;
+    set _tk_buf = "";
+    set _tk_bytes = 0;
+    set _tk_full = 0;
+    _tk_send TK_BEGIN (strcat (ctoa TK_FORMAT_IMA) (word2 TK_RATE));
+    led LED_NOSE 0xff0000;
+    _tk_hw_rec_start;
+    log_send "talk: listening";
+    0;;
+
+// The press held a second, the rabbit can talk: it listens. What plays
+// stops (the hold asks for the codec), the cue says "speak now".
+fun _tk_begin now =
+    audio_stop;
+    gc;
+    set stat_tk_voices = stat_tk_voices + 1;
+    set _tk_state = TK_CUE;
+    set _tk_since = now;
+    set _tk_flash_until = nil;
+    set leds_nose_breathing = 0;
+    led LED_NOSE RGB_BLACK;
+    _tk_body RGB_BLACK;
+    _tk_play _tk_cue_listen;
+    0;;
+
+fun _tk_idle why =
+    set _tk_state = TK_IDLE;
+    set _tk_buf = "";
+    set stat_tk_last = why;
+    _tk_rest;
+    0;;
+
+// Let go, or the ten seconds ran out: what was said goes, a slip is
+// dropped.
+fun _tk_finish now =
+    _tk_hw_rec_stop;
+    if _tk_bytes < TK_MIN_BYTES then
+    (
+        _tk_send TK_CANCEL "";
+        log_send (strcat "talk: too short, dropped " (itoa _tk_bytes));
+        _tk_idle "short"
+    )
+    else
+    (
+        if (strlen _tk_buf) > 0 then _tk_send TK_DATA _tk_buf else 0;
+        set _tk_buf = "";
+        _tk_send TK_END (_tk_word4 _tk_bytes);
+        set stat_tk_bytes = stat_tk_bytes + _tk_bytes;
+        set _tk_state = TK_WAIT;
+        set _tk_since = now;
+        _tk_body RGB_BLACK;
+        led LED_NOSE 0x7c5cff;
+        if _tk_full then _tk_play _tk_cue_full else 0;
+        log_send (strcatlist "talk: " :: (itoa _tk_bytes) :: " bytes, " ::
+            (itoa ((_tk_bytes * 505) / 2048)) :: " ms, sent" :: nil)
+    );;
+
+// The line dropped under the voice: nothing can leave, nothing kept.
+fun _tk_abort why =
+    if _tk_state == TK_REC then _tk_hw_rec_stop
+    else (set _tk_cue = nil; _tk_hw_play_stop);
+    log_send (strcat "talk: " why);
+    _tk_idle why;
+    _tk_play _tk_cue_no;
+    0;;
+
+// The press the hold took is let go.
+fun talk_release now =
+    if _tk_state == TK_CUE then
+        // let go before it listened: nothing said
+        (set _tk_cue = nil; _tk_hw_play_stop; _tk_idle "let go early")
+    else if _tk_state == TK_REC then _tk_finish now
+    else 0;;
+
+// The button's hold callback (button_hold_cb): 1 when the press is the
+// rabbit's to listen with.
+fun talk_hold now =
+    if !talk_ready then 0
+    else (_tk_begin now; 1);;
+
+// The burrow's word on a voice: its cue and its light, unless the
+// rabbit already listens again.
+fun _tk_verdict word =
+    let if !strcmp word "sent" then [(_tk_cue_sent) 0x00d040]
+        else if !strcmp word "away" then [(_tk_cue_away) 0xff8000]
+        else [(_tk_cue_no) 0xff2000] -> [cue color] in
+    (
+        if !strcmp word "sent" then set stat_tk_sent = stat_tk_sent + 1 else 0;
+        if !strcmp word "alone" then set _tk_on = 0 else 0;
+        log_send (strcat "talk: the burrow says " word);
+        set stat_tk_last = word;
+        if _tk_busy then 0
+        else
+        (
+            set _tk_state = TK_IDLE;
+            led LED_NOSE RGB_BLACK;
+            _tk_body color;
+            set _tk_flash_until = time_ms + TK_FLASH_MS;
+            _tk_play cue
+        )
+    );;
+
+fun talk_step now =
+    if _tk_state == TK_CUE then
+    (
+        if !_tk_line_ok then _tk_abort "the line dropped"
+        else if (now - _tk_since) >= TK_CUE_MS then _tk_record now
+        else 0
+    )
+    else if _tk_state == TK_REC then
+    (
+        if !_tk_line_ok then _tk_abort "the line dropped"
+        else if _tk_full || ((now - _tk_since) >= TK_MAX_MS) then (set _tk_full = 1; _tk_finish now)
+        else if (now - _tk_gc_ms) >= TK_GC_MS then (set _tk_gc_ms = now; gc; 0)
+        else 0
+    )
+    else if _tk_state == TK_WAIT then
+    (
+        // the line went, or the burrow never said: the outcome is not known
+        if (!_tk_line_ok) || ((now - _tk_since) >= TK_VERDICT_MS) then _tk_idle "no word"
+        else (led LED_NOSE (if ((now - _tk_since) / 400) & 1 then RGB_BLACK else 0x7c5cff); 0)
+    )
+    else if (_tk_flash_until != nil) && ((now - _tk_flash_until) >= 0) then
+        (set _tk_flash_until = nil; _tk_rest)
+    else 0;;
+
+fun _tk_task task = talk_step time_ms; TaskRun;;
+
+fun _tk_state_name s =
+    if s == TK_CUE then "cue" else if s == TK_REC then "listening"
+    else if s == TK_WAIT then "sent" else "idle";;
+
+// `talk on|off` from the burrow (on|off: a hold talks or reboots);
+// `talk WORD`, its word on the last voice; `talk`, the state.
+fun talk_verb arg =
+    if !strcmp arg "on" then
+        (set _tk_on = 1; set _tk_on_line = stat_ln_ups; "ok talk on")
+    else if !strcmp arg "off" then (set _tk_on = 0; "ok talk off")
+    else if (!strcmp arg "sent") || (!strcmp arg "away") || (!strcmp arg "alone")
+        || (!strcmp arg "wait") || (!strcmp arg "failed") then
+        (_tk_verdict arg; "ok talk")
+    else if (strlen arg) == 0 then
+        strcatlist "ok talk " :: (if talk_ready then "on" else "off") ::
+            " state=" :: (_tk_state_name _tk_state) ::
+            " voices=" :: (itoa stat_tk_voices) ::
+            " sent=" :: (itoa stat_tk_sent) ::
+            " bytes=" :: (itoa stat_tk_bytes) ::
+            " last=" :: stat_tk_last :: nil
+    else "err talk on|off|sent|away|alone|wait|failed";;
+
+fun talk_init =
+    set audio_busy = #_tk_busy;
+    task_start_ex "talk" TK_TICK_MS #_tk_task;
+    0;;

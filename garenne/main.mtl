@@ -35,6 +35,7 @@ proto main 0;;
 #include /work/garenne/ctl.mtl
 #include /work/garenne/tls.mtl
 #include /work/garenne/line.mtl
+#include /work/garenne/talk.mtl
 #include /work/garenne/net/rx.mtl
 #include /work/garenne/app.mtl
 

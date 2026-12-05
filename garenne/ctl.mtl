@@ -9,6 +9,7 @@
 proto line_summary 0;;
 proto line_unpair 0;;
 proto claim_start 1;;
+proto talk_verb 1;;
 
 const CTL_PORT = 9998;;
 const CTL_MAGIC = "grn1 ";;
@@ -192,8 +193,8 @@ fun ctl_exec cmd =
     )
     else if ((strlen cmd) > 5) && (!vstrcmp cmd 0 "play " 0 5) then
     (
-        audio_play (strsub cmd 5 ((strlen cmd) - 5));
-        "ok streaming"
+        if audio_play (strsub cmd 5 ((strlen cmd) - 5)) then "ok streaming"
+        else "err busy: recording"
     )
     else if !strcmp cmd "stop" then
         (audio_stop; "ok stopped")
@@ -234,6 +235,11 @@ fun ctl_exec cmd =
     else if !strcmp cmd "unpair" then
         (line_unpair; "ok unpaired: the next line starts without a key")
     else if !strcmp cmd "bench" then _ctl_bench
+    else if !strcmp cmd "talk" then talk_verb ""
+    else if ((strlen cmd) > 5) && (!vstrcmp cmd 0 "talk " 0 5) then
+        // push-to-talk (talk.mtl): the burrow says whether a hold talks,
+        // and what became of a voice
+        talk_verb (strsub cmd 5 ((strlen cmd) - 5))
     else "err unknown command";;
 
 fun _ctl_run frame macsrc cmd = _ctl_reply frame macsrc (ctl_exec cmd);;

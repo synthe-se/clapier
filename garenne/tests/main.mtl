@@ -30,6 +30,7 @@ proto main 0;;
 #include /work/garenne/ctl.mtl
 #include /work/garenne/tls.mtl
 #include /work/garenne/line.mtl
+#include /work/garenne/talk.mtl
 #include /work/garenne/net/rx.mtl
 #include /work/garenne/tests/t.mtl
 #include /work/garenne/tests/t_wire.mtl
@@ -45,6 +46,7 @@ proto main 0;;
 #include /work/garenne/tests/t_dns.mtl
 #include /work/garenne/tests/t_line.mtl
 #include /work/garenne/tests/t_tls.mtl
+#include /work/garenne/tests/t_talk.mtl
 
 fun main =
     t_wire;
@@ -60,4 +62,5 @@ fun main =
     t_dns;
     t_line;
     t_tls;
+    t_talk;
     t_summary;;
