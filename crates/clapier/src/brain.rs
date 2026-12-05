@@ -107,16 +107,17 @@ pub fn container(file: &[u8]) -> Option<std::ops::Range<usize>> {
     (file.get(end..end.checked_add(4)?)? == b"Mind").then_some(13..end)
 }
 
-/// `file` with its bytecode signed inside the container; unchanged if it
-/// is not shaped as a `bc.jsp`, or if the database cannot keep the seq
-/// (a rabbit given a key then refuses it and runs what it ran).
-pub async fn signed(app: &AppState, file: Vec<u8>, mac: Option<&str>) -> Vec<u8> {
+/// `file` (an operator's: clapier chose it) with its bytecode signed
+/// inside the container; unchanged if it is not shaped as a `bc.jsp`, or
+/// not in the signed set (a rabbit given a key then refuses it and runs
+/// what it ran).
+pub async fn signed(app: &AppState, file: Vec<u8>) -> Vec<u8> {
     let Some(inner) = container(&file) else {
         tracing::warn!("a bc.jsp that is not an amber container: served unsigned");
         return file;
     };
-    match crate::signing::signed(app, crate::keys::PROGRAM, &file[inner.clone()], mac).await {
-        Ok(body) => {
+    match crate::signing::signed(app, crate::keys::PROGRAM, &file[inner.clone()]).await {
+        Ok(Some(body)) => {
             let mut out = Vec::with_capacity(body.len() + 17 + file.len() - inner.end - 4);
             out.extend_from_slice(b"amber");
             out.extend_from_slice(format!("{:08x}", body.len()).as_bytes());
@@ -124,6 +125,10 @@ pub async fn signed(app: &AppState, file: Vec<u8>, mac: Option<&str>) -> Vec<u8>
             // `Mind`, and whatever followed it
             out.extend_from_slice(&file[inner.end..]);
             out
+        }
+        Ok(None) => {
+            tracing::warn!("a bc.jsp not in the signed set: served unsigned");
+            file
         }
         Err(e) => {
             tracing::error!("bc.jsp served unsigned: {e:#}");
@@ -134,11 +139,7 @@ pub async fn signed(app: &AppState, file: Vec<u8>, mac: Option<&str>) -> Vec<u8>
 
 /// A `bc.jsp` the content tree answered (no garenne of clapier's for
 /// this rabbit), signed as clapier's own.
-pub async fn sign_response(
-    app: &AppState,
-    resp: Response<Body>,
-    mac: Option<&str>,
-) -> Response<Body> {
+pub async fn sign_response(app: &AppState, resp: Response<Body>) -> Response<Body> {
     if resp.status() != StatusCode::OK {
         return resp;
     }
@@ -146,7 +147,7 @@ pub async fn sign_response(
     let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
         return Response::from_parts(parts, Body::empty());
     };
-    let bytes = signed(app, bytes.to_vec(), mac).await;
+    let bytes = signed(app, bytes.to_vec()).await;
     let mut resp = Response::from_parts(parts, Body::empty());
     resp.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
@@ -170,7 +171,7 @@ pub async fn serve(
         tracing::debug!("🐰 {mac} brain: {source:?} {}", path.display());
     }
     // signed inside its container, for lapin 0.2 (docs/line.md)
-    let bytes = signed(app, bytes, mac).await;
+    let bytes = signed(app, bytes).await;
     let mut resp = bytes_response(bytes);
     *resp.status_mut() = StatusCode::OK;
     Some(resp)

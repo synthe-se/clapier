@@ -492,6 +492,27 @@ async fn the_wake_page_carries_lapin_and_the_address() {
     let fw = overlay.join("common/vl/fw");
     std::fs::create_dir_all(&fw).expect("mkdir fw");
     std::fs::write(fw.join("lapin-0.1.bin"), &bin).expect("write lapin");
+    // a newer "lapin" a member keeps in a household of hers: never offered
+    // (anyone in a household could have another's wake flow write their
+    // file into a new rabbit, and hand it the home Wi-Fi), never signed
+    let mut theirs = bin.clone();
+    theirs[core + 64..core + 72].copy_from_slice(b"lapin0.9");
+    let household = {
+        let mut d = b.app.store.write().await.unwrap();
+        let acc = d.by_login("Léa").await.unwrap().unwrap();
+        let h = d
+            .create_household("Les lapins de Léa", &acc.id)
+            .await
+            .unwrap();
+        d.commit().await.unwrap();
+        h
+    };
+    let hdir = overlay
+        .join("households")
+        .join(household.as_str())
+        .join("vl/fw");
+    std::fs::create_dir_all(&hdir).expect("mkdir household fw");
+    std::fs::write(hdir.join("lapin-0.9.bin"), &theirs).expect("write theirs");
 
     let json = common::send(b.addr, "GET", "/api/wake", &with_host("192.168.1.10"), b"")
         .await

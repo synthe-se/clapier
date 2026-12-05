@@ -11,7 +11,6 @@
 	import { live } from '#lib/live.svelte.ts';
 	import { keepOffline } from '#lib/offline.ts';
 	import { route } from '#lib/route.svelte.ts';
-	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
 	import { newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
@@ -97,28 +96,6 @@
 			: m.wake_server_from_you()
 	);
 	const httpsGuess = $derived(typeof location !== 'undefined' && location.protocol === 'https:' && wake.info?.server_from !== 'flag');
-
-	// lapin added from here, when the burrow has none
-	let picker = $state<HTMLInputElement>();
-	let adding = $state(false);
-	let notLapin = $state(false);
-	async function addLapin(file: File | undefined) {
-		if (!file) return;
-		adding = true;
-		notLapin = false;
-		try {
-			const household = who.households.find((h) => h.role === 'owner')?.id ?? who.households[0]?.id;
-			if (!household) throw new Error('no household');
-			await api.keepFirmware(file, household);
-			await wake.refresh();
-			notLapin = !wake.info?.lapin;
-		} catch (e) {
-			ui.fail(e);
-		} finally {
-			adding = false;
-			if (picker) picker.value = '';
-		}
-	}
 
 	// the rabbits known when the flow begins: the person's, and those waiting nearby
 	const begin = () => wake.go({ type: 'begin', known: [...(live.status?.rabbits ?? []), ...(live.status?.nearby ?? [])].map((r) => r.mac) });
@@ -291,12 +268,8 @@
 							<div class="callout warn" role="status">
 								<p class="warn-text">{wake.info?.overlay === false ? m.wake_prepare_no_overlay() : m.wake_prepare_none()}</p>
 								{#if wake.info?.overlay !== false}
+									<!-- only the operator's lapin, the one clapier signs: never one a household uploaded -->
 									<p>{m.wake_prepare_none_how()} <a href="https://github.com/synthe-se/clapier/releases/latest" target="_blank" rel="noopener">{m.wake_prepare_releases()}</a></p>
-									<div class="actions">
-										<input bind:this={picker} id="wake-sim" class="sr-only" type="file" accept=".sim,.bin" onchange={(e) => addLapin(e.currentTarget.files?.[0])} />
-										<label class="btn" class:disabled={adding} for="wake-sim"><Icon name="upload" busy={adding} />{m.wake_prepare_add()}</label>
-									</div>
-									{#if notLapin}<p class="form-error" role="alert">{m.wake_prepare_not_lapin()}</p>{/if}
 								{/if}
 							</div>
 						{/if}
@@ -676,9 +649,6 @@
 	.inline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: center; }
 	.inline input { width: 100%; }
 	.inline .btn { min-height: var(--control-h); }
-	label.btn { cursor: pointer; }
-	label.btn.disabled { opacity: 0.55; pointer-events: none; }
-	input.sr-only:focus-visible + label.btn { outline: 3px solid var(--accent); outline-offset: 2px; }
 
 	.phases { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); }
 	.phases li { display: flex; align-items: center; gap: var(--s-2); color: var(--ink-muted); }

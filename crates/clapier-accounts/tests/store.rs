@@ -376,16 +376,18 @@ async fn the_vacuum_step_survives_an_interruption() {
 }
 
 #[tokio::test]
-async fn the_signing_sequence_rises_and_bodies_keep_theirs() {
+async fn the_signing_sequence_rises_and_the_set_is_replaced_whole() {
     for (store, _dir) in both().await {
         let mut d = store.write().await.unwrap();
         assert_eq!(d.next_seq("key a").await, Ok(1));
         assert_eq!(d.next_seq("key a").await, Ok(2));
         assert_eq!(d.next_seq("key b").await, Ok(1), "one sequence per key");
         assert_eq!(d.signature_of("key a", "LPRG", "body").await, Ok(None));
-        d.keep_signature("key a", "LPRG", "body", 2, &[7; 64])
-            .await
-            .unwrap();
+        let set = vec![
+            ("LPRG".to_string(), "body".to_string(), vec![7; 64]),
+            ("LFWR".to_string(), "image".to_string(), vec![8; 64]),
+        ];
+        d.replace_signed("key a", 2, &set).await.unwrap();
         assert_eq!(
             d.signature_of("key a", "LPRG", "body").await,
             Ok(Some((2, vec![7; 64])))
@@ -395,22 +397,25 @@ async fn the_signing_sequence_rises_and_bodies_keep_theirs() {
             Ok(None),
             "a program's is not an image's"
         );
-        // signed again (a rollback): the new seq over the old
-        d.keep_signature("key a", "LPRG", "body", 3, &[8; 64])
-            .await
-            .unwrap();
         assert_eq!(
-            d.signature_of("key a", "LPRG", "body").await,
-            Ok(Some((3, vec![8; 64])))
+            d.signed_set("key a").await.unwrap(),
+            [
+                ("LFWR".to_string(), "image".to_string()),
+                ("LPRG".to_string(), "body".to_string())
+            ]
         );
-        assert_eq!(d.seq_handed("key a", "0019db9c2815").await, Ok(None));
-        d.hand("key a", "0019db9c2815", 5).await.unwrap();
-        d.hand("key a", "0019db9c2815", 4).await.unwrap();
+        // a new set, at a new seq: what left it is gone
+        d.replace_signed("key a", 3, &set[..1]).await.unwrap();
+        assert_eq!(d.signature_of("key a", "LFWR", "image").await, Ok(None));
         assert_eq!(
-            d.seq_handed("key a", "0019db9c2815").await,
-            Ok(Some(5)),
-            "only ever the highest"
+            d.signature_of("key a", "LPRG", "body")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            3
         );
+        assert!(d.signed_set("key b").await.unwrap().is_empty());
         d.commit().await.unwrap();
     }
 }

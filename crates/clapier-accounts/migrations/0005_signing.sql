@@ -11,9 +11,12 @@ CREATE TABLE signing_seq (
     last INTEGER NOT NULL
 );
 
--- A body keeps its seq and its signature once signed, so that the same
--- garenne served at every start is the same bytes, and the rabbit writes
--- nothing. A body signed again (a rollback) takes a new, higher seq.
+-- The signed set: every operator artifact clapier serves now (its
+-- garenne builds, the tribe's images), all signed at the same seq, the
+-- key's last. Serving only reads it. When the set changes (a new build,
+-- a new image, a rollback), the next seq is taken and the whole set is
+-- signed again at it, so that whatever a rabbit took last, everything
+-- served is at least as high.
 CREATE TABLE signed (
     key TEXT NOT NULL,
     mark TEXT NOT NULL,                 -- LPRG or LFWR
@@ -22,14 +25,4 @@ CREATE TABLE signed (
     signature BLOB NOT NULL,            -- r then s, 64 bytes
     at INTEGER NOT NULL,
     PRIMARY KEY (key, mark, body)
-);
-
--- The highest seq handed to each rabbit under each key: a body whose seq
--- is lower (the release rolled back, a pin removed, an image flashed
--- since) is signed again above it, or the rabbit would refuse it.
-CREATE TABLE signed_for (
-    key TEXT NOT NULL,
-    mac TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    PRIMARY KEY (key, mac)
 );

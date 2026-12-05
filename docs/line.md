@@ -318,22 +318,35 @@ firmware image, so one is never taken for the other.
   takes the bytecode's length from its own header and ignores what
   follows. Whatever the source: a pin, the tribe's, clapier's own, the
   content tree's.
-- **Firmware images** (`/vl/fw/NAME`, the `fw` verb, the wake page's
-  `.sim`): image ‖ trailer. lapin 0.2 holding a key checks it and cuts it
-  off before writing; r3 and lapin 0.1 write it after the image, where
-  nothing reads it. The image and its trailer must fit below the config
-  sector (0x1F000): an image over 126 904 bytes is refused
-  (`fw_size_signed`). The `fw` verb's length and Adler-32 are those of the
-  signed bytes: `just ctl fw` by hand needs them too.
-- **seq, against rollback**: one sequence per program key, programs and
-  images alike, kept in the database (`signing_seq`). The rabbit keeps
-  the highest seq it took, refuses a lower one, and writes its flash only
-  when it rises. A body keeps its seq and signature once signed
-  (`signed`): the same garenne at every start is the same bytes, and
-  nothing is written. The highest seq handed to each rabbit is kept
-  (`signed_for`); a body below it (the release rolled back, a pin
-  removed, an image flashed since) is signed again with the next seq, so
-  a deliberate rollback reaches the rabbit, which writes once.
+- **Firmware images**: only the operator's, those of the tribe's folder
+  (`common/vl/fw`, fed by `--lapin` or by hand; no route writes there):
+  `/vl/fw/NAME`, the `fw` verb, the wake page's `.sim`. image ‖ trailer.
+  lapin 0.2 holding a key checks it and cuts it off before writing; r3
+  and lapin 0.1 write it after the image, where nothing reads it. Image
+  and trailer must fit below the config sector (0x1F000): an image over
+  126 904 bytes is refused (`fw_size_signed`). The `fw` verb's length
+  and Adler-32 are those of the signed bytes (`just ctl fw` by hand needs
+  them too). **A household's images are never signed**: a rabbit given
+  the program key refuses them over the air, and its owner can still
+  write anything through the setup page's update form (the button is the
+  root of trust). Signing them would hand any member arbitrary code
+  signed for every rabbit that trusts this clapier. For the same reason
+  the wake page offers only the tribe's lapin.
+- **seq, against rollback: the signed set moves together.** The set is
+  every operator artifact clapier serves (its garenne, the tribe's
+  `bc.jsp`, the rabbits' folders, the base tree's `bc.jsp`, the tribe's
+  images), all signed at one seq, kept in the database (`signed`). When
+  it changes (a new build, a new image, a build put back), the program
+  key's next seq is taken (`signing_seq`, one sequence per key, programs
+  and images alike) and the whole set is signed again at it. Everything
+  served is thus at the highest seq ever signed: a rabbit that took an
+  image at N+1 still takes garenne (also at N+1), a garenne put back
+  reaches the rabbits, and each rabbit writes its flash once per change,
+  never at a start that changes nothing. **Serving only reads**: the set
+  is signed at start, and again only when a served operator's body is
+  missing from it and the operator's files differ from the last look
+  (names, sizes, times); what gets signed is found by looking at the
+  operator's places, never chosen by a request, and no request writes.
 
 **What the server expects from the natives** (lapin 0.2):
 

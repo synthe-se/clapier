@@ -6,8 +6,18 @@
 //! against what this side announces: the length and the Adler-32 are
 //! computed here, from the very bytes that will be served.
 //!
-//! Every image is served signed (`signing.rs`): image ‖ seq ‖ r ‖ s ‖
-//! `LFWR`, 72 bytes more. lapin 0.2 holding a program key checks the
+//! **Only the operator's images are signed** with the program key: those
+//! of the tribe's folder (`common/vl/fw`), which no route writes (the one
+//! running clapier puts them there, or `--lapin` at start). A household's
+//! images (uploaded from the web app) are served as they are: a rabbit
+//! given the program key refuses them over the air, as it must, and its
+//! owner can still write anything through the setup page's update form
+//! (the button is the root of trust). Were clapier to sign them, any
+//! member could fetch arbitrary code back signed, valid on every rabbit
+//! that trusts this clapier.
+//!
+//! An operator's image is served signed (`signing.rs`): image ‖ seq ‖ r
+//! ‖ s ‖ `LFWR`, 72 bytes more. lapin 0.2 holding a program key checks the
 //! trailer and cuts it off before it writes; r3 and lapin 0.1 write it
 //! after the image, where nothing reads it (r3's checks are its length,
 //! 4 KB to 124 KB, and its vectors; lapin finds its application by the
@@ -218,15 +228,37 @@ pub fn verb_args(name: &str, served: &[u8]) -> String {
     format!("{URL_DIR}/{name} {} {:08x}", served.len(), adler32(served))
 }
 
-/// Whether `uri` asks for one of the images (`/vl/fw/NAME`).
-pub fn is_image_path(uri: &axum::http::Uri) -> bool {
-    let parts: Vec<&str> = uri.path().split('/').filter(|p| !p.is_empty()).collect();
-    matches!(parts.as_slice(), ["vl", "fw", name] if listed_name(name).is_some())
+/// The image `uri` asks for (`/vl/fw/NAME`): its name.
+pub fn image_name(uri: &axum::http::Uri) -> Option<&str> {
+    let mut parts = uri.path().split('/').filter(|p| !p.is_empty());
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some("vl"), Some("fw"), Some(name), None) => listed_name(name),
+        _ => None,
+    }
 }
 
-/// An image the content tree answered, signed: what [`verb_args`]
-/// announced (the signature kept since, `signing.rs`). What is not an
-/// image clapier would hand goes out as it is.
+/// Whether the image `name` served to this rabbit (`clapier_vl::respond_for`
+/// looks in the rabbit's folder, its household's, then the tribe's) is the
+/// tribe's: the operator's, the only ones signed.
+pub fn served_from_tribe(
+    overlay: &Path,
+    name: &str,
+    rabbit: Option<&str>,
+    household: Option<&str>,
+) -> bool {
+    let shadowed = |root: PathBuf| root.join("vl/fw").join(name).exists();
+    if rabbit.is_some_and(|mac| shadowed(overlay.join("rabbits").join(mac)))
+        || household.is_some_and(|h| shadowed(overlay.join("households").join(h)))
+    {
+        return false;
+    }
+    dir(overlay).join(name).is_file()
+}
+
+/// One of the tribe's images the content tree answered, signed: what
+/// [`verb_args`] announced (the signature kept since, `signing.rs`). What
+/// is not an image clapier would hand goes out as it is. Only for the
+/// tribe's images ([`served_from_tribe`]).
 pub async fn sign_response(
     app: &crate::AppState,
     resp: axum::response::Response,
@@ -241,8 +273,9 @@ pub async fn sign_response(
         return axum::response::Response::from_parts(parts, Body::empty());
     };
     let served = match check(&bin) {
-        Ok(()) => match crate::signing::signed(app, crate::keys::FIRMWARE, &bin, None).await {
-            Ok(signed) => signed,
+        Ok(()) => match crate::signing::signed(app, crate::keys::FIRMWARE, &bin).await {
+            Ok(Some(signed)) => signed,
+            Ok(None) => bin.to_vec(),
             Err(e) => {
                 tracing::error!("firmware image served unsigned: {e:#}");
                 bin.to_vec()
