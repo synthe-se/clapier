@@ -286,7 +286,15 @@ async fn services_stay_quiet_while_it_sleeps() {
         json!({ "enabled": false, "settings": { "place": { "name": "Rennes", "lat": 48.11, "lon": -1.67 } } }),
     )
     .await;
-    assert_eq!(h.heard(), ["led 1 000000", "led 2 000000", "led 3 000000"]);
+    // (a change of settings is applied at the real hour: run by night, it also puts Garen to
+    // sleep, the belly's three among those orders)
+    let heard = h.heard();
+    assert!(
+        heard
+            .windows(3)
+            .any(|w| w == ["led 1 000000", "led 2 000000", "led 3 000000"]),
+        "{heard:?}"
+    );
 }
 
 #[tokio::test]
