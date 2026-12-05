@@ -1,0 +1,42 @@
+#!/bin/sh
+# clapier hosted: what the host's backups take of it, on standard output
+# (docs/hosting.md). Installed as ~/clapier/bin/clapier-backup by
+# `just publish-hosted`; run by the host's backup daemon as the user clapier
+# runs as (sudo -u apps), never as root: a root SQLite connection could leave
+# root-owned -wal/-shm files that lock clapier out of its own database.
+#
+#   clapier-backup db     a consistent copy of the accounts' database, made
+#                         by `clapier --backup` (VACUUM INTO, then checked
+#                         whole), never by copying the live file
+#   clapier-backup keys   state/keys/ as a tar: the line key the rabbits
+#                         pin and the key the bytecode is signed with
+#
+# Nothing but the copy goes to standard output: clapier's own words go to
+# standard error. The copy stays in a private directory until it is streamed.
+set -eu
+umask 077
+home=$(cd "$(dirname "$0")/.." && pwd)
+overlay=$home/overlay
+
+case "${1:-}" in
+db)
+	tmp=$(mktemp -d "$home/backup.XXXXXX")
+	trap 'rm -rf "$tmp"' EXIT
+	# From the private directory: clapier takes a lapin.sim or garenne.bin
+	# beside it at start, and must find none here.
+	cd "$tmp"
+	"$home/bin/clapier" --overlay "$overlay" --backup "$tmp/clapier.db" >&2
+	cat "$tmp/clapier.db"
+	;;
+keys)
+	test -f "$overlay/state/keys/line.pk8" || {
+		echo "clapier-backup: no line key in $overlay/state/keys" >&2
+		exit 1
+	}
+	tar -C "$overlay/state" -cf - keys
+	;;
+*)
+	echo "usage: clapier-backup db|keys" >&2
+	exit 2
+	;;
+esac

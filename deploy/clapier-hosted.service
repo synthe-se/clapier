@@ -1,0 +1,65 @@
+# clapier hosted (clapier.synthe.se), a user service: the apps user of the
+# host, lingering, no root. Installed as ~/.config/systemd/user/clapier.service
+# and restarted by `just publish-hosted` (docs/hosting.md). The host's Caddy
+# is its front: HTTPS for browsers, plain HTTP under /vl for the rabbits,
+# both to the loopback port below. The line over TLS is clapier's own, on a
+# port of the host's firewall: the rabbits pin its key, which no certificate
+# from Caddy could be.
+#
+# Not announced yet: registration by invitation only. Mail (the JMAP server,
+# the From address, the credential) comes from ~/clapier/secrets/mail.env
+# when it is there (mail.env.example says what goes in); without it clapier
+# runs without mail.
+#
+# No LAN here, and what belongs to one is off: the rabbits' UDP log channel
+# (--pulse-port 0; 9999 by default) would let anyone on the internet move a
+# rabbit's address in the fleet and fake a press of its button, a claim's
+# proof; the polling of their status page (--poll-secs 0) would call
+# households' public addresses. Orders go over the lines. The firewall
+# opens neither 9999 nor 9998 (the control port clapier calls on a LAN).
+[Unit]
+Description=clapier: the rabbits' server and its web app (clapier.synthe.se)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/clapier
+EnvironmentFile=-%h/clapier/secrets/mail.env
+ExecStart=%h/clapier/bin/clapier \
+    --hosted \
+    --public-origin https://clapier.synthe.se \
+    --advertise clapier.synthe.se \
+    --registration invite \
+    --bind 127.0.0.1:8383 \
+    --line-tls 0.0.0.0:4434 \
+    --overlay %h/clapier/overlay \
+    --garenne %h/clapier/garenne.bin \
+    --lapin %h/clapier/lapin.sim \
+    --pulse-port 0 \
+    --poll-secs 0
+Restart=on-failure
+RestartSec=2
+# At a stop the rabbits are told to call back spread over a minute; the
+# rest is the database's own closing.
+TimeoutStopSec=30
+# Up to --max-lines rabbits hold a connection each.
+LimitNOFILE=16384
+NoNewPrivileges=yes
+UMask=0077
+# Writes only its overlay (the households' files, the accounts' database and
+# its keys in state/); no device, no new code, no address family but the
+# Internet's and the local one (tokio's signal handling is a socket pair).
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/clapier/overlay
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+MemoryMax=512M
+TasksMax=512
+
+[Install]
+WantedBy=default.target

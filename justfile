@@ -56,6 +56,37 @@ pi:
     ./scripts/build-rpi1.sh
     ./scripts/deploy-pi.sh
 
+# docs/hosting.md: cross-built here (x86-64 Linux, static against musl, cargo-zigbuild), sent with
+# garenne, the lapin image (built in nabgcc), the backup script and the user unit to the host's
+# apps user over ssh, restarted, then checked through Caddy. The binary that was running stays as
+# bin/clapier.previous; secrets/mail.env is never sent nor touched. Arguments are positional:
+# just publish-hosted yuki-apps ../nabgcc/lapin/target/lapin-full.sim
+
+# The hosted clapier (clapier.synthe.se) published to its server and restarted
+publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" origin="https://clapier.synthe.se": web garenne
+    #!/usr/bin/env bash
+    set -euo pipefail
+    test -f "{{lapin}}" || { echo "no lapin image at {{lapin}}: in nabgcc, cd lapin && ./build.sh, then tools/mkfirmware lapin/target/lapin-full.bin lapin/target/lapin-full.sim (or name another as the second argument)" >&2; exit 1; }
+    echo "== build: clapier for x86_64-unknown-linux-musl"
+    SQLX_OFFLINE=true cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p clapier
+    echo "== its place on {{host}}"
+    ssh {{host}} 'mkdir -p ~/clapier/bin ~/clapier/overlay ~/.config/systemd/user && install -d -m 700 ~/clapier/secrets'
+    echo "== the files"
+    rsync -a --chmod=F755 target/x86_64-unknown-linux-musl/release/clapier {{host}}:clapier/bin/clapier.next
+    rsync -a --chmod=F755 deploy/clapier-backup {{host}}:clapier/bin/clapier-backup
+    rsync -a --chmod=F644 garenne/build/garenne.bin {{host}}:clapier/garenne.bin
+    rsync -a --chmod=F644 "{{lapin}}" {{host}}:clapier/lapin.sim
+    rsync -a --chmod=F644 deploy/clapier-mail.env.example {{host}}:clapier/mail.env.example
+    rsync -a --chmod=F644 deploy/clapier-hosted.service {{host}}:.config/systemd/user/clapier.service
+    echo "== start"
+    ssh {{host}} 'cd ~/clapier/bin && { [ ! -e clapier ] || cp -p clapier clapier.previous; } && mv clapier.next clapier && systemctl --user daemon-reload && systemctl --user enable clapier.service && systemctl --user restart clapier.service && sleep 2 && systemctl --user is-active clapier.service'
+    echo "== through Caddy: the web app's health, and the rabbits' door (plain HTTP, no redirect)"
+    curl -fsS --max-time 10 "{{origin}}/health"; echo
+    host_name=$(printf '%s' "{{origin}}" | sed -e 's|^https://||' -e 's|/.*||')
+    code=$(curl -sS -o /dev/null --max-time 10 -w '%{http_code}' "http://$host_name/vl/bc.jsp")
+    case "$code" in 30?) echo "the rabbits' door redirects ($code): the Caddy site is not the one in mailing-infra" >&2; exit 1 ;; esac
+    echo "http://$host_name/vl/bc.jsp answers $code, no redirect"
+
 # Cut a release: clean tree, bump, tag, push; CI builds and publishes
 release version:
     #!/usr/bin/env bash
