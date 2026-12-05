@@ -1143,13 +1143,60 @@ pub struct CtlRequest {
     cmd: String,
 }
 
+/// What only a household's owners may order its rabbit, members not:
+/// moving it to another server (which then serves it any bytecode, much
+/// as letting it go would) and writing it a firmware, or the check before.
+fn for_owners(verb: &str) -> bool {
+    matches!(verb, "server" | "fw" | "fwcheck")
+}
+
+/// The orders the audit trail keeps, by the action it names them: those
+/// that change where a rabbit lives or what it runs, or restart it. The
+/// gestures (lights, ears, sounds, a dance) and the questions (`conf`,
+/// `heap`, `ping`) are not kept.
+fn audited(verb: &str) -> Option<&'static str> {
+    match verb {
+        "server" => Some("rabbit.moved"),
+        "fw" => Some("rabbit.flashed"),
+        "fwcheck" => Some("rabbit.firmware_checked"),
+        "reboot" => Some("rabbit.rebooted"),
+        _ => None,
+    }
+}
+
+/// An order allowed to this person, and recorded when the trail keeps
+/// it: who asked, before it is sent, whether the rabbit answers or not.
+async fn allowed(
+    app: &AppState,
+    me: &Signed,
+    owned: &clapier_accounts::Ownership,
+    cmd: &str,
+) -> Result<(), ApiError> {
+    let verb = cmd.split(' ').next().unwrap_or_default();
+    if for_owners(verb) {
+        me.owner_of(app, &owned.household).await?;
+    }
+    if let Some(action) = audited(verb) {
+        app.audit(
+            clapier_accounts::audit::Entry::new(action)
+                .account(&me.account.id)
+                .household(&owned.household)
+                .rabbit(&owned.mac)
+                .ip(me.ip),
+        )
+        .await;
+    }
+    Ok(())
+}
+
 async fn api_ctl(
     State(app): State<Arc<AppState>>,
     me: Signed,
     Json(req): Json<CtlRequest>,
 ) -> Result<Json<Reply>, ApiError> {
-    my_rabbit(&app, &me, &req.mac).await?;
+    let owned = my_rabbit(&app, &me, &req.mac).await?;
     let cmd = vet_ctl(&req.cmd)?;
+    allowed(&app, &me, &owned, &cmd).await?;
     let reply = order(&app, &req.mac, &cmd).await?;
     Ok(Json(Reply {
         reply: Some(reply),
@@ -1180,6 +1227,7 @@ async fn api_firmware(
     Json(req): Json<FirmwareRequest>,
 ) -> Result<Json<Reply>, ApiError> {
     let owned = my_rabbit(&app, &me, &req.mac).await?;
+    me.owner_of(&app, &owned.household).await?;
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
@@ -1197,17 +1245,8 @@ async fn api_firmware(
     firmware::check(&bin)?;
     let verb = if req.flash { "fw" } else { "fwcheck" };
     let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &bin)))?;
+    allowed(&app, &me, &owned, &cmd).await?;
     let reply = order(&app, &req.mac, &cmd).await?;
-    if req.flash {
-        app.audit(
-            clapier_accounts::audit::Entry::new("rabbit.flashed")
-                .account(&me.account.id)
-                .household(&owned.household)
-                .rabbit(&req.mac)
-                .ip(me.ip),
-        )
-        .await;
-    }
     Ok(Json(Reply {
         reply: Some(reply),
         bytes: Some(bin.len()),

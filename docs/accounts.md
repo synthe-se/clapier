@@ -22,8 +22,12 @@ account ──┬── member of ──▶ household ──owns──▶ rabbit
   The first account of a clapier is its *admin*: it sees the requests no
   rabbit signed and invites people to the clapier itself.
 - **Household**: who shares rabbits. Members are *owners* (invite, remove,
-  make other owners, let a rabbit go) or *members* (see and drive the
-  rabbits, add sounds). A household always keeps an owner; its last member
+  make other owners, let a rabbit go, send it to another server, write it
+  a firmware) or *members* (see and drive the rabbits, restart them, add
+  sounds). Sending a rabbit to another server gives that server its
+  bytecode, which is giving the rabbit away; a firmware is what it runs
+  beneath: both are an owner's, like letting it go. A household always
+  keeps an owner; its last member
   leaving takes it with them. A person may belong to several households
   (their own, a parent's).
 - **Rabbit**: owned by one household, identified by its MAC. Every member
@@ -336,7 +340,16 @@ rabbit away is that, then the new person claims it.
 
 Orders reach a rabbit through one function, `clapier::order(app, mac,
 cmd)` (`crates/clapier/src/lib.rs`): every gesture and the claim's lights
-go through it, after the caller decided the person may. It takes the
+go through it, after the caller decided the person may. A person's orders
+(`/api/ctl`, `/api/firmware`) pass `allowed` first: `server`, `fw` and
+`fwcheck` are an owner's only (`owners_only` otherwise), and `server`,
+`fw`, `fwcheck` and `reboot` are written to the audit trail
+(`rabbit.moved`, `rabbit.flashed`, `rabbit.firmware_checked`,
+`rabbit.rebooted`: who, which household, which rabbit, from where) when
+they are ordered, whether the rabbit answers or not. The gestures (lights,
+ears, sounds, a dance) and the questions (`ping`, `conf`, `heap`) are not
+kept. Tested: `only_owners_move_or_flash_a_rabbit_and_the_trail_says_who`.
+It takes the
 rabbit's line when it holds one, its control port on a private network,
 and nothing else (`crates/clapier/src/orders.rs`).
 
