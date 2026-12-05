@@ -1306,13 +1306,10 @@ async fn household_bytes(dir: &std::path::Path) -> u64 {
     total
 }
 
-/// Uploads are counted and kept one at a time: two sent together would
-/// otherwise both pass the same count, and both be kept.
-static KEEPING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// Refuses an upload that would take a household past its quota (on a
-/// hosted clapier), counting what it would replace as freed. Called with
-/// [`KEEPING`] held until the upload is kept.
+/// hosted clapier), counting what it would replace as freed. Called in
+/// the household's upload turn ([`read_upload`]), held until the upload
+/// is kept: two sent together would otherwise both pass the same count.
 async fn within_quota(
     app: &AppState,
     dir: &std::path::Path,
@@ -1338,31 +1335,70 @@ async fn within_quota(
 /// Uploads read at once. Each is held whole in memory until it is kept
 /// (a sound, 4 MiB at most; an image, a quarter of that): 16 MiB in all,
 /// whoever sends them, on a server given 512 MiB (a Raspberry Pi 1 has
-/// that much in all). A fifth waits for a turn, its bytes unread.
+/// that much in all). A fifth waits for a turn, its bytes unread. A
+/// household reads one upload at a time, its others waiting unread: who
+/// sends slowly holds one turn of the four, never all.
 static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// Each household's upload turn, while one of its uploads is read or
+/// waits to be.
+type HouseholdTurns = std::sync::Mutex<std::collections::HashMap<Id, Arc<tokio::sync::Mutex<()>>>>;
+static HOUSEHOLD_TURNS: std::sync::LazyLock<HouseholdTurns> =
+    std::sync::LazyLock::new(Default::default);
+
+/// An upload's turn: its household's, and one of the four.
+struct UploadTurn {
+    household: Id,
+    mine: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _ours: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl Drop for UploadTurn {
+    fn drop(&mut self) {
+        drop(self.mine.take());
+        let mut turns = HOUSEHOLD_TURNS.lock().expect("upload turns");
+        // nobody else holds or awaits it: forgotten
+        if turns
+            .get(&self.household)
+            .is_some_and(|t| Arc::strong_count(t) == 1)
+        {
+            turns.remove(&self.household);
+        }
+    }
+}
 
 /// How long an upload may take to arrive, holding its turn (4 MiB at
 /// 35 KB/s, a slow phone's), and how long one waits for a turn before
 /// it is refused (`busy`).
 const UPLOAD_TIME: Duration = Duration::from_secs(120);
 
-/// An upload's bytes, `limit` at most (`None` beyond), read in its turn;
-/// the turn is held until what was read is kept.
+/// An upload's bytes, `limit` at most (`None` beyond), read in its turn
+/// (its household's, then one of the four); the turn is held until what
+/// was read is kept.
 async fn read_upload(
+    household: &Id,
     body: Body,
     limit: usize,
-) -> Result<
-    (
-        tokio::sync::SemaphorePermit<'static>,
-        Option<axum::body::Bytes>,
-    ),
-    ApiError,
-> {
+) -> Result<(UploadTurn, Option<axum::body::Bytes>), ApiError> {
     let busy = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy");
-    let turn = tokio::time::timeout(UPLOAD_TIME, UPLOADS.acquire())
+    let wait = async {
+        let mine = HOUSEHOLD_TURNS
+            .lock()
+            .expect("upload turns")
+            .entry(household.clone())
+            .or_default()
+            .clone();
+        let mine = mine.lock_owned().await;
+        let ours = UPLOADS.acquire().await.map_err(|_| busy())?;
+        Ok::<_, ApiError>(UploadTurn {
+            household: household.clone(),
+            mine: Some(mine),
+            _ours: ours,
+        })
+    };
+    let turn = tokio::time::timeout(UPLOAD_TIME, wait)
         .await
-        .map_err(|_| busy())?
-        .map_err(|_| busy())?;
+        .map_err(|_| busy())??;
     match tokio::time::timeout(UPLOAD_TIME, axum::body::to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => Ok((turn, Some(bytes))),
         Ok(Err(e))
@@ -1385,13 +1421,12 @@ async fn api_firmware_upload(
     Query(q): Query<ForHousehold>,
     body: Body,
 ) -> Result<Json<Reply>, ApiError> {
-    let (home, _) = upload_target(&app, &me, &q).await?;
+    let (home, household) = upload_target(&app, &me, &q).await?;
     let name = firmware::file_name(&name)?;
     // a `.sim` is the image in hex, framed: twice its size and a little
-    let (_turn, body) = read_upload(body, 2 * firmware::MAX + 64).await?;
+    let (_turn, body) = read_upload(&household, body, 2 * firmware::MAX + 64).await?;
     let bin = firmware::image(&body.ok_or(firmware::Rejected::Size)?)?;
     let dir = home.join("vl/fw");
-    let _counted = KEEPING.lock().await;
     within_quota(&app, &home, &dir.join(&name), bin.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {
@@ -1449,15 +1484,14 @@ async fn api_sound_upload(
     body: Body,
 ) -> Result<Json<Reply>, ApiError> {
     let unprocessable = |code| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, code);
-    let (home, _) = upload_target(&app, &me, &q).await?;
+    let (home, household) = upload_target(&app, &me, &q).await?;
     let name = sound_name(&name).ok_or_else(|| unprocessable("sound_name"))?;
-    let (_turn, body) = read_upload(body, SOUND_MAX).await?;
+    let (_turn, body) = read_upload(&household, body, SOUND_MAX).await?;
     let body = body.ok_or_else(|| unprocessable("sound_size"))?;
     if !looks_like_mp3(&body) {
         return Err(unprocessable("sound_shape"));
     }
     let dir = home.join("vl/sound");
-    let _counted = KEEPING.lock().await;
     within_quota(&app, &home, &dir.join(&name), body.len()).await?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = async {

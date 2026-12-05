@@ -1,5 +1,6 @@
 //! What one signed-in person can make clapier hold in memory, bounded:
-//! uploads are read four at a time (a fifth waits), each 4 MiB at most; an export is
+//! uploads are read four at a time (a fifth waits), one per household
+//! (whoever sends slowly holds one turn, never all), each 4 MiB at most; an export is
 //! sent as it is written, a chunk at a time, whatever the households'
 //! files weigh. (A binary of its own: the uploads' turns are the
 //! process's, and a test that takes them all must be alone.)
@@ -9,7 +10,7 @@ mod common;
 use std::io::Write;
 use std::time::Duration;
 
-use common::{Person, burrow, household, send, set_up};
+use common::{Person, burrow, household, invited, send, set_up};
 
 const SOUND_MAX: usize = 4 * 1024 * 1024;
 
@@ -34,44 +35,75 @@ fn sound(len: usize) -> Vec<u8> {
     s
 }
 
+/// An upload sent whole, in the background: to see whether it waits.
+fn upload(
+    b: &common::Burrow,
+    p: &Person,
+    path: String,
+    len: usize,
+) -> tokio::task::JoinHandle<common::Answer> {
+    let (addr, p) = (b.addr, p.clone());
+    tokio::spawn(async move {
+        let h = [
+            ("cookie", format!("clapier={}", p.cookie.unwrap())),
+            ("x-clapier-csrf", p.csrf.unwrap()),
+            ("content-type", "application/octet-stream".into()),
+        ];
+        send(addr, "PUT", &path, &h, &sound(len)).await
+    })
+}
+
+async fn done(t: tokio::task::JoinHandle<common::Answer>) -> common::Answer {
+    tokio::time::timeout(Duration::from_secs(5), t)
+        .await
+        .expect("its turn came")
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn uploads_are_read_four_at_a_time_and_four_mib_at_most() {
+async fn uploads_are_read_four_at_a_time_one_per_household_four_mib_at_most() {
     let b = burrow(|_| {}).await;
     let lea = set_up(&b, "Léa").await;
-    let h = household(&b, &lea).await;
-    let path = |name: &str| format!("/api/sound/{name}?household={h}");
-    let mut held: Vec<_> = (0..4)
-        .map(|i| stalled(b.addr, &lea, &path(&format!("slow{i}.mp3"))))
+    let mut people = vec![lea.clone()];
+    for login in ["Tom", "Zoé", "Max", "Ana"] {
+        people.push(invited(&b, &lea, login).await);
+    }
+    let mut paths = Vec::new();
+    for p in &people {
+        let h = household(&b, p).await;
+        paths.push(move |name: &str| format!("/api/sound/{name}?household={h}"));
+    }
+    let wait = || tokio::time::sleep(Duration::from_millis(500));
+    // Léa sends slowly: her next upload waits, Tom's does not
+    let lea_slow = stalled(b.addr, &lea, &paths[0]("slow.mp3"));
+    wait().await;
+    let lea_next = upload(&b, &lea, paths[0]("next.mp3"), 100);
+    let a = done(upload(&b, &people[1], paths[1]("quick.mp3"), 100)).await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    assert!(!lea_next.is_finished(), "a household reads one at a time");
+    // four households send slowly: the four turns are taken, a fifth waits
+    let mut slow: Vec<_> = (1..4)
+        .map(|i| stalled(b.addr, &people[i], &paths[i]("slow.mp3")))
         .collect();
-    // the four are read (slowly); a fifth waits for a turn, its bytes
-    // unread
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let fifth = {
-        let (b, lea, path) = (b.addr, lea.clone(), path("fifth.mp3"));
-        tokio::spawn(async move {
-            let mut h = vec![
-                ("cookie", format!("clapier={}", lea.cookie.unwrap())),
-                ("x-clapier-csrf", lea.csrf.unwrap()),
-            ];
-            h.push(("content-type", "application/octet-stream".into()));
-            send(b, "PUT", &path, &h, &sound(100)).await
-        })
-    };
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!fifth.is_finished(), "the fifth waits");
-    // one of the four gives up: its turn goes to the fifth
-    drop(held.pop());
-    let a = tokio::time::timeout(Duration::from_secs(5), fifth)
-        .await
-        .expect("the fifth had its turn")
-        .unwrap();
-    assert_eq!(a.status, 200, "{}", a.text());
+    wait().await;
+    let ana = upload(&b, &people[4], paths[4]("ana.mp3"), 100);
+    wait().await;
+    assert!(!ana.is_finished(), "four at a time");
+    // one gives up: its turn goes to the fifth; Léa's next still waits
+    drop(slow.remove(0));
+    assert_eq!(done(ana).await.status, 200);
+    assert!(!lea_next.is_finished());
+    drop(lea_slow);
+    assert_eq!(done(lea_next).await.status, 200);
     // a sound of 4 MiB is kept, one byte more is not read further
-    let a = lea.put(&b, &path("full.mp3"), &sound(SOUND_MAX)).await;
+    let ana = &people[4];
+    let a = ana.put(&b, &paths[4]("full.mp3"), &sound(SOUND_MAX)).await;
     assert_eq!(a.status, 200, "{}", a.text());
-    let a = lea.put(&b, &path("over.mp3"), &sound(SOUND_MAX + 1)).await;
+    let a = ana
+        .put(&b, &paths[4]("over.mp3"), &sound(SOUND_MAX + 1))
+        .await;
     assert_eq!((a.status, a.code().as_str()), (422, "sound_size"));
-    drop(held);
+    drop(slow);
 }
 
 /// The entries of a ustar archive: name and bytes.
