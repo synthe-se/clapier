@@ -29,6 +29,13 @@ html { scroll-padding-top: calc(var(--header-h) + var(--s-2)); }
 .measure { max-width: var(--measure); }
 .page-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--s-2) var(--s-4); padding-block: var(--s-5) var(--s-5); }
 .page-head h1 { font: var(--t-page); letter-spacing: -0.01em; margin: 0; }
+/* the way back to the rabbits from a page of one's own: above its title, a phone's thumb away */
+.back-link {
+	display: inline-flex; align-items: center; gap: var(--s-1); min-height: var(--control-h); margin-top: var(--s-2);
+	font: var(--t-label); color: var(--ink-muted); text-decoration: none;
+}
+.back-link:hover { color: var(--ink); text-decoration: underline; }
+.back-link + .page-head { padding-top: var(--s-1); }
 .page-head .sub { margin: 0; font: var(--t-secondary); color: var(--ink-muted); }
 .page-head .end { margin-left: auto; display: flex; gap: var(--s-2); flex-wrap: wrap; }
 .group-title { font: var(--t-group); margin: 0; }
@@ -84,6 +91,7 @@ a { color: var(--accent); }
 	border: 0; background: transparent; cursor: pointer; color: var(--ink-muted);
 }
 .icon-btn:hover { background: var(--ground-raised); color: var(--ink); }
+.icon-btn[disabled] { opacity: 0.4; cursor: not-allowed; background: transparent; }
 /* a button that reads as a link: in the accent, underlined; `plain` in ink, underlined on
    hover; `quiet` muted */
 .link-btn {
@@ -283,7 +291,7 @@ kbd {
 .narrow .head .sub { font: var(--t-body); color: var(--ink-muted); }
 .narrow .more { display: grid; gap: var(--s-3); }
 .narrow .codes {
-	margin: 0; padding: var(--s-3) var(--s-4) var(--s-3) var(--s-6); display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+	margin: 0; padding: var(--s-3) var(--s-4) var(--s-3) var(--s-7); display: grid; grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
 	gap: var(--s-2) var(--s-5); background: var(--ground); border-radius: var(--radius-m); font-size: 1rem;
 }
 
