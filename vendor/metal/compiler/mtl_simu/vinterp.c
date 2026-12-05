@@ -14,6 +14,7 @@
 #include "common.h"
 #endif
 #include"vnet.h"
+#include"lapin.h"
 
 /*
 #include"vbc_str.h"
@@ -1321,6 +1322,101 @@ void interpGo()
 				break;
 			case OPnetRssi:
 				VPUSH(INTTOVAL(netRssi()));
+				break;
+			// lapin 0.2's natives: lapin.c (real hashes, a plaintext TLS stand-in)
+			case OPhmacSha256:
+				{
+					int msg=VALTOPNT(VPULL());
+					int key=VALTOPNT(VSTACKGET(0));
+					if ((key==NIL)||(msg==NIL)) VSTACKSET(0,NIL);
+					else
+					{
+						unsigned char h[32];
+						lapinHmacSha256((unsigned char*)VSTARTBIN(key),VSIZEBIN(key),
+							(unsigned char*)VSTARTBIN(msg),VSIZEBIN(msg),h);
+						VSTACKSET(0,PNTTOVAL(VMALLOCSTR((char*)h,32)));
+					}
+				}
+				break;
+			case OPsha256:
+				{
+					int msg=VALTOPNT(VSTACKGET(0));
+					if (msg==NIL) VSTACKSET(0,NIL);
+					else
+					{
+						unsigned char h[32];
+						lapinSha256((unsigned char*)VSTARTBIN(msg),VSIZEBIN(msg),h);
+						VSTACKSET(0,PNTTOVAL(VMALLOCSTR((char*)h,32)));
+					}
+				}
+				break;
+			case OPcteq:
+				{
+					int b=VALTOPNT(VPULL());
+					int a=VALTOPNT(VSTACKGET(0));
+					if ((a==NIL)||(b==NIL)) VSTACKSET(0,INTTOVAL(0));
+					else VSTACKSET(0,INTTOVAL(lapinCteq((unsigned char*)VSTARTBIN(a),VSIZEBIN(a),
+						(unsigned char*)VSTARTBIN(b),VSIZEBIN(b))));
+				}
+				break;
+			case OPtlsStart:
+				{
+					int s=VALTOPNT(VSTACKGET(0));
+					VSTACKSET(0,INTTOVAL((s==NIL)?lapinTlsStart("",0)
+						:lapinTlsStart(VSTARTBIN(s),VSIZEBIN(s))));
+				}
+				break;
+			case OPtlsPut:
+			case OPtlsSend:
+				{
+					int len=VPULL();
+					int index=VPULL();
+					int buf=VALTOPNT(VPULL());
+					int slot=VALTOINT(VSTACKGET(0));
+					int r;
+					char* p="";
+					int size=0;
+					index=(index==NIL)?0:VALTOINT(index);
+					if (buf!=NIL) { p=VSTARTBIN(buf); size=VSIZEBIN(buf); }
+					if (index<0) index=0;
+					if (index>size) index=size;
+					len=(len==NIL)?size-index:VALTOINT(len);
+					if (len>size-index) len=size-index;
+					if (len<0) len=0;
+					if (op==OPtlsPut) r=lapinTlsPut(slot,(unsigned char*)p+index,len);
+					else r=lapinTlsSend(slot,(unsigned char*)p+index,len);
+					VSTACKSET(0,INTTOVAL(r));
+				}
+				break;
+			case OPtlsGet:
+			case OPtlsRecv:
+				{
+					static unsigned char lapin_buf[LAPIN_TLS_REC+LAPIN_TLS_OUT];
+					int slot=VALTOINT(VSTACKGET(0));
+					int n=(op==OPtlsGet)?lapinTlsGet(slot,lapin_buf,LAPIN_TLS_OUT)
+						:lapinTlsRecv(slot,lapin_buf,LAPIN_TLS_REC);
+					if (n<0) VSTACKSET(0,NIL);
+					else VSTACKSET(0,PNTTOVAL(VMALLOCSTR((char*)lapin_buf,n)));
+				}
+				break;
+			case OPtlsState:
+				VSTACKSET(0,INTTOVAL(lapinTlsState(VALTOINT(VSTACKGET(0)))));
+				break;
+			case OPtlsClose:
+				VSTACKSET(0,INTTOVAL(lapinTlsClose(VALTOINT(VSTACKGET(0)))));
+				break;
+			case OPkeysSet:
+			case OPkeysRotate:
+				{
+					int b=VALTOPNT(VPULL());
+					int a=VALTOPNT(VSTACKGET(0));
+					char* pa=(a==NIL)?"":VSTARTBIN(a);
+					char* pb=(b==NIL)?"":VSTARTBIN(b);
+					int la=(a==NIL)?0:VSIZEBIN(a);
+					int lb=(b==NIL)?0:VSIZEBIN(b);
+					VSTACKSET(0,INTTOVAL((op==OPkeysSet)?lapinKeysSet(pa,la,pb,lb)
+						:lapinKeysRotate(pa,la,pb,lb)));
+				}
 				break;
 			default:
 				consolestr("unknown opcode ");consoleint(op);
