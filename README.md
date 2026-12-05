@@ -285,7 +285,9 @@ for the code clapier prints at start. Mail (address checks, recovery
 links, notices, invitations) goes through the operator's own JMAP server,
 a Stalwart API key as its token; without one, nothing that needs mail is
 offered. How it works: [docs/accounts.md](docs/accounts.md); what is
-kept and for how long: [docs/privacy.md](docs/privacy.md).
+kept and for how long: [docs/privacy.md](docs/privacy.md). Behind Caddy,
+the rabbits on plain HTTP and the browsers on HTTPS, as the first
+community clapier runs: [docs/hosting.md](docs/hosting.md).
 
 ## From source
 
