@@ -21,7 +21,8 @@
 // or 503 with Retry-After) gets it. A server that does not speak
 // line (an older clapier) is asked again every ten minutes only.
 //
-// Authenticity, not secrecy (the rabbit cannot do TLS): a rabbit that
+// Authenticity, and secrecy only over TLS (a rabbit with a pin calls
+// inside it, tls.mtl; the plain line hides nothing): a rabbit that
 // holds a key for its server proves it, and has the server prove it,
 // at every call, under a key fresh to that call. After that, the
 // frames that carry authority (orders, keys) must bear a 16-byte
