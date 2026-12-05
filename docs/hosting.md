@@ -214,7 +214,16 @@ Every step says what should be seen; anything else, stop there.
    With mail, every new account must give an address and prove it before
    claiming a rabbit; the admin is not asked.
 
-9. **The voice** (optional; it can come later, clapier runs without it):
+9. **A voice from one rabbit to its partner** needs LAME on the host and
+   nothing else: it comes with `just apply yuki --tags base`
+   (`mailing-infra`'s `base_packages_extra`), clapier finds `lame` on its
+   path at start and runs it as a separate program, under its own unit's
+   protections. `/api/partners` says `"voice": true` to someone signed in;
+   without LAME, partners send sounds of their library only
+   (docs/partners.md). No `voice.env`, no Piper for this.
+
+   **The voice that reads** (optional; it can come later, clapier runs
+   without it, and the landing says "soon" of it meanwhile):
    the talking clock, "make it say" and the weather said. Piper 1.9.0
    (GPL-3.0-or-later, run as a separate program, never linked), the voices
    `fr_FR-siwis-medium` and `en_GB-cori-medium` (CC BY 4.0), LAME for the
