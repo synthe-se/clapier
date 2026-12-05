@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **What a rabbit does by itself** (docs/services.md): per rabbit,
+  services on or off with their settings, in its household's hands only.
+  It sleeps at night at each weekday's hours (lights off, ears down,
+  silent; put to sleep or woken by hand), shows the weather on its belly
+  in six patterns (Open-Meteo, no key), says the hour after its own
+  chime and what someone typed, with a voice on the server itself
+  (Piper, run beside clapier, optional: `--piper`, `--voices`, `lame`).
+  One scheduler, never hours late; the voice one sentence at a time, at
+  the lowest priority, every sentence made once for every rabbit.
+
 - **Accounts**: each person their own rabbit or rabbits, all on one
   clapier. An account belongs to households (as owner or invited member);
   a household owns rabbits; nobody sees or drives another household's

@@ -39,6 +39,8 @@ http = "1"
 http-body-util = "0.1"
 # outgoing mail goes through JMAP over HTTPS: hyper's client (axum already carries hyper),
 # rustls with ring, the system's trust roots
+# the services' hours: time zones from the system's database (bundled on Windows)
+jiff = "1.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }

@@ -1,0 +1,50 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mac AS \"mac!\", tz, lang FROM rabbit_clock ORDER BY mac",
+  "describe": {
+    "columns": [
+      {
+        "name": "mac!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbit_clock",
+            "name": "mac"
+          }
+        }
+      },
+      {
+        "name": "tz",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbit_clock",
+            "name": "tz"
+          }
+        }
+      },
+      {
+        "name": "lang",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rabbit_clock",
+            "name": "lang"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 0
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f8cc2c6526d5b50270861198cec076aa9981da73f97cba5b050fb0ae04434665"
+}

@@ -66,6 +66,47 @@ async fn a_rabbit_is_seen_by_its_household_only() {
 }
 
 #[tokio::test]
+async fn services_survive_a_restart_and_go_with_their_rabbit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = "0019db000001";
+    {
+        let store = Store::open(dir.path()).await.unwrap();
+        let mut d = store.write().await.unwrap();
+        let (lea, _, h1, _) = two_households(&mut d).await;
+        // nobody's rabbit has no services
+        assert_eq!(
+            d.set_service(mac, "clock", true, "{}").await.unwrap_err(),
+            "unknown_rabbit".into()
+        );
+        d.claim(mac, &h1, Some(&lea)).await.unwrap();
+        d.set_service(mac, "clock", true, "{}").await.unwrap();
+        d.set_service(mac, "sleep", false, r#"{"days":[]}"#)
+            .await
+            .unwrap();
+        d.set_clock(mac, "Europe/Paris", "fr").await.unwrap();
+        d.service_ran(mac, "clock", 1_800_000_000).await.unwrap();
+        // set again: on, its last run kept
+        d.set_service(mac, "clock", false, "{}").await.unwrap();
+        d.commit().await.unwrap();
+        store.close().await;
+    }
+    let store = Store::open(dir.path()).await.unwrap();
+    let mut d = store.write().await.unwrap();
+    let rows = d.services_of(mac).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "clock");
+    assert!(!rows[0].enabled);
+    assert_eq!(rows[0].last_run, Some(1_800_000_000));
+    assert_eq!(d.all_services().await.unwrap().len(), 2);
+    assert_eq!(d.clock_of(mac).await.unwrap().unwrap().tz, "Europe/Paris");
+    assert!(d.set_clock(mac, "Europe/Paris", "de").await.is_err());
+    // let go: its services and clock with it
+    d.release(mac).await.unwrap();
+    assert!(d.services_of(mac).await.unwrap().is_empty());
+    assert!(d.all_clocks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_rabbit_let_go_loses_its_key() {
     for (store, _dir) in both().await {
         let mut d = store.write().await.unwrap();
@@ -294,7 +335,12 @@ async fn pragma(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn from_an_empty_file_and_from_each_earlier_version() {
     let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    assert_eq!(versions, [1, 2, 3, 4], "a new migration gets its test here");
+    // 5 is another branch's (natives): numbers are given out, not taken in turn
+    assert_eq!(
+        versions,
+        [1, 2, 3, 4, 6],
+        "a new migration gets its test here"
+    );
     // from nothing at all
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -305,7 +351,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.commit().await.unwrap();
     }
     let h = store.health().await.unwrap();
-    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (4, 2, 1));
+    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (6, 2, 1));
     store.close().await;
     #[cfg(unix)]
     {
@@ -316,7 +362,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
     }
     // from each earlier step, as databases of before were made: without
     // incremental auto_vacuum, with a row to keep
-    for at in 1..=3 {
+    for at in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let pool = raw(&dir.path().join("clapier.db")).await;
         MIGRATOR.run_to(at, &pool).await.unwrap();
@@ -344,11 +390,17 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.audit(&Entry::new("after")).await.unwrap();
         d.commit().await.unwrap();
         let h = store.health().await.unwrap();
-        assert_eq!((h.schema, h.auto_vacuum), (4, 2), "from step {at}");
+        assert_eq!((h.schema, h.auto_vacuum), (6, 2), "from step {at}");
         assert!(
             store.maintain().await.is_ok(),
             "the maintenance table is there"
         );
+        let mut d = store.read().await.unwrap();
+        assert!(
+            d.all_services().await.unwrap().is_empty(),
+            "the services' table is there"
+        );
+        drop(d);
         store.close().await;
     }
 }
@@ -374,7 +426,7 @@ async fn the_vacuum_step_survives_an_interruption() {
     pool.close().await;
     let store = Store::open(dir.path()).await.unwrap();
     let h = store.health().await.unwrap();
-    assert_eq!((h.schema, h.auto_vacuum), (4, 2));
+    assert_eq!((h.schema, h.auto_vacuum), (6, 2));
 }
 
 /// Many accounts, each with something to weigh, then all deleted.
