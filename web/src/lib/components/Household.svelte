@@ -4,6 +4,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { api, type Household, type Invited, type Role } from '#lib/api.ts';
 	import { locale } from '#lib/i18n.svelte.ts';
+	import { route } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import ConfirmDialog from './ConfirmDialog.svelte';
@@ -70,6 +71,7 @@
 </script>
 
 <div class="page settings">
+	<a class="back-link" href="/" onclick={(e) => route.follow(e, 'burrow')}><Icon name="chevron-left" size={16} />{m.rabbits_title()}</a>
 	<div class="page-head">
 		<h1>{m.household_title()}</h1>
 		<p class="sub">{m.household_lead()}</p>

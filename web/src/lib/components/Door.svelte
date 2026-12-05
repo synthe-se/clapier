@@ -4,6 +4,7 @@
 	// from this very page and none other: a passkey where the page is a secure context at the
 	// burrow's public origin, a password where the burrow allows them (a home clapier on plain
 	// HTTP), else a link to where passkeys work.
+	import { tick } from 'svelte';
 	import { m } from '#lib/paraglide/messages.js';
 	import { api } from '#lib/api.ts';
 	import { errorText } from '#lib/errors.ts';
@@ -59,7 +60,11 @@
 	function submit(e: SubmitEvent) {
 		e.preventDefault();
 		tried = true;
-		if (mode !== 'signin' && (loginProblem || passwordProblem || emailProblem)) return;
+		if (mode !== 'signin' && (loginProblem || passwordProblem || emailProblem)) {
+			// the first field to put right, its problem read with it (WCAG 3.3.1)
+			void tick().then(() => document.querySelector<HTMLElement>('.narrow form [aria-invalid="true"]')?.focus());
+			return;
+		}
 		const mail = email.trim() || undefined;
 		if (mode === 'signin') {
 			if (password) return run(() => who.signIn(login.trim(), secret));
