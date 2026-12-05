@@ -133,7 +133,7 @@ weather is shown, not said.
     from ten to the hour, once per language and zone in use, so at :00 a
     hundred rabbits are served one file and the voice has nothing to do;
   - typed sentences: 200 characters, twelve gestures a minute per
-    person, twenty sentences an hour per household; kept two days, the
+    person, twenty sentences an hour per household; kept a day, the
     hours forty, by last use.
 - **One process per sentence, not a resident one.** Measured on
   2026-12-05 with piper-tts 1.9.0 and `fr_FR-siwis-medium` (Apple M1 Max,
@@ -181,7 +181,9 @@ has none.
   (`crates/clapier/tests/services.rs`); the wall; the store across a
   restart and a rabbit let go; the web section in a real Chrome against a
   stand-in rabbit and a stand-in Open-Meteo (`just services-e2e`), with
-  the real Piper 1.9.0 and LAME 4.0: every MP3 frame checked.
+  the real Piper 1.9.0 and LAME 4.0: an hour said is 19,440 bytes, 90
+  frames, every one MPEG-1 Layer III, 32 kHz, mono, 48 kbit/s; what was
+  typed for one rabbit is refused to another (2026-12-05).
 - **Not proven: a real rabbit.** No service has run on a Nabaztag yet:
   whether its 2006 decoder plays these MP3s well, whether `ears 8 8` is
   "down" on every rabbit, how the belly colours look through its plastic.

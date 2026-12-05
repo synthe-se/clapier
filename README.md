@@ -300,7 +300,7 @@ overlay/rabbits/<mac>/vl/     one rabbit's own: its bc.jsp, its choreographies
 overlay/rabbits/<mac>/name    what you called it
 overlay/rabbits/<mac>/ears-up where its ears stand when they are up
 overlay/common/vl/.voice/     what the voice said for everyone (the hours), kept 40 days
-overlay/households/<id>/vl/.voice/  what was typed for a household's rabbits, kept 2 days
+overlay/households/<id>/vl/.voice/  what was typed for a household's rabbits, kept a day
 overlay/state/clapier.db      accounts, households, sessions, the audit trail (SQLite, private)
 ```
 

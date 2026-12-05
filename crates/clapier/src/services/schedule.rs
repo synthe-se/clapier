@@ -26,7 +26,7 @@ pub const REASSERT: Duration = Duration::from_secs(30 * 60);
 pub const REDRAW: Duration = Duration::from_secs(30 * 60);
 /// How long what was said stays on disk, by last use.
 pub const KEEP_HOURS: Duration = Duration::from_secs(40 * 24 * 3600);
-pub const KEEP_TYPED: Duration = Duration::from_secs(2 * 24 * 3600);
+pub const KEEP_TYPED: Duration = Duration::from_secs(24 * 3600);
 
 /// What the scheduler last did to a rabbit.
 #[derive(Clone, Debug, Default)]

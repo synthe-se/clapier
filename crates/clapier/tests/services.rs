@@ -366,6 +366,19 @@ async fn what_is_typed_is_said_and_kept_for_its_household() {
     assert_eq!(a.status, 200);
     let a = common::send(h.b.addr, "GET", &format!("{path}?m={POMPON}"), &[], b"").await;
     assert_eq!(a.status, 404);
+    // the export carries its clock and services, Léa's only
+    let tar =
+        String::from_utf8_lossy(&h.lea.get(&h.b, "/api/account/export").await.body).into_owned();
+    assert!(
+        tar.contains("Europe/Paris") && tar.contains(GAREN),
+        "Léa's export has Garen's clock"
+    );
+    let tar =
+        String::from_utf8_lossy(&h.tom.get(&h.b, "/api/account/export").await.body).into_owned();
+    assert!(
+        !tar.contains(GAREN) && !tar.contains("Europe/Paris"),
+        "Tom's export has nothing of Garen"
+    );
     // and it is not among the household's sounds
     let sounds = h.lea.get(&h.b, "/api/status").await.json()["sounds"].to_string();
     assert!(!sounds.contains(".voice"), "{sounds}");
