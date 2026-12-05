@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "SELECT id AS \"id!\" FROM accounts\n               WHERE email IS NOT NULL AND email_verified = 0 AND admin = 0 AND created < ?1",
+  "query": "SELECT id AS \"id!\" FROM accounts\n               WHERE email IS NOT NULL AND email_verified = 0 AND admin = 0 AND created < ?1\n                 AND email_since IS NOT NULL AND email_since <= created + 60",
   "describe": {
     "columns": [
       {
@@ -22,5 +22,5 @@
       false
     ]
   },
-  "hash": "f878e095a24162dd0f32025a20ffff97ef88cdcad9efad2bd5ef5ec0e1cae967"
+  "hash": "f71004e1aa4dd75af946881f1f90ae3ced770b8d7625066f1114f62aafeda481"
 }

@@ -230,25 +230,30 @@ async fn an_address_never_verified_is_forgotten_after_two_days() {
         let late = d.create_account("Late").await.unwrap();
         let fresh = d.create_account("Fresh").await.unwrap();
         let good = d.create_account("Good").await.unwrap();
-        for id in [&admin, &late, &fresh, &good] {
+        let moved = d.create_account("Moved").await.unwrap();
+        for id in [&admin, &late, &fresh, &good, &moved] {
             d.set_email(id, Some(&format!("{id}@example.org")))
                 .await
                 .unwrap();
         }
-        d.verify_email(&good, &format!("{good}@example.org"))
-            .await
-            .unwrap();
+        for id in [&good, &moved] {
+            d.verify_email(id, &format!("{id}@example.org"))
+                .await
+                .unwrap();
+        }
         d.create_household("Late", &late).await.unwrap();
         d.commit().await.unwrap();
         // three days ago
         let old = clapier_accounts::now() as i64 - 3 * 24 * 3600;
-        for id in [&admin, &late, &good] {
+        for id in [&admin, &late, &good, &moved] {
             let id = id.to_string();
             let mut d = store.write().await.unwrap();
             d.backdate(&id, old).await;
             d.commit().await.unwrap();
         }
+        // a verified account of long standing changes its address today
         let mut d = store.write().await.unwrap();
+        d.set_email(&moved, Some("new@example.org")).await.unwrap();
         let removed = d.purge_unverified().await.unwrap();
         assert_eq!(removed.households.len(), 1, "its household went with it");
         assert!(d.account(&late).await.unwrap().is_none());
@@ -257,6 +262,10 @@ async fn an_address_never_verified_is_forgotten_after_two_days() {
             "two days to verify"
         );
         assert!(d.account(&good).await.unwrap().is_some());
+        assert!(
+            d.account(&moved).await.unwrap().is_some(),
+            "a new address not verified yet loses nothing"
+        );
         assert!(
             d.account(&admin).await.unwrap().is_some(),
             "the first account is never purged"

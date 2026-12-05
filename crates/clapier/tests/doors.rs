@@ -401,3 +401,83 @@ async fn an_address_never_proven_is_forgotten_after_two_days() {
     assert!(!dir.exists(), "with its household's files");
     assert!(common::account(&b, "Admin").await.is_some());
 }
+
+/// An invitation-only clapier: strangers knocking from many addresses
+/// spend their own budgets, never the whole clapier's, so the person who
+/// was invited still gets in.
+#[tokio::test]
+async fn strangers_cannot_lock_out_the_invited() {
+    let b = burrow(|c| {
+        c.hosted = true;
+        c.public_origin = Some("https://clapier.example".into());
+        c.passwords = true;
+        c.registration = clapier::Registration::Invite;
+    })
+    .await;
+    for i in 0..80 {
+        let a = register(
+            &b,
+            &format!("198.51.100.{i}"),
+            "intrus",
+            "carotte des bois",
+            "",
+        )
+        .await;
+        assert_eq!(a.code(), "invitation_needed", "{i}");
+    }
+    // the operator, with the code printed at start, from another address
+    let code = b.app.setup_code.clone().unwrap();
+    let a = send(
+        b.addr,
+        "POST",
+        "/api/setup",
+        &[
+            ("x-forwarded-for", "192.0.2.10".into()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": "Admin", "password": "carotte des bois", "code": code })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let cookie = a
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: __Host-clapier="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let admin = Person {
+        csrf: Some(csrf(&b, &cookie).await),
+        cookie: Some(cookie),
+    };
+    let inv = call(
+        &b,
+        &admin,
+        "192.0.2.10",
+        "POST",
+        "/api/clapier/invitations",
+        json!({}),
+    )
+    .await;
+    assert_eq!(inv.status, 200, "{}", inv.text());
+    let token = inv.json()["token"].as_str().unwrap().to_string();
+    // the invited person, from yet another address, gets in
+    let a = send(
+        b.addr,
+        "POST",
+        "/api/register",
+        &[
+            ("x-forwarded-for", "203.0.113.50".into()),
+            ("content-type", "application/json".into()),
+        ],
+        json!({ "login": "Léa", "password": "carotte des champs", "invitation": token })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(a.status, 200, "the invited person got in: {}", a.text());
+}
