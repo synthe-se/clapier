@@ -24,7 +24,7 @@ export const SECURITY = { wpa2: 64, wpa: 32, wep: 16, open: 0 } as const;
 export type Security = keyof typeof SECURITY;
 
 export type Probe = 'idle' | 'looking' | 'found' | 'missing';
-export type Flash = 'ready' | 'sending' | 'checking' | 'done' | 'refused' | 'unsure' | 'interrupted' | 'away';
+export type Flash = 'ready' | 'sending' | 'checking' | 'done' | 'refused' | 'unsure' | 'interrupted' | 'away' | 'blocked';
 export type Wifi = 'waiting' | 'form' | 'sending' | 'sent' | 'away';
 
 /**
@@ -118,7 +118,7 @@ export type Event =
 	| { type: 'lost' }
 	| { type: 'flash' }
 	| { type: 'posted' }
-	| { type: 'flashed'; outcome: 'done' | 'refused' | 'unsure' }
+	| { type: 'flashed'; outcome: 'done' | 'refused' | 'unsure' | 'blocked' }
 	| { type: 'formSent' }
 	| { type: 'told'; took: boolean; at: number }
 	| { type: 'wifi'; ssid: string; security: Security }
@@ -154,7 +154,8 @@ export function next(s: State, e: Event): State {
 			return { ...s, step: STEPS[i - 1], probe: 'idle' };
 		}
 		case 'road':
-			return { ...s, road: e.road };
+			// a flash the browser kept from leaving is tried again by the other road
+			return { ...s, road: e.road, flash: s.flash === 'blocked' ? 'ready' : s.flash };
 		case 'probe':
 			if (s.step !== 'join' && s.step !== 'wifi') return s;
 			return { ...s, probe: 'looking' };
@@ -241,11 +242,13 @@ export function flashOutcome(answered: boolean, stillThere: boolean): 'done' | '
 
 /**
  * The road that applies here. A page served over plain HTTP (clapier at home) may fetch the
- * rabbit directly; over HTTPS only Chromium lets it through (Local Network Access, after
- * asking), and every other browser needs the forms, sent from a new tab.
+ * rabbit directly. Over HTTPS a browser lets it through only by Local Network Access, when
+ * the person allows it (`local`: granted, or still to be asked); refused, or in a browser
+ * without it, the page cannot reach the rabbit at all, and the person goes to the rabbit's
+ * own pages in a new tab.
  */
-export function road(protocol: string, chromium: boolean): Road {
-	return protocol === 'http:' || chromium ? 'direct' : 'form';
+export function road(protocol: string, local: 'granted' | 'prompt' | 'denied' | 'unknown'): Road {
+	return protocol === 'http:' || local === 'granted' || local === 'prompt' ? 'direct' : 'form';
 }
 
 /**

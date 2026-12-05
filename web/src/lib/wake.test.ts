@@ -160,9 +160,13 @@ describe('the rabbit’s verdict', () => {
 	});
 
 	it('is fetched directly over HTTP and from Chromium, by forms elsewhere', () => {
-		expect(road('http:', false)).toBe('direct');
-		expect(road('https:', true)).toBe('direct');
-		expect(road('https:', false)).toBe('form');
+		expect(road('http:', 'unknown')).toBe('direct');
+		expect(road('http:', 'denied')).toBe('direct');
+		expect(road('https:', 'granted')).toBe('direct');
+		expect(road('https:', 'prompt')).toBe('direct');
+		// refused, or a browser that has no such permission: the page cannot reach the rabbit
+		expect(road('https:', 'denied')).toBe('form');
+		expect(road('https:', 'unknown')).toBe('form');
 	});
 });
 

@@ -16,6 +16,27 @@ const browser: Wire = {
 };
 
 /**
+ * What the browser lets this page do on the local network (Chromium's Local Network Access,
+ * a permission asked at the first request): `unknown` where the browser has no such thing.
+ * Denied, every request to the rabbit fails at once, exactly as a rabbit gone away would
+ * look: the page must ask before believing a silence.
+ */
+export type Local = 'granted' | 'prompt' | 'denied' | 'unknown';
+
+export async function localAccess(): Promise<Local> {
+	if (typeof navigator === 'undefined' || !navigator.permissions) return 'unknown';
+	for (const name of ['local-network-access', 'local-network']) {
+		try {
+			const state = (await navigator.permissions.query({ name } as never)).state;
+			if (state === 'granted' || state === 'prompt' || state === 'denied') return state;
+		} catch {
+			// not a permission this browser knows
+		}
+	}
+	return 'unknown';
+}
+
+/**
  * Where the rabbit answers: 192.168.0.1, always. `?rabbit=127.0.0.1:PORT` moves it for the
  * browser test's stand-in, and only to this machine (the policy keeps it out of reach
  * otherwise anyway).

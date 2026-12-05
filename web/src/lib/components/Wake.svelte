@@ -14,7 +14,7 @@
 	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
-	import { claimField, keysToSend, newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
+	import { claimField, keysToSend, newcomer, serverField, serverOk, setupFields, setupUrl, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
 	import Claim from './Claim.svelte';
 	import Icon from './Icon.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
@@ -113,14 +113,21 @@
 	}
 	const ready = $derived(wake.carry === 'ready' && serverOk(s.server) && !editing);
 
-	// ── steps 3 to 5 by forms sent from a new tab, for browsers that keep the page from the rabbit ──
-	const fill = (input: HTMLInputElement) => {
-		const file = wake.file();
-		if (!file) return;
-		const pick = new DataTransfer();
-		pick.items.add(file);
-		input.files = pick.files;
-	};
+	// ── steps 3 to 5 through the rabbit's own pages in a new tab, for browsers that keep this
+	// page from the rabbit: plain links only (a browser lets a person go to an HTTP page; it
+	// does not let an HTTPS page send one a form), lapin kept as a file to choose there ──
+	const lapinFile = $derived(wake.sim ? wake.file() : null);
+	let lapinUrl = $state<string | null>(null);
+	$effect(() => {
+		if (!lapinFile) return;
+		const url = URL.createObjectURL(lapinFile);
+		lapinUrl = url;
+		return () => URL.revokeObjectURL(url);
+	});
+	let kept = $state(false);
+	// the browser refused this page the local network (asked again after each silence)
+	const refused = $derived(location.protocol === 'https:' && wake.local === 'denied');
+	const midGesture = $derived(s.flash === 'sending' || s.flash === 'checking' || s.wifi === 'sending');
 	const confirmJoined = () => {
 		wake.go({ type: 'probe' });
 		wake.go({ type: 'probed', there: true });
@@ -164,9 +171,12 @@
 			return;
 		}
 		if (s.road === 'form') {
-			// the browser sends it from a new tab; the person says what that tab showed
+			// the rabbit's own page, opened in a new tab with what it must keep; the person says
+			// what that tab showed
+			e.preventDefault();
+			window.open(setupUrl(wake.base, setupFields(ssid, key, security, field ?? s.server, keysToSend(s))), '_blank', 'noopener');
 			wake.s = { ...wake.s, ssid, security };
-			queueMicrotask(() => wake.go({ type: 'formSent' }));
+			wake.go({ type: 'formSent' });
 			return;
 		}
 		e.preventDefault();
@@ -358,6 +368,11 @@
 						<p>{m.wake_join_body()}</p>
 						<p class="hint">{m.wake_join_hint()}</p>
 						{#if s.road === 'direct'}
+							{#if refused}
+								<p class="banner warn"><Icon name="circle-alert" /><span>{m.wake_local_refused()}</span></p>
+							{:else if wake.local === 'prompt' && location.protocol === 'https:'}
+								<p class="callout">{m.wake_local_ask()}</p>
+							{/if}
 							{#if s.probe === 'looking'}
 								<p class="status" role="status"><Icon name="loader-circle" busy />{m.wake_join_looking()}</p>
 							{:else if s.probe === 'missing'}
@@ -397,14 +412,22 @@
 									<button class="btn primary big" onclick={() => wake.flash()}><Icon name="cpu" />{s.flash === 'refused' ? m.wake_flash_again() : m.wake_flash_title()}</button>
 								</div>
 							{:else}
-								<form method="post" action="{wake.base}/c" enctype="multipart/form-data" target="_blank" onsubmit={() => queueMicrotask(() => wake.go({ type: 'formSent' }))}>
-									<input type="file" name="firmware" hidden {@attach fill} />
-									<p class="hint">{m.wake_flash_form_body()}</p>
-									<div class="actions">
-										<button type="button" class="btn ghost" onclick={() => wake.go({ type: 'back' })}>{m.wake_back()}</button>
-										<button class="btn primary big"><Icon name="external-link" />{m.wake_flash_form_go()}</button>
-									</div>
-								</form>
+								<ol class="by-hand">
+									<li>
+										<span>{m.wake_flash_form_keep()}</span>
+										{#if lapinUrl && lapinFile}
+											<a class="btn" href={lapinUrl} download={lapinFile.name} onclick={() => (kept = true)}><Icon name="download" />{m.wake_flash_form_keep_go({ file: lapinFile.name })}</a>
+										{/if}
+									</li>
+									<li>
+										<span>{m.wake_flash_form_body()}</span>
+										<a class="btn primary big" href="{wake.base}/u.htm" target="_blank" rel="noopener" onclick={() => queueMicrotask(() => wake.go({ type: 'formSent' }))}><Icon name="external-link" />{m.wake_flash_form_go()}</a>
+									</li>
+								</ol>
+								{#if !kept}<p class="hint">{m.wake_flash_form_first()}</p>{/if}
+								<div class="actions">
+									<button type="button" class="btn ghost" onclick={() => wake.go({ type: 'back' })}>{m.wake_back()}</button>
+								</div>
 							{/if}
 						{:else if s.flash === 'sending' || s.flash === 'checking'}
 							<p class="warn-text">{m.wake_flash_keep()}</p>
@@ -419,6 +442,13 @@
 							<div class="bar" aria-hidden="true"><i></i></div>
 							<p class="hint clock">{m.wake_flash_clock({ elapsed: wake.elapsed, expected: FLASH_S })}</p>
 							{#if slow}<p class="hint">{m.wake_flash_slow()}</p>{/if}
+						{:else if s.flash === 'blocked'}
+							<p class="banner warn"><Icon name="circle-alert" /><span>{m.wake_flash_blocked()}</span></p>
+							<p class="hint">{m.wake_local_refused()}</p>
+							<div class="actions">
+								<button class="btn" onclick={() => wake.flash()}><Icon name="cpu" />{m.wake_flash_again()}</button>
+								<button class="btn primary" onclick={() => wake.go({ type: 'road', road: 'form' })}><Icon name="external-link" />{m.wake_road_form_go()}</button>
+							</div>
 						{:else if s.flash === 'done'}
 							<p class="banner ok"><Icon name="check" /><span>{m.wake_flash_done()}</span></p>
 							<p class="hint">{m.wake_flash_done_hint()}</p>
@@ -643,6 +673,10 @@
 		</details>
 	{/if}
 
+	{#if s.step !== 'prepare' && !midGesture}
+		<p class="hint foot"><button class="link-btn quiet" onclick={() => wake.again()}>{m.wake_restart()}</button></p>
+	{/if}
+
 	<p class="hint foot">{m.wake_foot()} <a href="https://github.com/uplg/nabgcc" target="_blank" rel="noopener">github.com/uplg/nabgcc</a></p>
 </div>
 
@@ -689,6 +723,8 @@
 	.inline input { width: 100%; }
 	.inline .btn { min-height: var(--control-h); }
 
+	.by-hand { margin: 0; padding-left: var(--s-5); display: grid; gap: var(--s-4); }
+	.by-hand li { display: grid; gap: var(--s-2); justify-items: start; }
 	.phases { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s-2); }
 	.phases li { display: flex; align-items: center; gap: var(--s-2); color: var(--ink-muted); }
 	.phases li.now { color: var(--ink); font-weight: 600; }

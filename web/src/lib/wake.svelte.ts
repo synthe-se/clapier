@@ -3,7 +3,7 @@
 
 import { api, ApiError, type ClaimTokenState, type Wake } from '#lib/api.ts';
 import { forgetState, keepImage, loadImage, loadState, saveState } from '#lib/wake-store.ts';
-import { postFirmware, present, rabbitBase, sendSetup, stillThere } from '#lib/wake-rabbit.ts';
+import { localAccess, postFirmware, present, rabbitBase, sendSetup, stillThere, type Local } from '#lib/wake-rabbit.ts';
 import { claimField, decodeSim, fieldOf, flashOutcome, fresh, isSim, keysToSend, next, road, setupFields, type Event, type Security, type State } from '#lib/wake.ts';
 
 /** How long a flash usually takes, from a rabbit on an older firmware, in seconds. */
@@ -25,6 +25,8 @@ class WakeFlow {
 	offline = $state(false);
 	/** Where the rabbit that called with the flow's claim token stands, once asked. */
 	claimState = $state<ClaimTokenState | null>(null);
+	/** What the browser lets this page do on the local network, as last asked. */
+	local = $state<Local>('unknown');
 	/** Where the rabbit answers. */
 	readonly base = typeof location === 'undefined' ? 'http://192.168.0.1' : rabbitBase(location.search);
 	#started = false;
@@ -41,7 +43,11 @@ class WakeFlow {
 		if (this.#started) return;
 		this.#started = true;
 		const kept = loadState();
-		this.s = kept ?? fresh(road(location.protocol, 'userAgentData' in navigator));
+		this.local = await localAccess();
+		const can = road(location.protocol, this.local);
+		this.s = kept ?? fresh(can);
+		// a flow kept from a day the browser let the page through, or begun before it refused
+		if (can === 'form' && this.s.road === 'direct') this.go({ type: 'road', road: 'form' });
 		const image = await loadImage();
 		if (image && isSim(image.sim)) {
 			this.sim = image.sim;
@@ -108,8 +114,16 @@ class WakeFlow {
 	/** Is the rabbit there, in setup mode? */
 	async probe() {
 		this.go({ type: 'probe' });
-		const there = await present(this.base);
+		// the browser may ask the person first: its question must have time to be answered
+		const there = await present(this.base, this.local === 'prompt' ? 60_000 : 6000);
+		if (!there) await this.refused();
 		this.go({ type: 'probed', there });
+	}
+
+	/** After a silence: was it the browser's refusal? Then nothing reached the rabbit. */
+	async refused(): Promise<boolean> {
+		this.local = await localAccess();
+		return location.protocol === 'https:' && this.local === 'denied';
 	}
 
 	/** Sends lapin, then watches the rabbit go (it took it) or stay (it did not). */
@@ -118,6 +132,7 @@ class WakeFlow {
 		if (!file) return;
 		// the rabbit must be there before anything is said about what it did
 		if (!(await present(this.base))) {
+			await this.refused();
 			this.go({ type: 'lost' });
 			return;
 		}
@@ -127,6 +142,11 @@ class WakeFlow {
 		this.#clock = setInterval(() => (this.elapsed = Math.round((Date.now() - began) / 1000)), 1000);
 		try {
 			const answered = await postFirmware(this.base, file);
+			// a silence the browser made is not the rabbit taking lapin: nothing was sent
+			if (!answered && (await this.refused())) {
+				this.go({ type: 'flashed', outcome: 'blocked' });
+				return;
+			}
 			this.go({ type: 'posted' });
 			const still = answered ? true : await stillThere(this.base);
 			this.go({ type: 'flashed', outcome: flashOutcome(answered, still) });
@@ -139,6 +159,7 @@ class WakeFlow {
 	async sendWifi(ssid: string, key: string, security: Security) {
 		this.go({ type: 'wifi', ssid, security });
 		const answered = await sendSetup(this.base, setupFields(ssid, key, security, fieldOf(this.s), keysToSend(this.s)));
+		if (!answered) await this.refused();
 		this.go(answered ? { type: 'wifiSent', at: Date.now() } : { type: 'wifiFailed' });
 	}
 
