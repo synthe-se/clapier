@@ -32,7 +32,12 @@ guide for the day they are applied.
       Caddy binary is the pinned build with `caddy-ratelimit`
       (`caddy list-modules | grep rate_limit`).
 - [ ] The mailbox is wanted now or later (step 8), and its credential
-      will be made on Yuki only.
+      will be made on Yuki only; the voice now or later (step 9): it needs
+      the `services` branch merged and `just apply yuki --tags base` (LAME,
+      `python3-venv`).
+- [ ] The global change on Yuki's Caddy is accepted: request headers
+      within 10 s on every site (`servers { timeouts { read_header 10s } }`
+      in `yuki.Caddyfile.j2`).
 - [ ] A quiet hour: `just apply --tags caddy` reloads Caddy for every
       site on Yuki.
 
@@ -92,7 +97,9 @@ invite --bind 127.0.0.1:8383 --line-tls 0.0.0.0:4434`, the overlay, the
 garenne and lapin files, `--pulse-port 0 --poll-secs 0`; restart on
 failure; `ProtectSystem=strict`, home read-only but the overlay, no
 devices, no address family but IPv4, IPv6 and the local one, no new
-privileges, 512 MB and 16384 descriptors at most. Registration is **by
+privileges; half a core (`CPUQuota=50%`, clapier and its voice together),
+1 GB and 16384 descriptors at most. Mail from `secrets/mail.env`, the voice
+from `voice.env`, each read only when there. Registration is **by
 invitation** until the project is announced: the admin invites people
 from the web app.
 
@@ -117,8 +124,10 @@ Every step says what should be seen; anything else, stop there.
    `git log -p main..clapier`. It adds `roles/caddy/templates/sites/clapier.caddy.j2`,
    `clapier` in `caddy_sites`, the variables (`clapier_domain`,
    `clapier_address` 127.0.0.1:8383, `clapier_line_tls_port` 4434), ufw
-   4434/tcp, the A record, two probes, three backup sources, the docs.
-   Merge it into `main` when it reads right.
+   4434/tcp, the A record, two probes, three backup sources, LAME and
+   `python3-venv` for the voice, and one change for every site of the host:
+   request headers within 10 s (`yuki.Caddyfile.j2`); the docs. Merge it
+   into `main` when it reads right.
 
 2. **Check the host** (as `apps` on Yuki): nothing listens on 8383 or
    4434: `ss -ltn '( sport = :8383 or sport = :4434 )'` prints only its
@@ -131,8 +140,9 @@ Every step says what should be seen; anything else, stop there.
 
 4. **Firewall and Caddy**: `just check yuki --tags hardening,caddy`
    shows the ufw rule `4434/tcp clapier line over TLS`, the new file
-   `/etc/caddy/sites.d/clapier.caddy` (any other change is not
-   clapier's: look before going on); then
+   `/etc/caddy/sites.d/clapier.caddy` and, in `/etc/caddy/Caddyfile`, the
+   `servers { timeouts { read_header 10s } }` block (any other change is
+   not clapier's: look before going on); then
    `just apply yuki --tags hardening,caddy` (type `yuki`). Caddy gets
    its certificate at the first request: `curl -sI
    https://clapier.synthe.se/` answers `502` until clapier runs (the
@@ -196,12 +206,33 @@ Every step says what should be seen; anything else, stop there.
    With mail, every new account must give an address and prove it before
    claiming a rabbit; the admin is not asked.
 
-9. **Invite**: in the web app, the admin makes an invitation to the
+9. **The voice** (optional; it can come later, clapier runs without it):
+   the talking clock, "make it say" and the weather said. Piper 1.9.0
+   (GPL-3.0-or-later, run as a separate program, never linked), the voices
+   `fr_FR-siwis-medium` and `en_GB-cori-medium` (CC BY 4.0), LAME for the
+   MP3 (LGPL, a separate program).
+   - LAME and `python3-venv` on the host, from `mailing-infra`
+     (`base_packages_extra`): `just check yuki --tags base`, then `just
+     apply yuki --tags base`;
+   - `just publish-voice` here: Piper in a venv at `~/clapier/voice/piper`
+     (`pip install piper-tts==1.9.0`), the two voices in
+     `~/clapier/voice/voices` (from Hugging Face, `rhasspy/piper-voices`),
+     one sentence said and made an MP3 as a check (`the voice speaks: …
+     bytes`), then `~/clapier/voice.env` (`CLAPIER_PIPER`, `CLAPIER_VOICES`,
+     `CLAPIER_LAME`) and a restart, `active`;
+   - the journal says which languages the voice speaks (`a voice: fr,
+     en`), or why it has none. The unit keeps clapier and its voice to half
+     a core (`CPUQuota=50%`), one sentence at a time at `nice 19`.
+   Without `voice.env`, or with a clapier from before the services, the
+   voice is simply absent: nothing else changes. To take it away: remove
+   `voice.env`, restart.
+
+10. **Invite**: in the web app, the admin makes an invitation to the
    clapier (a `/join#…` link, or sent by mail once mail works), opens it
    in another browser or profile, and makes a second account: the
    invitation is used up, the new account is in.
 
-10. **A rabbit**: its server field is `clapier.synthe.se/vl` (the setup
+11. **A rabbit**: its server field is `clapier.synthe.se/vl` (the setup
     page gives it: `--advertise`). At its next start the boot fetches
     `http://clapier.synthe.se/vl/bc.jsp`; the journal says `🐰 adopted
     <mac>`, then `line up from <its public address>`; the owner claims
@@ -252,28 +283,50 @@ registration, recovery, claims) and only stop floods; a 429 carries
 `Retry-After`, which the line obeys. A household shares one address, and
 a carrier's NAT may share it between households:
 
-One address can carry dozens of rabbits (a collector) or hundreds of
-homes (a carrier's shared IPv4, CGNAT), so the rabbits' paths count per
-rabbit (the address and the `m=` every rabbit request carries) as well as
-per address, and the web app per session as well as per address. The
-template's header has the whole sizing.
+Every limit is keyed on the client's address alone (IPv6 by its /64),
+never on what the client writes: caddy-ratelimit gives every new key a
+ring of slots, with no cap on keys, so a key built from `m=` or a cookie
+would let random values fill Caddy's memory and take every site of the
+host down. Per rabbit and per session the limits are clapier's own, where
+the key is proven (sign-in, registration, recovery and claims per address
+and per login, the frames a line may send, `--max-lines`). One address can
+carry dozens of rabbits (a collector) or hundreds of homes (a carrier's
+shared IPv4, CGNAT); the template's header has the whole sizing. Short
+windows keep each address's ring at 2 to 3 KB.
 
-| what | per | limit | why |
-|---|---|---|---|
-| `/vl/*`, ports 80 and 443 together | rabbit | 60 a minute | a start is 3 to 5 requests (bc.jsp, the line, a sound); then one per sound, choreography or image it is told to fetch: no single rabbit (nor a made-up MAC) floods |
-| `/vl/*`, ports 80 and 443 together | address | 600 every 10 s | 50 rabbits starting together after a power cut use under half a window; 500 behind one CGNAT address coming back over a minute ask about 40 a second |
-| `/vl/line` | rabbit | 10 a minute | its backoff (2 s doubling) calls about 6 times in its worst minute |
-| `/vl/line` | address | 300 every 10 s | a restart's BYE (30 to 60 s, spread) brings 500 rabbits back at 8 to 17 a second |
-| `/api/*` | session | 300 a minute | an open page asks `/api/status` every 3 s, every 2 s more while a claim waits, plus the person's gestures |
-| `/api/*` | address | 500 every 10 s | a hundred pages open behind one CGNAT address ask about 35 a second |
-| the doors: sign-in, registration, recovery, invitations, address checks, claims | address | 120 a minute | a person passes one in two or three requests; clapier counts failures itself, this caps the passkey ceremonies one address can start |
+| what (per address) | limit | why |
+|---|---|---|
+| `/vl/*`, ports 80 and 443 together | 120 every 2 s | a start is 3 to 5 requests (bc.jsp, the line, a sound), then one per sound, choreography or image; 50 rabbits starting together after a power cut stay under it, 500 behind one CGNAT address coming back over a minute ask about 40 a second |
+| `/vl/line` | 60 every 2 s | a restart's BYE (30 to 60 s, spread) brings 500 rabbits back at 8 to 17 a second |
+| `/api/*` | 100 every 2 s | an open page asks `/api/status` every 3 s, every 2 s more while a claim waits; a hundred pages behind one CGNAT address ask about 35 a second |
+| the doors: every request that needs no session (the first account, registration, sign-in and its passkey ceremonies, recovery, address checks, invitations) and the claims | 20 every 10 s | a person passes one in two or three requests; this caps the work one address can ask without an account |
 
-Bodies: 8 MiB for a sound (clapier
-takes 4 MiB of sound), 2 MiB for a firmware image, 1 MiB for the rest.
-Only the web app's `/assets` are compressed (JSON that carries a token is
-never compressed). No access log: the rabbits' queries carry their MAC
-address. A Caddy reload cuts the lines held through it: the rabbits call
-back within seconds.
+**Bodies.** 8 MiB for a sound (clapier takes 4 MiB of sound), 2 MiB for a
+firmware image, 64 KiB for the rest (JSON; a passkey's attestation is the
+largest, a few KiB). Every body but an upload is read whole by Caddy
+before clapier sees it (`request_buffers`), and any body is cut when a
+read stalls 10 s or it averages under 256 bytes a second (the `timeouts`
+directive, per request): someone who trickles a body holds a Caddy
+goroutine, never one of clapier's connections. Clapier then bounds the
+whole itself (a JSON body 10 s, a 4 MB sound about 74 s). The server-wide
+`read_body` is left unset: on this shared host it would cut the mail's
+large uploads too. Request headers must arrive within 10 s, on every site
+of the host (a global server option; Caddy's default is a minute).
+
+**To clapier**, Caddy keeps its connections 25 s idle at most: clapier
+closes one idle for 30 s, and Caddy's default two minutes would now and
+then send a request down a closed socket (a 502).
+
+**Compression.** Clapier sends every body as it is; Caddy compresses the
+web app (its page, its files, its service worker: a first visit drops
+from 688 KiB to 368 KiB, the fonts being compressed already), never its
+JSON (a response carrying a token is not compressed beside what someone
+else could put in it) and never `/vl` (the rabbits' 2006 client takes
+identity bodies only).
+
+No access log: the rabbits' queries carry their MAC address. A Caddy
+reload cuts the lines held through it: the rabbits call back within
+seconds.
 
 ## Verified before the first publish (2026-12-05, on a Mac)
 
@@ -290,14 +343,25 @@ estate's plugins, from a configuration rendered from the template, with
   (`/vl/c/<token>/bc.jsp` too);
 - the line through Caddy: `101 Switching Protocols`, `Upgrade:
   clapier/1`, the WELCOME (keepalive 50 s), PINGs answered, held 100 s;
-  every limit of the table trips at its number and not before: a
-  rabbit's 61st request in a minute (and its next over HTTPS: one count
-  for both ports) while another rabbit at the same address is served;
-  the 601st of 650 rabbits behind one address within 10 s; a rabbit's
-  11th line call; the 301st of 320 rabbits' calls within 10 s; a
-  session's 301st API request while another session is served; the 501st
-  of 520 sessions within 10 s; the 121st at the doors; each `429` with
-  `Retry-After`; `/assets` and the shell stay served meanwhile;
+  every limit of the table trips at its number and not before (130
+  `/vl/` requests at once, half on each port: 120 served, 10 refused;
+  70 line calls: 60 and 10; 110 API requests: 100 and 10; 25 at the doors:
+  20 and 5), each `429` with `Retry-After`, while a rabbit's ordinary pace
+  (a request every 0.1 s) is never refused; 25 `POST /api/setup`: 20 and
+  5; every zone is keyed on the address alone: 30 000 requests whose `m=`
+  and session cookie are random 1 KB strings leave Caddy's memory flat
+  (77.2 MB before, 80.0, 80.3, 80.7 after each 10 000, 80.7 after a
+  sweep);
+- bodies: a small JSON body sent 0.6 s after its headers is served; a
+  body trickled a byte a second, and a chunked one a byte every 2 s, are
+  cut by Caddy after 10 s, and clapier never sees either; a 2 MiB JSON
+  body is refused (413);
+- compression: the first visit 688 KiB as clapier sends it, 368 KiB
+  compressed (the JS 421 KiB to 131 KiB, zstd); `/api/session` and `/vl/`
+  (on either port) identity; the shell keeps clapier's `Cache-Control`
+  and CSP;
+- the line held 70 s again through the final configuration (header
+  timeout, body timeouts, buffering, the upstream keepalive);
 - the line over TLS on clapier's own port: TLS 1.3,
   `TLS_AES_128_GCM_SHA256`, a raw public key (P-256);
 - the first account in Chrome (a virtual authenticator): the code from
@@ -334,6 +398,14 @@ that is not an admin may make its own API key with `stalwart-cli`: the app
 password is the fallback), the real host.
 
 ## Not done yet
+
+- **The voice on the host**: `just publish-voice` is written for the
+  host (Linux: GNU `stat`, the host's LAME) and was not run here; the
+  wheel's commands were checked (`piper-tts`, `piper`). Piper under the
+  unit's sandbox is not proven: if it fails there, the journal says why
+  and the voice is absent, nothing else. The voices come from Hugging
+  Face's `main` with no checksum kept: pin them (a revision and a SHA-256)
+  before relying on them.
 
 - **AAAA**: once a browser over IPv6 can be matched with a rabbit over
   IPv4 (for instance a v4-only name for the claim), publish the AAAA.

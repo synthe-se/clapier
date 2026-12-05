@@ -11,6 +11,14 @@
 # when it is there (mail.env.example says what goes in); without it clapier
 # runs without mail.
 #
+# The voice (the talking clock, "make it say", the weather said) is optional:
+# Piper 1.9.0 (GPL-3.0-or-later, a separate program clapier runs, one
+# sentence at a time at nice 19), two voices (fr_FR-siwis-medium,
+# en_GB-cori-medium, CC BY 4.0) and LAME for the MP3, installed under
+# ~/clapier/voice by `just publish-voice`, which writes ~/clapier/voice.env
+# (CLAPIER_PIPER, CLAPIER_VOICES, CLAPIER_LAME). Without that file, or with a
+# clapier that does not know those variables, the voice is simply absent.
+#
 # No LAN here, and what belongs to one is off: the rabbits' UDP log channel
 # (--pulse-port 0; 9999 by default) would let anyone on the internet move a
 # rabbit's address in the fleet and fake a press of its button, a claim's
@@ -24,6 +32,7 @@ After=network-online.target
 [Service]
 WorkingDirectory=%h/clapier
 EnvironmentFile=-%h/clapier/secrets/mail.env
+EnvironmentFile=-%h/clapier/voice.env
 ExecStart=%h/clapier/bin/clapier \
     --hosted \
     --public-origin https://clapier.synthe.se \
@@ -46,8 +55,11 @@ LimitNOFILE=16384
 NoNewPrivileges=yes
 UMask=0077
 # Writes only its overlay (the households' files, the accounts' database and
-# its keys in state/); no device, no new code, no address family but the
-# Internet's and the local one (tokio's signal handling is a socket pair).
+# its keys in state/, the voice's sentences in its .voice folders);
+# no device, no address family but the Internet's and the local one
+# (tokio's signal handling is a socket pair). Not MemoryDenyWriteExecute:
+# the voice is Python and onnxruntime, which it may break, and it is not
+# proven on the host yet.
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%h/clapier/overlay
@@ -56,9 +68,13 @@ PrivateDevices=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-MemoryMax=512M
+# Half a core for clapier and its voice together, whatever the voice is
+# asked: a new sentence then takes a few seconds more, and the host's other
+# services keep the rest. Memory: clapier, and Piper's 150 to 310 MB while it
+# speaks.
+CPUQuota=50%
+MemoryMax=1G
 TasksMax=512
 
 [Install]
