@@ -126,9 +126,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   P-256), by a bytecode key clapier makes at its first start and keeps
   in `state/keys/`; `/api/wake` hands it, with the pin of the line key,
   to the setup page (`trust`).
-- `--line-tls ADDR`: the line over TLS 1.3 (AES-128-GCM, P-256), the
+- `--line-tls [ADDR]`: the line over TLS 1.3 (AES-128-GCM, P-256), the
   server presenting a long-lived key as a raw public key that rabbits
-  pin. Off by default until the firmware speaks it (docs/line.md).
+  pin; alone, on `0.0.0.0:4434`, the port every pinned rabbit calls.
+  It serves rabbits only: their call and `/vl/`, no web app, no API.
+- **The line over TLS** (garenne 0.18.0, on lapin 0.2's natives): a
+  rabbit that holds a pin calls port 4434 inside TLS, and never in
+  plain; one refused (a wrong pin, another protocol) calls again over
+  TLS in ten minutes. A rabbit without a pin, or on a firmware without
+  the natives (r3, lapin 0.1), keeps the plain line. The frames inside
+  are the same, keyed and tagged as before. Measured in the emulator
+  with the real lapin 0.2 and clapier: a handshake of 1.9 s, an order
+  answered in about 320 ms (docs/line.md). Not yet run on a real
+  rabbit.
 - A rabbit let go while away is told to forget its key at its next
   call; a household pairs its own rabbit again, by its button, when the
   rabbit lost its key.
@@ -142,6 +152,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adoption are passed over, and adoption no longer copies one.
 - garenne 0.17.0: the line's protocol is `clapier/1` at `/vl/line`
   (its keys derived under `clapier1`), the verb `line`.
+- Both ports accept under limits (`conns.rs`, docs/line.md, "Limits"):
+  connections not yet a line counted by address and in all, a head
+  read in 10 or 30 s and at most 8 or 16 KB, a body in 10 s plus its
+  length at 64 KB/s, a connection's HTTP bounded in time unless it
+  becomes a line. Slow or endless requests no longer hold memory.
+- The hub's caps split by trust: open lines 32 from one address and a
+  quarter of `--max-lines` in all; keyed lines no cap by address (a
+  collector, a shared IPv4), and room made for one by an open line
+  when the table is full. Calls: 64 in a burst from one address, then
+  one a second.
 
 - The JSON API needs a session, and names rabbits by their MAC
   (`/api/ctl`, `/api/dance`, `/api/firmware` take `mac`, not `ip`);

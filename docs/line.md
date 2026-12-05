@@ -14,7 +14,8 @@ The rabbit's half is `garenne/line.mtl`, the server's
 
 garenne resolves the server's name if it has one (`garenne/net/dns.mtl`,
 below), connects to the port its bytecode came from (80 unless the
-settings say otherwise) and sends:
+settings say otherwise), or, when the rabbit holds a pin, to port 4434
+inside TLS (below, "The line over TLS"), and sends:
 
 ```
 GET /vl/line?m=<mac, 12 hex>&v=<garenne version>&n=<nonce, 16 hex>&k=<key id, 8 hex | 0> HTTP/1.1
@@ -36,7 +37,8 @@ Upgrade: clapier/1
 
 It is an HTTP upgrade so that the line uses the port the server already
 serves, and crosses the reverse proxies a hosted clapier sits behind
-(they must pass `Upgrade`; most do for WebSocket already).
+(they must pass `Upgrade`; most do for WebSocket already). Over TLS the
+request, the answer and the frames are the same, inside the records.
 
 ## Frames
 
@@ -136,7 +138,8 @@ works on the LAN).
 
 ## Keys: what is proved, and what is not
 
-The rabbit cannot do TLS: nothing on the line is secret. What a key
+On the plain line nothing is secret; over TLS (a rabbit with a pin,
+above) everything is, from the path. Either way, what the line's key
 buys is authenticity: the server knows which rabbit is calling, and the
 rabbit knows it talks to the server that gave it its key.
 
@@ -206,7 +209,7 @@ What an attacker can do, honestly:
 |---|---|---|
 | Anyone on the internet, off the path | call in a rabbit's name (its MAC is printed under it) | get a line in the name of a keyed rabbit, nor push it aside; inject into a line (the TCP sequence numbers are unguessable from afar); order a keyed rabbit |
 | Anyone, on the internet, knowing a rabbit's MAC | fetch the tribe's files and the rabbit's bytecode; hold an open line in the name of a rabbit nobody owns | claim it (they are not near the person); fetch its household's files (no ticket); take its key |
-| A passive observer on the path (the Wi-Fi, the ISP) | read everything: orders, statuses, events, the rabbit's MAC, its ticket, its sounds, and the key when it is handed over | forge a call or an order without having seen the key's handover |
+| A passive observer on the path (the Wi-Fi, the ISP) | on a plain line, read everything: orders, statuses, events, the rabbit's MAC, its ticket, its sounds, and the key when it is handed over; on a TLS line, that a rabbit calls this server, when, and how much | forge a call or an order without having seen the key's handover; read anything of a TLS line |
 | An active attacker on the path | everything: the rabbit fetches its bytecode over plain HTTP at every start, so whoever can rewrite that fetch runs their own code on the rabbit; until then, drop or delay the line, and inject frames the rabbit does not check (pings, byes) | inject an order on a keyed line between two starts without the key |
 
 The last row is the real ceiling, and it is not the line's: it is the
@@ -257,71 +260,155 @@ fetches it again at every start.
 
 Every `bc.jsp` is served with its signature (below).
 
-## TLS for the line (prepared; the firmware's natives come with lapin 0.2)
+## The line over TLS
 
-**What rustls offers** (0.23.46, the latest release; read on docs.rs,
-not from memory): TLS 1.3 alone (`with_protocol_versions(&[&TLS13])`),
-a provider cut down to one suite (`TLS13_AES_128_GCM_SHA256`) and one
-group (`SECP256R1`), and RFC 7250 raw public keys on the server
-(`AlwaysResolvesServerRawPublicKeys`, a `CertifiedKey` holding the
-SubjectPublicKeyInfo). It has **no external PSKs**, only resumption
-ones: a PSK mode would need another library, and is not needed.
+lapin 0.2 does TLS 1.3 in the firmware: its natives take and give the
+records, garenne carries them over its own TCP (nabgcc's
+`docs/lapin-natives.md`, "TLS"; `garenne/tls.mtl`). The server presents
+its **line key** (ECDSA P-256, long-lived) as a raw public key (RFC
+7250); the rabbit pins it: the pin is the SHA-256 of its
+SubjectPublicKeyInfo, kept by lapin's setup page in the rabbit's keys
+block. No certificate, nothing that renews, nothing a CA vouches for.
 
-**What the server does** (implemented, behind `--line-tls ADDR`):
-a listener of its own, TLS 1.3 only, AES-128-GCM with SHA-256, P-256
-for the exchange, the server presenting its **line key** (ECDSA P-256,
-long-lived) as a raw public key. No certificate, nothing that renews,
-nothing a CA vouches for. A rabbit pins the key: the pin is the
-SHA-256 of its SubjectPublicKeyInfo. The port serves the same routes
-as the plain one: the rabbit's call (`/vl/line`, then frames inside
-TLS) and its fetches. Handshakes run each on its own task, ten seconds
-at most.
+### The port: 4434, on every clapier
 
-- **At home** (plain HTTP on a LAN today): `--line-tls 0.0.0.0:4433`
-  beside `--bind`. Nothing else changes.
+A rabbit that holds a pin calls **port 4434** of the server its settings
+name, always: a constant in garenne (`LN_TLS_PORT`) and clapier's
+default (`--line-tls` alone binds `0.0.0.0:4434`; another address is
+said at start to need forwarding to 4434). Nothing is asked in plain
+first, so there is nothing for the path to change, and it works where
+only 4434 is open. An attacker on the path who sends the rabbit
+elsewhere gets a handshake that fails on the pin.
+
+### Who calls how: no downgrade
+
+At each call garenne asks `tlsStart` for a slot, the key share begun at
+once (it overlaps the name's resolution and the TCP connection):
+
+- **A slot**: the rabbit holds a pin. The call goes to 4434 inside TLS,
+  and **never in plain**. A server that does not prove the pinned key
+  (`-42`), one that does not speak TLS 1.3 or lapin's parameters, or
+  any other refusal of the handshake: the rabbit waits ten minutes (the
+  stranger's pause) and calls over TLS again. A 4434 that does not
+  answer: the usual pause, doubling. A TCP close before the server's
+  `close_notify` is a cut, never the end (the last records get two
+  seconds to be deciphered first).
+- **-2, no pin**: the plain line, exactly as before (a home clapier on
+  plain HTTP, a rabbit set up without one).
+- **A firmware without the natives** (r3, lapin 0.1: the opcodes do
+  nothing there): garenne reads the identity card (`LAPN lapin0.2` or
+  later) and never calls them; the plain line, as before.
+
+A rabbit given a pin whose clapier stops serving 4434 has no line until
+the server comes back or its setup page forgets the pin. That is the
+price of refusing the downgrade, and it is meant.
+
+### What it costs the rabbit
+
+Measured in the emulator (nabemu, lapin 0.2, garenne 0.18.0, the real
+clapier behind the emulated LAN, `tools/emu/tests/garenne_tls.rs` in
+nabgcc):
+
+- the handshake, `tlsStart` to open: 1.92 s (four P-256 multiplications
+  done in steps between the main loop's turns: the sound plays on);
+- the line up 250 ms later (the upgrade, WELCOME, HELLO);
+- an order over a keyed line, the web app's API call to its answer:
+  312 to 320 ms, a few up to 620 ms; about 265 ms of it is the order's
+  tag checked by the bytecode's SHA-256 (until frames are tagged with
+  lapin's native HMAC);
+- a wrong pin: refused in the handshake, the next call 10 to 12.5
+  minutes later, no plain call.
+
+None of this has run on a real rabbit.
+
+### Frames inside TLS: still keyed, still tagged
+
+TLS with a pinned key gives secrecy (the KEY frame that hands a rabbit
+its key is no longer readable on the path), integrity and freshness
+against the path. The line's own key still matters:
+
+- **It authenticates the rabbit.** lapin has no client certificate (it
+  answers a CertificateRequest with an empty one): the keyed handshake
+  (WELCOME and HELLO tagged under `Ks`) is the only proof the server
+  has of which rabbit calls. It stays.
+- **Per-frame tags stay.** They cost under a millisecond each with
+  lapin's native HMAC; one protocol for both transports, no second
+  policy to get wrong; and they still hold if the TLS end is not the
+  holder of `K` (a stolen line key, a relay terminating TLS: nothing
+  binds the line's keys to the TLS channel).
+
+### The server's side
+
+`--line-tls ADDR` (alone: `0.0.0.0:4434`): a listener of its own, TLS
+1.3 only, `TLS_AES_128_GCM_SHA256`, P-256 for the exchange,
+`ecdsa_secp256r1_sha256`, the line key as a raw public key (91 bytes:
+far under lapin's 12 KB for the Certificate message). lapin offers the
+raw key first and X.509 second; rustls answers with the raw key. lapin's
+`record_size_limit` is 16 385, the protocol's own maximum: rustls's
+records already fit. The port serves rabbits only (`rabbit_router`):
+the call (`/vl/line`, then frames) and the files under `/vl/`, no web
+app, no `/api`; it believes no `X-Forwarded-For`.
+
+- **At home**: `--line-tls` beside `--bind`.
 - **Hosted behind Caddy**: Caddy keeps its renewing certificates for
-  browsers on 443 and proxies plain HTTP to clapier as now; the line
-  over TLS does not go through Caddy: clapier's TLS port is opened to
-  the internet as it is (or passed through by a layer-4 proxy). A
-  rabbit cannot follow a WebPKI chain nor a key that renews every 90
-  days; it pins one key that does not change.
+  browsers on 443 and proxies plain HTTP to clapier as now; 4434 is
+  opened to the internet as it is. A layer-4 proxy in front of it would
+  make every caller look like the proxy's address (local, to clapier):
+  open the port directly.
 
-**Keys** (implemented, `crates/clapier/src/keys.rs`): made at the first
-start, kept as PKCS#8 in `state/keys/line.pk8` and
-`state/keys/bytecode.pk8`, mode 600, beside the accounts' state (back
-them up with it; losing the line key strands every pinned rabbit until
-it is set up again).
+**Keys** (`crates/clapier/src/keys.rs`): made at the first start, kept
+as PKCS#8 in `state/keys/line.pk8` and `state/keys/bytecode.pk8`, mode
+600, beside the accounts' state (back them up with it: losing the line
+key strands every pinned rabbit until it is set up again).
+`/api/wake` (the setup page's data) carries `trust`: `line_pin` (64
+hex), `line_tls_port` and `bytecode_key` (the uncompressed P-256 point,
+130 hex), for lapin's setup page to keep.
 
-**Handing them to the rabbit**: `/api/wake` (the setup page's data) now
-carries `trust`: `line_pin` (64 hex), `line_tls_port` (when the
-listener runs) and `bytecode_key` (the uncompressed P-256 point, 130
-hex). The page's step 5, which sends the Wi-Fi and the server, would
-send these too, for lapin's setup page to keep in the settings sector.
-The setup page's fields are the firmware's to define.
-
-**Signed bytecode** (implemented): every `bc.jsp` is served with
+**Signed bytecode**: every `bc.jsp` is served with
 `x-garenne-signature: <128 hex>`, ECDSA P-256 over SHA-256 of exactly
-the body, `r ‖ s` (no DER to parse in a firmware). A header, because
-the body stays what older boots take, it costs no second request, and
-the boot's HTTP client already reads the response's head. A boot that
-holds `bytecode_key` refuses a `bc.jsp` whose signature is missing or
-wrong; one that does not, takes it as today.
+the body, `r ‖ s`. A boot that holds `bytecode_key` refuses a `bc.jsp`
+whose signature is missing or wrong; one that does not, takes it as
+today.
 
-**What the server expects from the natives** (lapin 0.2):
+## Limits: what a caller may hold
 
-- a TLS 1.3 client: `TLS_AES_128_GCM_SHA256`, `secp256r1`, the server's
-  raw public key checked against a pin (SHA-256 of its SPKI) the
-  bytecode passes in, no certificates, no session resumption needed;
-  over garenne's own TCP (the native takes and gives TLS records, or
-  owns the socket: the ABI is lapin's to say);
-- HMAC-SHA256 (`key`, `msg` → 32 bytes): then every frame of the line
-  can be tagged, inside TLS or not;
-- the boot's check of `x-garenne-signature` against the key the setup
-  page kept.
+Both ports accept through `crates/clapier/src/conns.rs`, under limits
+that bound what a caller who never finishes can hold:
 
-Inside TLS the frames stay the same: the line's own keys still say
-which rabbit is calling; TLS adds secrecy and integrity against the
-path, the signature keeps the path from replacing the brain.
+| | TLS port (4434) | plain port |
+|---|---|---|
+| connections not yet a line, from one address (IPv6: its /64) | 64 | 64 |
+| the same, in all | 1024 | 4096 |
+| TLS handshake | 10 s | |
+| a request head, or the wait for the next one | 10 s | 30 s |
+| a request head's size | 8 KB (431 beyond) | 16 KB |
+| a request body | 5 s, 10 at most | 10 s plus its length at 64 KB/s, 2 min at most; 10 s between pieces |
+| HTTP on one connection, unless it becomes a line | 1 min | 10 min |
+
+Loopback counts in the total only: behind a proxy on the same machine
+every caller is loopback, and the proxy's own limits stand for the
+addresses (behind Caddy: `read_header 10s`, `read_body 120s`, and an
+upstream `keepalive` under clapier's 30 s, 25 s say). A line, once
+upgraded, leaves these counts: it lives under its keepalive and the
+hub's caps.
+
+**The hub's caps, by trust** (`clapier-line`, `Config`):
+
+- **Open lines** (no key: anyone can open one, in any rabbit's name):
+  32 from one address, a quarter of `--max-lines` in all (2 500 of 10
+  000). Filling that share takes some eighty addresses, and the three
+  quarters left are the keyed lines'.
+- **Keyed lines** (the call names a key a household holds, and proves
+  it in its HELLO): no cap by address (a collector's house, a shared
+  IPv4 that hundreds of homes leave through), `--max-lines` in all.
+  When the table is full, a keyed call is still admitted (64 at most
+  past the ceiling, and only while open lines are held); once its key
+  is proved, the open line from the address that holds the most is
+  sent a BYE and called back in five minutes. The eviction waits for
+  the proof: a key's id alone can be read on a plain line.
+- **Calls**: 64 in a burst from one address, then one a second: fifty
+  rabbits behind one router back from a power cut are all up within
+  seconds of their start.
 
 ## What lapin could add (proposed, not depended on)
 
