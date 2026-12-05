@@ -9,8 +9,8 @@ probes, the mailbox) is in the infrastructure repository
 this page is the whole procedure, both repositories together.
 
 **Status (2026-12-05): applied.** `clapier.synthe.se` runs as described
-here, by invitation, with two rabbits on it (one of them with its line
-inside TLS). This page is the procedure that put it there, and the one
+here, open to everyone since 2026-12-06, with two rabbits on it, their
+lines inside TLS. This page is the procedure that put it there, and the one
 to follow for another.
 
 Day to day, from clapier's sources:
@@ -111,17 +111,17 @@ clapier/overlay/state/keys/        line.pk8, bytecode.pk8: precious
 ```
 
 The unit (`deploy/clapier-hosted.service`): `--hosted --public-origin
-https://clapier.synthe.se --advertise clapier.synthe.se --registration
-invite --bind 127.0.0.1:8383 --line-tls 0.0.0.0:4434`, the overlay, the
+https://clapier.synthe.se --advertise clapier.synthe.se
+--bind 127.0.0.1:8383 --line-tls 0.0.0.0:4434`, the overlay, the
 garenne and lapin files, `--pulse-port 0 --poll-secs 60`; restart on
 failure; `ProtectSystem=strict`, home read-only but the overlay, no
 devices, no address family but IPv4, IPv6 and the local one, no new
 privileges, no memory both writable and executable; half a core
 (`CPUQuota=50%`), 512 MB and 16384 descriptors at most. Mail from
 `secrets/mail.env`, the voice from `voice.env`, each read only when there;
-the voice runs in a sandbox of its own (step 9). Registration is **by
-invitation** until the project is announced: the admin invites people
-from the web app.
+the voice runs in a sandbox of its own (step 9). Registration is **open** (it
+sends mail: every address is checked); `--registration invite` closes
+it, and the admin then invites people from the web app.
 
 ## Before the first time (on the Mac)
 
@@ -464,9 +464,6 @@ password is the fallback), the real host.
 
 - **AAAA**: once a browser over IPv6 can be matched with a rabbit over
   IPv4 (for instance a v4-only name for the claim), publish the AAAA.
-- **Open registration**: `--registration invite` until the project is
-  announced; with mail working, removing the flag opens it (with the
-  address checks and quotas of docs/accounts.md).
 - **The line key is not yet in any rabbit**: lapin 0.2 pins it from the
   setup page (`/api/wake`'s `trust`); rabbits set up before keep the
   plain line.

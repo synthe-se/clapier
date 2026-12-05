@@ -6,7 +6,8 @@
 # port of the host's firewall: the rabbits pin its key, which no certificate
 # from Caddy could be.
 #
-# Not announced yet: registration by invitation only. Mail (the JMAP server,
+# Open to everyone since 2026-12-06 (`--registration invite` closes it
+# again: the admin then invites). Mail (the JMAP server,
 # the From address, the credential) comes from ~/clapier/secrets/mail.env
 # when it is there (mail.env.example says what goes in); without it clapier
 # runs without mail.
@@ -44,7 +45,6 @@ ExecStart=%h/clapier/bin/clapier \
     --hosted \
     --public-origin https://clapier.synthe.se \
     --advertise clapier.synthe.se \
-    --registration invite \
     --bind 127.0.0.1:8383 \
     --line-tls 0.0.0.0:4434 \
     --overlay %h/clapier/overlay \
