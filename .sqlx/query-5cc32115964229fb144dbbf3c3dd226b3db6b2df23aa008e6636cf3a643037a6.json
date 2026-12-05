@@ -1,0 +1,74 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mac AS \"mac!\", kind AS \"kind!\", enabled AS \"enabled: bool\", settings, last_run\n               FROM services WHERE mac = ?1 ORDER BY kind",
+  "describe": {
+    "columns": [
+      {
+        "name": "mac!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "mac"
+          }
+        }
+      },
+      {
+        "name": "kind!",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "name": "enabled: bool",
+        "ordinal": 2,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "enabled"
+          }
+        }
+      },
+      {
+        "name": "settings",
+        "ordinal": 3,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "settings"
+          }
+        }
+      },
+      {
+        "name": "last_run",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "services",
+            "name": "last_run"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "5cc32115964229fb144dbbf3c3dd226b3db6b2df23aa008e6636cf3a643037a6"
+}

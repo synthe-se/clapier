@@ -66,6 +66,47 @@ async fn a_rabbit_is_seen_by_its_household_only() {
 }
 
 #[tokio::test]
+async fn services_survive_a_restart_and_go_with_their_rabbit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mac = "0019db000001";
+    {
+        let store = Store::open(dir.path()).await.unwrap();
+        let mut d = store.write().await.unwrap();
+        let (lea, _, h1, _) = two_households(&mut d).await;
+        // nobody's rabbit has no services
+        assert_eq!(
+            d.set_service(mac, "clock", true, "{}").await.unwrap_err(),
+            "unknown_rabbit".into()
+        );
+        d.claim(mac, &h1, Some(&lea)).await.unwrap();
+        d.set_service(mac, "clock", true, "{}").await.unwrap();
+        d.set_service(mac, "sleep", false, r#"{"days":[]}"#)
+            .await
+            .unwrap();
+        d.set_clock(mac, "Europe/Paris", "fr").await.unwrap();
+        d.service_ran(mac, "clock", 1_800_000_000).await.unwrap();
+        // set again: on, its last run kept
+        d.set_service(mac, "clock", false, "{}").await.unwrap();
+        d.commit().await.unwrap();
+        store.close().await;
+    }
+    let store = Store::open(dir.path()).await.unwrap();
+    let mut d = store.write().await.unwrap();
+    let rows = d.services_of(mac).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "clock");
+    assert!(!rows[0].enabled);
+    assert_eq!(rows[0].last_run, Some(1_800_000_000));
+    assert_eq!(d.all_services().await.unwrap().len(), 2);
+    assert_eq!(d.clock_of(mac).await.unwrap().unwrap().tz, "Europe/Paris");
+    assert!(d.set_clock(mac, "Europe/Paris", "de").await.is_err());
+    // let go: its services and clock with it
+    d.release(mac).await.unwrap();
+    assert!(d.services_of(mac).await.unwrap().is_empty());
+    assert!(d.all_clocks().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_rabbit_let_go_loses_its_key() {
     for (store, _dir) in both().await {
         let mut d = store.write().await.unwrap();

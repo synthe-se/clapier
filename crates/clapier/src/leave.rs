@@ -55,6 +55,7 @@ pub async fn clean(app: &AppState, removed: &Removed) {
 /// bytecode stays: the rabbit keeps working.
 async fn forget_rabbit(app: &AppState, mac: &str) {
     app.journal.forget(mac);
+    app.services.forget(mac);
     let Some(overlay) = &app.tree.overlay else {
         return;
     };
