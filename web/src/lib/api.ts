@@ -131,6 +131,8 @@ export interface Clapier {
 	setup_code: boolean;
 	/** The first account may be made from where this page is. */
 	setup_here: boolean;
+	/** What this clapier offers beyond every clapier's gestures (`sleep`, `weather`, `voice`, `pairing`); absent from an older one. */
+	features?: string[];
 }
 
 export interface PasskeyInfo {

@@ -23,11 +23,17 @@
 	import Recovering from '#lib/components/Recovering.svelte';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import Wake from '#lib/components/Wake.svelte';
+	import Landing from '#lib/components/Landing.svelte';
+	import { onLanding } from '#lib/landing.svelte.ts';
 	import { route } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
 
 	$effect(() => void who.refresh());
 	const signedIn = $derived(who.state === 'signed_in');
+	// in: the door's own address gives way to the burrow's
+	$effect(() => {
+		if (signedIn && (route.page === 'signin' || route.page === 'register')) route.replace('burrow');
+	});
 	// the burrow's news, while someone is signed in to read it
 	$effect(() => {
 		if (signedIn) return live.start();
@@ -43,7 +49,7 @@
 
 <nav class="skip" aria-label={m.skip_to_content()}><a href="#main">{m.skip_to_content()}</a></nav>
 <Header />
-<main id="main" tabindex="-1">
+<main id="main" tabindex="-1" class:flush={onLanding()}>
 	{#if who.codes && who.account}
 		<Codes codes={who.codes} login={who.account.login} ondone={() => (who.codes = null)} />
 	{:else if who.state === null}
@@ -62,10 +68,14 @@
 		<Recovering />
 	{:else if linked && (who.state === 'signed_out' || route.page !== 'recover')}
 		<Linked />
+	{:else if onLanding()}
+		<Landing />
 	{:else if who.state === 'setup'}
 		<Door mode="setup" />
 	{:else if who.state === 'signed_out'}
-		<Door mode="signin" />
+		{#key route.page}
+			<Door mode={route.page === 'register' && who.clapier?.registration === 'open' ? 'register' : 'signin'} />
+		{/key}
 	{:else if route.page === 'wake'}
 		<Wake />
 	{:else if route.page === 'account'}
@@ -139,6 +149,8 @@
 
 <style>
 	main { padding-bottom: var(--s-7); }
+	/* the landing ends on its own footer */
+	main.flush { padding-bottom: 0; }
 	main:focus { outline: none; }
 
 	/* the door: a slim band on the brand's violet, in both themes */

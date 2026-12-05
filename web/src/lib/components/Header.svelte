@@ -9,6 +9,7 @@
 	import { live } from '#lib/live.svelte.ts';
 	import { route, type Page } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
+	import { landing, onLanding } from '#lib/landing.svelte.ts';
 	import { api } from '#lib/api.ts';
 	import Brand from './Brand.svelte';
 	import Icon from './Icon.svelte';
@@ -35,6 +36,9 @@
 	<div class="page bar">
 		<Brand />
 		<div class="grow"></div>
+		{#if onLanding() && !signedIn && !landing.heroInView}
+			<a class="btn signin" href="/signin" onclick={(e) => route.follow(e, 'signin')}>{m.door_signin_go()}</a>
+		{/if}
 		{#if signedIn && route.page !== 'wake'}
 			<a class="btn wake" href="/wake" aria-label={m.wake_title()} onclick={(e) => route.follow(e, 'wake')}>
 				<Icon name="rabbit" /><span class="wide" aria-hidden="true">{m.wake_title()}</span>
@@ -96,7 +100,7 @@
 	.top { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--line); background: var(--ground); }
 	.bar { display: flex; align-items: center; gap: var(--s-3); min-height: var(--header-h); }
 	.grow { flex: 1; }
-	.wake { min-height: var(--control-h); }
+	.wake, .signin { min-height: var(--control-h); }
 	@media (max-width: 479px) { .wake .wide { display: none; } }
 	.pulse { display: inline-flex; align-items: center; gap: var(--s-2); font: var(--t-meta); color: var(--ink-muted); white-space: nowrap; }
 	.pulse.lost { color: var(--warn-text); }

@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The landing**: what clapier is, for a visitor not signed in to a hosted
+  clapier (at `/`, and at `/about` for anyone): the promise, how a rabbit
+  wakes, what it does, whose it is, what lapin puts under it, the credits.
+  Its way in follows the clapier's doors (`Create my account` where anyone
+  may register; how to get an invitation, or run one's own, where not).
+  The door moves to `/signin` and `/register`. Pictures are the brand's
+  rabbit, drawn (no image file); light and dark, French and English.
+  `GET /api/session` names the features a clapier offers (`features`).
+  Every page but the landing answers `X-Robots-Tag: noindex`; the shell's
+  Open Graph picture and address are made whole from `--public-origin`.
 - **Accounts**: each person their own rabbit or rabbits, all on one
   clapier. An account belongs to households (as owner or invited member);
   a household owns rabbits; nobody sees or drives another household's

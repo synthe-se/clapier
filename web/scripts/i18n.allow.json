@@ -1,1 +1,6 @@
-[]
+[
+	{
+		"keys": ["door_create_password", "landing_create"],
+		"reason": "The landing's call to action and the door's button that makes the account say the same words today; each may change without the other."
+	}
+]

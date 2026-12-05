@@ -27,6 +27,14 @@ web-dev:
 wake-e2e sim *mode: build
     cd web && bun scripts/wake.e2e.ts ../target/release/clapier "{{sim}}" {{mode}}
 
+# The landing in a real Chrome, signed out: 390 and 1440 px, light and dark, fr and en (AXE=axe.min.js runs axe-core)
+landing-shots out="target/landing-shots": build
+    cd web && bun scripts/landing.shots.ts ../target/release/clapier "../{{out}}"
+
+# The picture a shared link shows: web/og/og.svg rendered by Chrome to web/public/og.png
+og:
+    cd web && bun scripts/og.ts
+
 # Licenses, advisories and dependency sources
 deny:
     cargo deny check

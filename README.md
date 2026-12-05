@@ -254,9 +254,11 @@ overlay/state/clapier.db      accounts, households, sessions, the audit trail (S
 
 A rabbit's own file wins over its household's, which wins over the
 tribe's, which wins over the base tree (`--root`, the original Violet tree if you serve one). The web
-app answers at `/`, `/wake`, `/account`, `/household` and the pages a link
-opens (`/join`, `/verify`, `/recover`), its JSON under `/api`, its files under
-`/assets`; `/health` answers `ok`.
+app answers at `/`, `/wake`, `/account`, `/household`, the door (`/signin`,
+`/register`) and the pages a link opens (`/join`, `/verify`, `/recover`), its
+JSON under `/api`, its files under `/assets`; `/health` answers `ok`. Signed
+out on a hosted clapier, `/` is the landing (what clapier is), also at
+`/about` for anyone: the only pages search engines are let to keep.
 
 ## Accounts, and a clapier for many households
 
