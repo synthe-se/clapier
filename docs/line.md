@@ -290,7 +290,7 @@ as the plain one: the rabbit's call (`/vl/line`, then frames inside
 TLS) and its fetches. Handshakes run each on its own task, ten seconds
 at most.
 
-- **At home** (plain HTTP on a LAN today): `--line-tls 0.0.0.0:4433`
+- **At home** (plain HTTP on a LAN today): `--line-tls 0.0.0.0:4434`
   beside `--bind`. Nothing else changes.
 - **Hosted behind Caddy**: Caddy keeps its renewing certificates for
   browsers on 443 and proxies plain HTTP to clapier as now; the line
@@ -324,32 +324,25 @@ from Rust: the CCM suites, X.509 offered second, `record_size_limit`
 (rustls ignores it and sends records of at most 16 KB, which lapin
 takes), and lapin's own client, which runs in nabgcc's emulator.
 
-**How garenne learns the port (proposed for the garenne side): it does
-not; it is 4433.** The setup page's server field is the boot's `bc.jsp`
-address and holds one port; lapin's keys card holds the pin and the
-program key and nothing else; anything learned over plain HTTP (the
-WELCOME, a header) can be removed on the path, which would keep the
-rabbit on the plain line. The port needs no proof (the pin proves the
-server, whatever the port), but a fixed one leaves nothing to remove:
+**How garenne finds the port: it is 4434**, on its server's host (the
+settings' server, as resolved for the plain line). The setup page's
+server field is the boot's `bc.jsp` address and holds one port; lapin's
+keys card holds the pin and the program key and nothing else; anything
+learned over plain HTTP (the WELCOME, a header) could be removed on the
+path. The port needs no proof (the pin proves the server, whatever the
+port), and a fixed one leaves nothing to remove. (garenne's side:
+`garenne/tls.mtl`, on the `tlsline` branch.)
 
-1. A rabbit that holds a pin (`tlsStart` gives a slot, not -2) calls
-   the line over TLS at its server's host (the settings' server, as
-   resolved for the plain line), port **4433**, `/vl/line` as before.
-2. If TCP to 4433 does not connect (refused, or no answer within the
-   dial's time) and the rabbit has never completed a handshake with
-   this server, it calls the plain line as today: a clapier at home
-   without `--line-tls`. Once a handshake completes (state 2), garenne
-   notes it beside its key (its slot at 0xE00, tied to the server's
-   mark) and never calls in plain again; a handshake that fails once
-   TCP is up (a wrong pin, -42; an impostor, -51; a downgrade, -70; any
-   alert) is never a reason to call in plain: it backs off and tries TLS
-   again. Before that first handshake, whoever blocks 4433 keeps the
-   rabbit on the plain line, where on lapin 0.2 every frame is tagged
-   anyway ("Every frame, on lapin 0.2"): TLS adds secrecy there.
-3. clapier: `--line-tls 0.0.0.0:4433`; hosted, TCP 4433 is opened to
-   the internet straight to clapier (not through Caddy), or forwarded
-   to whatever port clapier listens on. `trust.line_tls_port` says the
-   port clapier listens on, for the page and the one running it.
+- **A rabbit that holds a pin never uses the plain line**, whatever
+  happens: a port blocked, a handshake that fails (a wrong pin, -42; an
+  impostor, -51; a downgrade, -70; any alert) is a line down, called
+  again after its pause, over TLS. No first-use fallback: a blocked port
+  must not downgrade a rabbit given a pin at setup.
+- **A rabbit with no pin** (`tlsStart` answers -2) calls the plain line
+  as today.
+- clapier: `--line-tls` on 4434; hosted, TCP 4434 is opened to the
+  internet straight to clapier (not through Caddy). `trust.line_tls_port`
+  says the port clapier listens on, for the page and the one running it.
 
 **Keys** (implemented, `crates/clapier/src/keys.rs`): made at the first
 start, kept as PKCS#8 in `state/keys/line.pk8` and
