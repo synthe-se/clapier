@@ -285,7 +285,11 @@ async fn pragma(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn from_an_empty_file_and_from_each_earlier_version() {
     let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    assert_eq!(versions, [1, 2, 3, 4], "a new migration gets its test here");
+    assert_eq!(
+        versions,
+        [1, 2, 3, 4, 5],
+        "a new migration gets its test here"
+    );
     // from nothing at all
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -296,7 +300,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.commit().await.unwrap();
     }
     let h = store.health().await.unwrap();
-    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (4, 2, 1));
+    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (5, 2, 1));
     store.close().await;
     #[cfg(unix)]
     {
@@ -307,7 +311,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
     }
     // from each earlier step, as databases of before were made: without
     // incremental auto_vacuum, with a row to keep
-    for at in 1..=3 {
+    for at in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let pool = raw(&dir.path().join("clapier.db")).await;
         MIGRATOR.run_to(at, &pool).await.unwrap();
@@ -335,11 +339,14 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.audit(&Entry::new("after")).await.unwrap();
         d.commit().await.unwrap();
         let h = store.health().await.unwrap();
-        assert_eq!((h.schema, h.auto_vacuum), (4, 2), "from step {at}");
+        assert_eq!((h.schema, h.auto_vacuum), (5, 2), "from step {at}");
         assert!(
             store.maintain().await.is_ok(),
             "the maintenance table is there"
         );
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("k").await, Ok(1), "the signing tables are there");
+        d.commit().await.unwrap();
         store.close().await;
     }
 }
@@ -365,7 +372,47 @@ async fn the_vacuum_step_survives_an_interruption() {
     pool.close().await;
     let store = Store::open(dir.path()).await.unwrap();
     let h = store.health().await.unwrap();
-    assert_eq!((h.schema, h.auto_vacuum), (4, 2));
+    assert_eq!((h.schema, h.auto_vacuum), (5, 2));
+}
+
+#[tokio::test]
+async fn the_signing_sequence_rises_and_bodies_keep_theirs() {
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("key a").await, Ok(1));
+        assert_eq!(d.next_seq("key a").await, Ok(2));
+        assert_eq!(d.next_seq("key b").await, Ok(1), "one sequence per key");
+        assert_eq!(d.signature_of("key a", "LPRG", "body").await, Ok(None));
+        d.keep_signature("key a", "LPRG", "body", 2, &[7; 64])
+            .await
+            .unwrap();
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body").await,
+            Ok(Some((2, vec![7; 64])))
+        );
+        assert_eq!(
+            d.signature_of("key a", "LFWR", "body").await,
+            Ok(None),
+            "a program's is not an image's"
+        );
+        // signed again (a rollback): the new seq over the old
+        d.keep_signature("key a", "LPRG", "body", 3, &[8; 64])
+            .await
+            .unwrap();
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body").await,
+            Ok(Some((3, vec![8; 64])))
+        );
+        assert_eq!(d.seq_handed("key a", "0019db9c2815").await, Ok(None));
+        d.hand("key a", "0019db9c2815", 5).await.unwrap();
+        d.hand("key a", "0019db9c2815", 4).await.unwrap();
+        assert_eq!(
+            d.seq_handed("key a", "0019db9c2815").await,
+            Ok(Some(5)),
+            "only ever the highest"
+        );
+        d.commit().await.unwrap();
+    }
 }
 
 /// Many accounts, each with something to weigh, then all deleted.

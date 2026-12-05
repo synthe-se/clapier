@@ -299,13 +299,41 @@ hex). The page's step 5, which sends the Wi-Fi and the server, would
 send these too, for lapin's setup page to keep in the settings sector.
 The setup page's fields are the firmware's to define.
 
-**Signed bytecode** (implemented): every `bc.jsp` is served with
-`x-garenne-signature: <128 hex>`, ECDSA P-256 over SHA-256 of exactly
-the body, `r ‖ s` (no DER to parse in a firmware). A header, because
-the body stays what older boots take, it costs no second request, and
-the boot's HTTP client already reads the response's head. A boot that
-holds `bytecode_key` refuses a `bc.jsp` whose signature is missing or
-wrong; one that does not, takes it as today.
+**Signed programs and images** (implemented, `crates/clapier/src/signing.rs`),
+as lapin 0.2 checks them (nabgcc's `docs/lapin-natives.md`):
+
+```
+body ‖ seq (4 bytes, big-endian) ‖ r (32) ‖ s (32) ‖ mark
+```
+
+ECDSA P-256 over SHA-256(body ‖ seq ‖ mark) with the program key
+(`bytecode.pk8`); the mark is `LPRG` for a program, `LFWR` for a
+firmware image, so one is never taken for the other.
+
+- **`bc.jsp`**: the trailer goes *inside* the `amber` container, after
+  the bytecode, and the container's length covers it: the boot keeps
+  only what is inside the container and never sees the HTTP headers (the
+  `x-garenne-signature` header of before was never read, and is gone).
+  r3, lapin 0.1 and a rabbit given no key run the same file: their loader
+  takes the bytecode's length from its own header and ignores what
+  follows. Whatever the source: a pin, the tribe's, clapier's own, the
+  content tree's.
+- **Firmware images** (`/vl/fw/NAME`, the `fw` verb, the wake page's
+  `.sim`): image ‖ trailer. lapin 0.2 holding a key checks it and cuts it
+  off before writing; r3 and lapin 0.1 write it after the image, where
+  nothing reads it. The image and its trailer must fit below the config
+  sector (0x1F000): an image over 126 904 bytes is refused
+  (`fw_size_signed`). The `fw` verb's length and Adler-32 are those of the
+  signed bytes: `just ctl fw` by hand needs them too.
+- **seq, against rollback**: one sequence per program key, programs and
+  images alike, kept in the database (`signing_seq`). The rabbit keeps
+  the highest seq it took, refuses a lower one, and writes its flash only
+  when it rises. A body keeps its seq and signature once signed
+  (`signed`): the same garenne at every start is the same bytes, and
+  nothing is written. The highest seq handed to each rabbit is kept
+  (`signed_for`); a body below it (the release rolled back, a pin
+  removed, an image flashed since) is signed again with the next seq, so
+  a deliberate rollback reaches the rabbit, which writes once.
 
 **What the server expects from the natives** (lapin 0.2):
 
@@ -316,8 +344,8 @@ wrong; one that does not, takes it as today.
   owns the socket: the ABI is lapin's to say);
 - HMAC-SHA256 (`key`, `msg` → 32 bytes): then every frame of the line
   can be tagged, inside TLS or not;
-- the boot's check of `x-garenne-signature` against the key the setup
-  page kept.
+- the check of every program and image against the program key the
+  setup page kept (lapin 0.2 does it in `bytecode` and `flashFirmware`).
 
 Inside TLS the frames stay the same: the line's own keys still say
 which rabbit is calling; TLS adds secrecy and integrity against the

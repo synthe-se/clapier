@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO signed_for (key, mac, seq) VALUES (?1, ?2, ?3) ON CONFLICT (key, mac) DO UPDATE SET seq = max(seq, excluded.seq)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": []
+  },
+  "hash": "5a6d92bddaa4e4c4ec6e797b34f06e2ab008e33bc33437ef30cd344246f523d8"
+}

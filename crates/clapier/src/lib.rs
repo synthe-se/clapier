@@ -17,6 +17,7 @@ pub mod line_tls;
 pub mod mail;
 pub mod orders;
 pub mod passkeys;
+pub mod signing;
 pub mod wake;
 
 use std::{
@@ -987,6 +988,14 @@ async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Re
         Some(version) => format!("lapin-{version}.sim"),
         None => lapin.name.replace(".bin", ".sim"),
     };
+    // signed as every image clapier hands (firmware.rs): the update page
+    // writes the trailer after the image, where nothing reads it
+    let served = signing::signed(&app, keys::FIRMWARE, &bin, None)
+        .await
+        .map_err(|e| {
+            tracing::error!("firmware not signed: {e:#}");
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed")
+        })?;
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(
@@ -995,7 +1004,7 @@ async fn api_wake_sim(State(app): State<Arc<AppState>>, me: Signed) -> Result<Re
         )
         .header(header::CACHE_CONTROL, "no-cache")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(firmware::encode_sim(&bin)))
+        .body(Body::from(firmware::encode_sim(&served)))
         .expect("static response"))
 }
 
@@ -1188,8 +1197,17 @@ async fn api_firmware(
             .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "fw_missing"))?,
     };
     firmware::check(&bin)?;
+    // as it will be served: signed, above whatever this rabbit took if it
+    // is to flash it (signing.rs)
+    let flashing = req.flash.then_some(req.mac.as_str());
+    let served = signing::signed(&app, keys::FIRMWARE, &bin, flashing)
+        .await
+        .map_err(|e| {
+            tracing::error!("firmware not signed: {e:#}");
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "fw_sign_failed")
+        })?;
     let verb = if req.flash { "fw" } else { "fwcheck" };
-    let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &bin)))?;
+    let cmd = vet_ctl(&format!("{verb} {}", firmware::verb_args(name, &served)))?;
     let reply = order(&app, &req.mac, &cmd).await?;
     if req.flash {
         app.audit(
@@ -1203,7 +1221,7 @@ async fn api_firmware(
     }
     Ok(Json(Reply {
         reply: Some(reply),
-        bytes: Some(bin.len()),
+        bytes: Some(served.len()),
     }))
 }
 
@@ -1597,7 +1615,12 @@ async fn serve_content(
         Some(resp) => resp,
         // never a household's folder for code
         None if brain::is_brain(&uri) => {
-            clapier_vl::respond_for(&app.tree, &method, &uri, None).await
+            let resp = clapier_vl::respond_for(&app.tree, &method, &uri, None).await;
+            brain::sign_response(&app, resp, mac.as_deref()).await
+        }
+        // a firmware image, signed as lapin 0.2 takes it (firmware.rs)
+        None if firmware::is_image_path(&uri) => {
+            firmware::sign_response(&app, respond(&app.tree).await).await
         }
         None => respond(&app.tree).await,
     };

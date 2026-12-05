@@ -4,13 +4,24 @@
 //!
 //! The rabbit refuses whatever it cannot verify, and it verifies
 //! against what this side announces: the length and the Adler-32 are
-//! computed here, from the very file that will be served.
+//! computed here, from the very bytes that will be served.
+//!
+//! Every image is served signed (`signing.rs`): image ‖ seq ‖ r ‖ s ‖
+//! `LFWR`, 72 bytes more. lapin 0.2 holding a program key checks the
+//! trailer and cuts it off before it writes; r3 and lapin 0.1 write it
+//! after the image, where nothing reads it (r3's checks are its length,
+//! 4 KB to 124 KB, and its vectors; lapin finds its application by the
+//! length in its header). Image and trailer must stay below the config
+//! sector: an image over [`MAX_SIGNED`] is refused.
 
 use std::path::{Path, PathBuf};
 
 /// A firmware's size: more than a stub, and below the config sector.
 pub const MIN: usize = 0x1000;
 pub const MAX: usize = 0x1F000;
+/// The largest image that, signed, still fits below the config sector
+/// (lapin's `flashFirmware` and garenne's `FW_MAX` cap at [`MAX`]).
+pub const MAX_SIGNED: usize = MAX - crate::keys::TRAILER;
 
 /// Where the images live, as the rabbits ask for them.
 pub const URL_DIR: &str = "/vl/fw";
@@ -26,6 +37,9 @@ pub enum Rejected {
     Shape,
     /// Decodes to something that is not a firmware's size.
     Size,
+    /// A firmware's size, but too big for its signature to fit below the
+    /// config sector.
+    TooBigToSign,
     /// Does not open on the five ARM vectors every firmware carries.
     Vectors,
     /// A file name the overlay would not keep.
@@ -37,6 +51,7 @@ impl Rejected {
         match self {
             Rejected::Shape => "fw_shape",
             Rejected::Size => "fw_size",
+            Rejected::TooBigToSign => "fw_size_signed",
             Rejected::Vectors => "fw_vectors",
             Rejected::Name => "fw_name",
         }
@@ -156,10 +171,13 @@ pub fn image(upload: &[u8]) -> Result<Vec<u8>, Rejected> {
     Ok(bin)
 }
 
-/// A raw image a rabbit may be handed.
+/// A raw image a rabbit may be handed, signed.
 pub fn check(bin: &[u8]) -> Result<(), Rejected> {
     if bin.len() < MIN || bin.len() > MAX {
         return Err(Rejected::Size);
+    }
+    if bin.len() > MAX_SIGNED {
+        return Err(Rejected::TooBigToSign);
     }
     if !vectors_ok(bin) {
         return Err(Rejected::Vectors);
@@ -194,9 +212,48 @@ pub fn listed_name(name: &str) -> Option<&str> {
     (file_name(name).ok()?.as_str() == name).then_some(name)
 }
 
-/// The verb's arguments for this image: `/vl/fw/NAME LEN ADLER32`.
-pub fn verb_args(name: &str, bin: &[u8]) -> String {
-    format!("{URL_DIR}/{name} {} {:08x}", bin.len(), adler32(bin))
+/// The verb's arguments for this image as served (signed):
+/// `/vl/fw/NAME LEN ADLER32`.
+pub fn verb_args(name: &str, served: &[u8]) -> String {
+    format!("{URL_DIR}/{name} {} {:08x}", served.len(), adler32(served))
+}
+
+/// Whether `uri` asks for one of the images (`/vl/fw/NAME`).
+pub fn is_image_path(uri: &axum::http::Uri) -> bool {
+    let parts: Vec<&str> = uri.path().split('/').filter(|p| !p.is_empty()).collect();
+    matches!(parts.as_slice(), ["vl", "fw", name] if listed_name(name).is_some())
+}
+
+/// An image the content tree answered, signed: what [`verb_args`]
+/// announced (the signature kept since, `signing.rs`). What is not an
+/// image clapier would hand goes out as it is.
+pub async fn sign_response(
+    app: &crate::AppState,
+    resp: axum::response::Response,
+) -> axum::response::Response {
+    use axum::body::Body;
+    use axum::http::{HeaderValue, StatusCode, header};
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bin) = axum::body::to_bytes(body, MAX + 1).await else {
+        return axum::response::Response::from_parts(parts, Body::empty());
+    };
+    let served = match check(&bin) {
+        Ok(()) => match crate::signing::signed(app, crate::keys::FIRMWARE, &bin, None).await {
+            Ok(signed) => signed,
+            Err(e) => {
+                tracing::error!("firmware image served unsigned: {e:#}");
+                bin.to_vec()
+            }
+        },
+        Err(_) => bin.to_vec(),
+    };
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(served.len()));
+    axum::response::Response::from_parts(parts, Body::from(served))
 }
 
 #[cfg(test)]
@@ -238,6 +295,13 @@ mod tests {
     fn what_is_not_a_firmware_is_refused() {
         assert_eq!(image(&firmware(MIN - 1)), Err(Rejected::Size));
         assert_eq!(image(&firmware(MAX + 1)), Err(Rejected::Size));
+        assert_eq!(image(&firmware(MAX)), Err(Rejected::TooBigToSign));
+        assert_eq!(MAX_SIGNED, 126_904);
+        assert!(image(&firmware(MAX_SIGNED)).is_ok());
+        assert_eq!(
+            image(&firmware(MAX_SIGNED + 1)),
+            Err(Rejected::TooBigToSign)
+        );
         assert_eq!(image(&vec![b'x'; MIN]), Err(Rejected::Vectors));
         let mut cut = sim_of(&firmware(MIN));
         cut.truncate(cut.len() - 9);

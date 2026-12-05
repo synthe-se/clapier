@@ -512,7 +512,12 @@ async fn the_wake_page_carries_lapin_and_the_address() {
             .contains("filename=\"lapin-0.1.sim\"")
     );
     assert!(sim.body.starts_with(b"-violet-") && sim.body.ends_with(b"-violet-"));
-    assert_eq!(clapier::firmware::image(&sim.body), Ok(bin));
+    // signed, as every image clapier hands: the image, then its trailer
+    let signed = clapier::firmware::image(&sim.body).expect("a firmware");
+    assert_eq!(signed.len(), bin.len() + clapier::keys::TRAILER);
+    assert_eq!(&signed[..bin.len()], bin.as_slice());
+    let key = clapier_line::auth::unhex(&clapier::line::trust(&b.app).bytecode_key).unwrap();
+    assert!(clapier::keys::verify(&key, &signed, clapier::keys::FIRMWARE).is_some());
 }
 
 /// The address given with --advertise wins over anything guessed.

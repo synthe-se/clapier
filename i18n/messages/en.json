@@ -128,6 +128,8 @@
 	"fw_flash_body": "{image} replaces its whole firmware. The rabbit verifies it first, then goes dark for about a minute. There is no bootloader behind a flash: do not unplug it.",
 	"error_fw_shape": "This file is not a .sim nor a firmware image.",
 	"error_fw_size": "This file does not have a firmware's size.",
+	"error_fw_size_signed": "This firmware is too big to be signed: with its 72-byte signature it would reach the rabbit's settings. 126 904 bytes at most.",
+	"error_fw_sign_failed": "The firmware could not be signed: the server could not write to its database.",
 	"error_fw_vectors": "This file is not a Nabaztag firmware.",
 	"error_file_name": "Rename the file: letters, digits, dots and dashes only.",
 	"error_fw_missing": "This image is no longer in the burrow.",

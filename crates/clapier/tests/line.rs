@@ -346,44 +346,11 @@ async fn a_rabbit_let_go_while_away_forgets_its_key_at_its_next_call() {
 }
 
 #[tokio::test]
-async fn the_bytecode_carries_its_signature() {
-    use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("garenne.bin");
-    std::fs::write(&bin, b"amber garenne").unwrap();
-    let app = AppState::new(None, Some(dir.path().to_path_buf()), None, Some(bin)).await;
-    let router = clapier::router(app.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    sock.write_all(format!("GET /vl/bc.jsp?m={MAC} HTTP/1.0\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    sock.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap();
-    let sig = head
-        .lines()
-        .find_map(|l| l.strip_prefix("x-garenne-signature: "))
-        .expect("a signature header");
+async fn trust_carries_the_pin_and_the_program_key() {
+    let app = AppState::new(None, None, None, None).await;
     let trust = clapier::line::trust(&app);
-    let key = clapier_line::auth::unhex(&trust.bytecode_key).unwrap();
-    let sig = clapier_line::auth::unhex(sig).unwrap();
-    assert!(
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &key)
-            .verify(body.as_bytes(), &sig)
-            .is_ok()
-    );
     assert_eq!(trust.line_pin.len(), 64);
+    assert_eq!(trust.bytecode_key.len(), 130);
 }
 
 /// A client that pins the server's raw public key, as a rabbit will.

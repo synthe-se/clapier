@@ -1781,6 +1781,89 @@ impl Db {
         Ok(())
     }
 
+    // ── signing (migrations/0005_signing.sql) ──
+
+    /// The seq and signature a body was given under `key` and `mark`.
+    pub async fn signature_of(
+        &mut self,
+        key: &str,
+        mark: &str,
+        body: &str,
+    ) -> Result<Option<(u32, Vec<u8>)>, Fail> {
+        Ok(sqlx::query!(
+            "SELECT seq, signature FROM signed WHERE key = ?1 AND mark = ?2 AND body = ?3",
+            key,
+            mark,
+            body
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|r| (u32::try_from(r.seq).unwrap_or(u32::MAX), r.signature)))
+    }
+
+    /// The highest seq handed to the rabbit `mac` under `key`.
+    pub async fn seq_handed(&mut self, key: &str, mac: &str) -> Result<Option<u32>, Fail> {
+        Ok(sqlx::query_scalar!(
+            "SELECT seq FROM signed_for WHERE key = ?1 AND mac = ?2",
+            key,
+            mac
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .map(|s| u32::try_from(s).unwrap_or(u32::MAX)))
+    }
+
+    /// Takes the next seq of `key`'s sequence: 1 for a key never used.
+    /// Refused once the sequence is spent (2^32 - 1 signatures).
+    pub async fn next_seq(&mut self, key: &str) -> Result<u32, Fail> {
+        let last = sqlx::query_scalar!(
+            "INSERT INTO signing_seq (key, last) VALUES (?1, 1) ON CONFLICT (key) DO UPDATE SET last = last + 1 RETURNING last",
+            key
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        u32::try_from(last).map_err(|_| Fail::Refused("seq_spent"))
+    }
+
+    /// Keeps a body's seq and signature, over what it had.
+    pub async fn keep_signature(
+        &mut self,
+        key: &str,
+        mark: &str,
+        body: &str,
+        seq: u32,
+        signature: &[u8],
+    ) -> Result<(), Fail> {
+        let (seq, at) = (i64::from(seq), sql(now()));
+        sqlx::query!(
+            "INSERT INTO signed (key, mark, body, seq, signature, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (key, mark, body) DO UPDATE SET seq = excluded.seq, signature = excluded.signature, at = excluded.at",
+            key,
+            mark,
+            body,
+            seq,
+            signature,
+            at
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Notes that the rabbit `mac` was handed `seq` under `key`, if it is
+    /// higher than what it was handed before.
+    pub async fn hand(&mut self, key: &str, mac: &str, seq: u32) -> Result<(), Fail> {
+        let seq = i64::from(seq);
+        sqlx::query!(
+            "INSERT INTO signed_for (key, mac, seq) VALUES (?1, ?2, ?3) ON CONFLICT (key, mac) DO UPDATE SET seq = max(seq, excluded.seq)",
+            key,
+            mac,
+            seq
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     // ── the audit trail ──
 
     pub async fn audit(&mut self, e: &Entry) -> Result<(), Fail> {
