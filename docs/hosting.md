@@ -36,9 +36,6 @@ guide for the day they are applied.
       will be made on Yuki only; the voice now or later (step 9): it needs
       the `services` branch merged and `just apply yuki --tags base` (LAME,
       `python3-venv`).
-- [ ] The global change on Yuki's Caddy is accepted: request headers
-      within 10 s on every site (`servers { timeouts { read_header 10s } }`
-      in `yuki.Caddyfile.j2`).
 - [ ] A quiet hour: `just apply --tags caddy` reloads Caddy for every
       site on Yuki.
 
@@ -127,8 +124,8 @@ Every step says what should be seen; anything else, stop there.
    `clapier` in `caddy_sites`, the variables (`clapier_domain`,
    `clapier_address` 127.0.0.1:8383, `clapier_line_tls_port` 4434), ufw
    4434/tcp, the A record, two probes, three backup sources, LAME and
-   `python3-venv` for the voice, and one change for every site of the host:
-   request headers within 10 s (`yuki.Caddyfile.j2`); the docs. Merge it
+   `python3-venv` for the voice; the docs. Nothing changes for the host's
+   other sites. Merge it
    into `main` when it reads right.
 
 2. **Check the host** (as `apps` on Yuki): nothing listens on 8383 or
@@ -148,9 +145,9 @@ Every step says what should be seen; anything else, stop there.
    (On a Mac it cannot validate: the configuration names files only Yuki
    has.) Then `just check yuki --tags hardening,caddy`
    shows the ufw rule `4434/tcp clapier line over TLS`, the new file
-   `/etc/caddy/sites.d/clapier.caddy` and, in `/etc/caddy/Caddyfile`, the
-   `servers { timeouts { read_header 10s } }` block (any other change is
-   not clapier's: look before going on); then
+   `/etc/caddy/sites.d/clapier.caddy`, and nothing in
+   `/etc/caddy/Caddyfile` itself (any other change is not clapier's:
+   look before going on); then
    `just apply yuki --tags hardening,caddy` (type `yuki`). Caddy gets
    its certificate at the first request: `curl -sI
    https://clapier.synthe.se/` answers `502` until clapier runs (the
@@ -346,8 +343,9 @@ directive, per request): someone who trickles a body holds a Caddy
 goroutine, never one of clapier's connections. Clapier then bounds the
 whole itself (a JSON body 10 s, a 4 MB sound about 74 s). The server-wide
 `read_body` is left unset: on this shared host it would cut the mail's
-large uploads too. Request headers must arrive within 10 s, on every site
-of the host (a global server option; Caddy's default is a minute).
+large uploads too. Request headers keep Caddy's own limit, a minute: a
+shorter one is a global server option, for every site of the host, and
+the owner of this one did not want it changed for clapier.
 
 **To clapier**, Caddy keeps its connections 25 s idle at most: clapier
 closes one idle for 30 s, and Caddy's default two minutes would now and
