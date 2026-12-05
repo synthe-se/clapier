@@ -649,6 +649,7 @@
 	"message_clip": "Choisir un enregistrement",
 	"message_sound": "Ou un son de ta bibliothèque",
 	"message_send": "Envoyer",
+	"message_head": "Ou depuis {name} lui-même : tiens sa tête une seconde, attends le signal et son nez rouge, parle (dix secondes au plus), lâche. {partner} le joue.",
 	"message_sent": "Message envoyé : {partner} le joue.",
 	"message_sent_cut": "Message envoyé, coupé à {seconds} s : {partner} le joue.",
 	"message_mic_refused": "Le micro est refusé à cette page : autorise-le dans ton navigateur, ou choisis un enregistrement.",

@@ -169,8 +169,11 @@
 			</div>
 			{#if !voice}
 				<p class="hint">{m.message_no_voice()}</p>
-			{:else if !recordable}
-				<p class="hint">{m.message_record_needs_https()}</p>
+			{:else}
+				{#if !recordable}
+					<p class="hint">{m.message_record_needs_https()}</p>
+				{/if}
+				<p class="hint">{m.message_head({ name, partner: partnerName })}</p>
 			{/if}
 			{#if soundOptions.length}
 				<div class="inline">

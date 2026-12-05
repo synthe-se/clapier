@@ -18,6 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Piper, run beside clapier, optional: `--piper`, `--voices`, `lame`).
   One scheduler, never hours late; the voice one sentence at a time, at
   the lowest priority, every sentence made once for every rabbit.
+- **Ear pairing** (docs/partners.md): two rabbits paired, of one
+  household or of two related by a code used once; a hand moves one's
+  ears, the other's follow, each from its own "up". A voice recorded in
+  the browser, or a sound of the library, sent to the partner (the voice
+  needs LAME on the server, run as a separate program).
+- **A voice from the rabbit's head** (garenne 0.20.0): hold its head a
+  second, speak, let go, and its partner plays it, as Violet's rabbits
+  did. Ten seconds at most, sent over its keyed line as it is recorded;
+  the rabbit says by a cue and a light whether it went. A rabbit with no
+  partner keeps the hold as its reboot.
 - **The landing**: what clapier is, for a visitor not signed in to a hosted
   clapier (at `/`, and at `/about` for anyone): the promise, how a rabbit
   wakes, what it does, whose it is, what lapin puts under it, the credits.

@@ -130,6 +130,52 @@ library), through the person's rabbit `mac`, to its partner:
   queued.
 - 30 messages per person per ten minutes.
 
+## A voice from the rabbit
+
+Violet's gesture: **hold the rabbit's head, speak, let go**; its partner
+plays the voice. garenne 0.20.0 (`garenne/talk.mtl`).
+
+- **The gesture.** A press held one second is the rabbit's to listen,
+  when it can talk: its line is up, keyed, and the burrow said `talk on`
+  on that line. A short rising cue, the nose turns red, the three body
+  lights show how loud the voice comes in. Letting go sends it. Ten
+  seconds at most (a falling cue says so, and what was said goes); under
+  half a second is a slip, dropped. What plays stops when the hold
+  begins, and nothing plays while the rabbit listens.
+- **When it cannot talk** (no line, no partner, no LAME on the burrow, a
+  burrow from before): the hold is what it always was, the reboot at a
+  second and a half, the one lever that needs no network. A paired
+  rabbit is rebooted from the web app. The gestures of the start (setup
+  mode, lapin's rescue) only count for a button held since power-on: no
+  hold while it runs reaches them.
+- **The burrow says `talk on`** to a rabbit whose keyed line comes up
+  paired, and `talk on` or `talk off` to both when a pair is made or
+  undone, when it has LAME and the rabbit's garenne is 0.20.0 or later.
+  A rabbit that still believes it talks after losing its partner by
+  another road (a block, a rabbit let go) is told `alone` at its next
+  voice, and stops.
+- **The voice** is the codec's own recording, IMA ADPCM at 8 kHz in
+  256-byte blocks (4 KB a second), sent up the line as it comes in VOICE
+  frames (type 10: BEGIN with the format and rate, DATA of at most 1023
+  bytes, END with the bytes sent, CANCEL), so the rabbit keeps a frame at
+  most. On a keyed line only: on an open one anyone speaks in a rabbit's
+  name, and nothing of it is kept. The line holds a voice in memory, 40
+  704 bytes at most, and hands it over only when all of it came.
+- **The burrow** decodes the blocks (`adpcm.rs`), gives LAME the WAV as
+  for a voice from the web app (the same turn, timeout and caps), keeps
+  the MP3 in the partner's folder (the last three) and orders it played;
+  30 voices in ten minutes a rabbit. Then it answers the rabbit, on the
+  line the voice came by: `talk sent` (a rising cue, green), `away` (its
+  partner cannot be reached or did not answer: a slow cue, orange,
+  nothing kept), `alone`, `wait` (too many lately) or `failed`.
+
+Proven in garenne's simulator (the gesture, the cue, the frames, the
+ten seconds, the slip) and against the real server with stand-in rabbits
+(`tests/partners.rs`: the whole road, a voice not whole, a partner away,
+an open line). **Not yet run in the emulator nor on a real rabbit**: the
+microphone's level, the cue's loudness, and how a voice recorded at 8 kHz
+sounds from the partner's loudspeaker are to be heard.
+
 ## Trying it without rabbits
 
 ```console
@@ -148,15 +194,6 @@ burrow deaf to the real rabbits of the house.
 
 ## Not done
 
-- **A message from the rabbit itself** (a long press on its head records
-  and sends to its partner, as Violet's did). The natives exist (`recStart`,
-  `recStop`: the codec records IMA ADPCM, in the firmware and in lapin;
-  the emulator records its microphone), but garenne has no recording, no
-  HTTP upload (its client only GETs), and the long press is its reboot
-  lever, the one way back that needs no network: the gesture is to be
-  decided first. Then: record into a bounded buffer (8 kHz, 4 bits: 4 KB a
-  second), upload it to the burrow, which wraps it as an IMA ADPCM WAV (the
-  codec plays those) or makes it an MP3, and has the partner play it.
 - **Sleep**: a partner "away" is one without its line and not heard for
   ten seconds; a rabbit's sleeping hours, when they exist, should count as
   away too.

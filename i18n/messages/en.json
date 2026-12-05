@@ -649,6 +649,7 @@
 	"message_clip": "Pick a recording",
 	"message_sound": "Or a sound of your library",
 	"message_send": "Send",
+	"message_head": "Or from {name} itself: hold its head for a second, wait for the cue and its red nose, speak (ten seconds at most), let go. {partner} plays it.",
 	"message_sent": "Message sent: {partner} plays it.",
 	"message_sent_cut": "Message sent, cut at {seconds} s: {partner} plays it.",
 	"message_mic_refused": "This page may not use the microphone: allow it in your browser, or pick a recording.",
