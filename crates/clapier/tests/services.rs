@@ -311,6 +311,9 @@ async fn a_hand_on_it_sleep_now_wake_now() {
         .json();
     assert_eq!(v["asleep"], true, "{v}");
     assert_eq!(v["hold"]["asleep"], true);
+    assert_eq!(v["voice"], json!(["fr"]));
+    assert_eq!(v["credits"][0]["voice"], "fr_FR-siwis-medium");
+    assert_eq!(v["credits"][0]["licence"], "CC BY 4.0");
     // asleep, it says nothing typed
     let a = h
         .lea
@@ -452,4 +455,71 @@ async fn tom_drives_his_own_rabbit_only() {
     assert_eq!(d.services_of(POMPON).await.unwrap().len(), 1);
     drop(d);
     schedule::tick(&h.b.app, Timestamp::now()).await;
+}
+
+/// The real voice, when one is at hand (not in CI): `CLAPIER_TEST_PIPER`
+/// (piper-tts), `CLAPIER_TEST_VOICES` (fr*.onnx, en*.onnx) and `lame` on
+/// the PATH. What comes out is what the rabbit's decoder likes: MPEG-1
+/// Layer III, 32 kHz, mono, 48 kbit/s in every frame.
+#[tokio::test]
+#[ignore = "needs Piper, its voices and LAME"]
+async fn a_real_voice_makes_what_the_rabbit_plays() {
+    use clapier::services::{voice, words::Lang};
+    let config = voice::Config {
+        piper: std::env::var_os("CLAPIER_TEST_PIPER").map(Into::into),
+        voices: std::env::var_os("CLAPIER_TEST_VOICES").map(Into::into),
+        lame: "lame".into(),
+    };
+    let v = voice::Voice::detect(&config).await.expect("a voice");
+    let dir = tempfile::tempdir().unwrap();
+    for (lang, text, chime) in [
+        (Lang::Fr, clapier::services::words::hour(Lang::Fr, 18), true),
+        (Lang::En, clapier::services::words::hour(Lang::En, 7), true),
+        (
+            Lang::Fr,
+            "Coucou Garen ! Ce soir on mange des crêpes chez mamie, n'oublie pas de rappeler à tout le monde de prendre un pull, il va faire froid. Et bonne nuit à toi aussi, petit lapin.".to_string(),
+            false,
+        ),
+    ] {
+        if !v.speaks(lang) {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let name = v.say(dir.path(), lang, &text, chime).await.expect("said");
+        let made = started.elapsed();
+        let mp3 = std::fs::read(dir.path().join(&name)).unwrap();
+        let frames = mp3_frames(&mp3);
+        assert!(frames > 10, "{name}: {frames} frames");
+        // made once: the second time is the cache
+        let again = std::time::Instant::now();
+        assert_eq!(v.say(dir.path(), lang, &text, chime).await.unwrap(), name);
+        println!(
+            "{lang:?} {} chars{}: made in {:.2} s, {} bytes, {frames} frames ({:.1} s of sound); again in {} ms",
+            text.chars().count(),
+            if chime { " with its chime" } else { "" },
+            made.as_secs_f32(),
+            mp3.len(),
+            frames as f32 * 1152.0 / 32000.0,
+            again.elapsed().as_millis()
+        );
+    }
+}
+
+/// Every frame of an MP3 checked: MPEG-1 Layer III, 48 kbit/s, 32 kHz,
+/// mono, no tag. Answers how many.
+fn mp3_frames(mp3: &[u8]) -> usize {
+    assert!(!mp3.starts_with(b"ID3"), "no ID3 tag");
+    let (mut at, mut n) = (0, 0);
+    while at + 4 <= mp3.len() {
+        let h = &mp3[at..at + 4];
+        assert_eq!(h[0], 0xFF, "sync at {at}");
+        assert_eq!(h[1] & 0xFE, 0xFA, "MPEG-1 Layer III at {at}");
+        assert_eq!(h[2] >> 4, 0b0011, "48 kbit/s at {at}");
+        assert_eq!((h[2] >> 2) & 3, 0b10, "32 kHz at {at}");
+        assert_eq!(h[3] >> 6, 0b11, "mono at {at}");
+        let padding = ((h[2] >> 1) & 1) as usize;
+        at += 144 * 48_000 / 32_000 + padding;
+        n += 1;
+    }
+    n
 }

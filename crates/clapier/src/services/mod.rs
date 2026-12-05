@@ -105,6 +105,9 @@ impl Services {
     }
 }
 
+/// Typed sentences a household's rabbits say in an hour, at most.
+pub const SAY_PER_HOUR: usize = 20;
+
 /// The kinds of service, as kept.
 pub const SLEEP: &str = "sleep";
 pub const WEATHER: &str = "weather";
@@ -225,6 +228,8 @@ pub struct View {
     clock_set: bool,
     /// The languages the burrow's voice speaks (none: no voice here).
     voice: Vec<Lang>,
+    /// Whom each voice is owed to.
+    credits: Vec<voice::Credit>,
     /// The burrow fetches the weather.
     weather_ready: bool,
     asleep: bool,
@@ -285,6 +290,12 @@ async fn api_services(
                     .filter(|l| v.speaks(*l))
                     .collect()
             })
+            .unwrap_or_default(),
+        credits: app
+            .services
+            .voice
+            .as_ref()
+            .map(voice::Voice::credits)
             .unwrap_or_default(),
         weather_ready: app.services.weather.is_some(),
         asleep: sleep::asleep(&week, on, now, &clock.tz),
@@ -569,6 +580,12 @@ async fn api_say(
     let text = voice::vet_text(&req.text)?;
     let (_, clock) = gesture_gate(&app, &me, &mac).await?;
     let owner = schedule::household(&app, &mac).await;
+    // a household's rabbits say twenty typed sentences an hour at most
+    if let Some(h) = &owner {
+        app.limits
+            .take(&format!("say:{}", h.as_str()), Rule::per_minutes(SAY_PER_HOUR, 60))
+            .map_err(too_many)?;
+    }
     let hand = app.services.hand(&mac);
     let _hand = hand.lock().await;
     let said = schedule::speak(&app, &mac, owner, clock.lang, &text, false).await?;

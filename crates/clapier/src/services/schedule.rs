@@ -99,6 +99,17 @@ pub async fn tick(app: &Arc<AppState>, now: Timestamp) {
         });
     }
     while tasks.join_next().await.is_some() {}
+    // the talking clocks' next hour, made ahead
+    if app.services.voice.is_some() {
+        let mut clocks_on: Vec<(words::Lang, TimeZone)> = Vec::new();
+        for row in rows.iter().filter(|r| r.kind == super::CLOCK && r.enabled) {
+            let c = RabbitClock::of(clocks.iter().find(|c| c.mac == row.mac));
+            if app.services.voice.as_ref().is_some_and(|v| v.speaks(c.lang)) {
+                clocks_on.push((c.lang, c.tz));
+            }
+        }
+        warm(app, &clocks_on, now).await;
+    }
 }
 
 /// After a person changed a rabbit's services: the rabbit follows now.
@@ -369,6 +380,19 @@ pub async fn speak(
     text: &str,
     chime: bool,
 ) -> Result<String, ApiError> {
+    let path = make(app, household, lang, text, chime).await?;
+    crate::order(app, mac, &format!("play {path}")).await?;
+    Ok(path)
+}
+
+/// `text` made (or found) in the voice's cache: the path a rabbit streams.
+pub async fn make(
+    app: &AppState,
+    household: Option<Id>,
+    lang: words::Lang,
+    text: &str,
+    chime: bool,
+) -> Result<String, ApiError> {
     let voice = app
         .services
         .voice
@@ -377,16 +401,44 @@ pub async fn speak(
         .ok_or_else(|| ApiError::new(axum::http::StatusCode::CONFLICT, "no_voice"))?;
     let dir = voice_dir(app, household.as_ref())
         .ok_or_else(|| ApiError::new(axum::http::StatusCode::CONFLICT, "no_overlay"))?;
-    let name = voice.say(&dir, lang, text, chime).await.map_err(|why| {
-        tracing::warn!("the voice failed: {why:?}");
-        ApiError::new(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "voice_failed",
-        )
-    })?;
-    let path = format!("/vl/.voice/{name}");
-    crate::order(app, mac, &format!("play {path}")).await?;
-    Ok(path)
+    let name = voice
+        .say(&dir, lang, text, chime)
+        .await
+        .map_err(|why| match why {
+            super::voice::Mute::Busy => {
+                ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "voice_busy")
+            }
+            why => {
+                tracing::warn!("the voice failed: {why:?}");
+                ApiError::new(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "voice_failed",
+                )
+            }
+        })?;
+    Ok(format!("/vl/.voice/{name}"))
+}
+
+/// From ten to the hour, the next hour's sentence made ahead, once per
+/// language and zone in use: at the hour, every rabbit is served the same
+/// file, and the voice has nothing left to do.
+async fn warm(app: &AppState, clocks: &[(words::Lang, TimeZone)], now: Timestamp) {
+    let mut ahead: Vec<(words::Lang, u8)> = Vec::new();
+    for (lang, tz) in clocks {
+        let z = now.to_zoned_datetime(tz.clone());
+        if z.minute() < 50 {
+            continue;
+        }
+        let next = ((z.hour() + 1) % 24) as u8;
+        if !ahead.contains(&(*lang, next)) {
+            ahead.push((*lang, next));
+        }
+    }
+    for (lang, h) in ahead {
+        if let Err(e) = make(app, None, lang, &words::hour(lang, h), true).await {
+            tracing::warn!("the next hour not made ahead: {}", e.code);
+        }
+    }
 }
 
 /// What was said and not used again for a while, removed.

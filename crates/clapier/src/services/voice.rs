@@ -21,6 +21,23 @@ use super::words::Lang;
 
 /// The longest sentence typed for the rabbit to say.
 pub const SAY_MAX: usize = 200;
+/// Sentences waiting for the voice at most; one more is refused.
+pub const QUEUE_MAX: usize = 8;
+/// Piper's longest allowed run for one sentence.
+pub const TIMEOUT: Duration = Duration::from_secs(45);
+
+/// A program run at the lowest CPU priority (`nice -n 19` where there is
+/// one): the burrow's voice never takes the CPU from what shares the
+/// machine.
+fn low_priority(program: &Path) -> tokio::process::Command {
+    if cfg!(unix) && Path::new("/usr/bin/nice").is_file() {
+        let mut c = tokio::process::Command::new("/usr/bin/nice");
+        c.args(["-n", "19"]).arg(program);
+        c
+    } else {
+        tokio::process::Command::new(program)
+    }
+}
 
 /// How to find a voice: the programs and the voices' folder.
 #[derive(Clone, Debug, Default)]
@@ -41,12 +58,48 @@ pub struct Voice {
     en: Option<PathBuf>,
     /// One sentence at a time: the server's CPU is modest.
     turn: tokio::sync::Mutex<()>,
+    /// Sentences waiting for their turn; past [`QUEUE_MAX`], refused.
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+/// Whom a voice is owed to: shown where its words are offered (its
+/// dataset's licence asks for it).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Credit {
+    pub lang: Lang,
+    /// The voice's file name, without `.onnx`.
+    pub voice: String,
+    /// What it was made from, and by whom; `None` for a voice this
+    /// burrow does not know (its MODEL_CARD says).
+    pub from: Option<&'static str>,
+    pub link: Option<&'static str>,
+    pub licence: Option<&'static str>,
+}
+
+/// The voices docs/services.md recommends, credited as their MODEL_CARD
+/// and dataset pages say (read 2026-12-05).
+fn known(voice: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match voice {
+        "fr_FR-siwis-medium" => Some((
+            "The SIWIS French Speech Synthesis Database, J. Yamagishi, P.-E. Honnet, P. Garner, A. Lazaridis (University of Edinburgh, CSTR)",
+            "https://datashare.ed.ac.uk/handle/10283/2353",
+            "CC BY 4.0",
+        )),
+        "en_GB-cori-medium" => Some((
+            "Hi-Fi Multi-Speaker English TTS Dataset (NVIDIA), read by Cori Samuel for LibriVox",
+            "https://www.openslr.org/109/",
+            "CC BY 4.0",
+        )),
+        _ => None,
+    }
 }
 
 /// Why nothing was said.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Mute {
     NoVoice,
+    /// Already [`QUEUE_MAX`] sentences waiting.
+    Busy,
     Failed(String),
 }
 
@@ -98,7 +151,26 @@ impl Voice {
             fr,
             en,
             turn: tokio::sync::Mutex::new(()),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Each voice and whom it is owed to.
+    pub fn credits(&self) -> Vec<Credit> {
+        [(Lang::Fr, &self.fr), (Lang::En, &self.en)]
+            .into_iter()
+            .filter_map(|(lang, model)| {
+                let voice = model.as_ref()?.file_stem()?.to_str()?.to_string();
+                let k = known(&voice);
+                Some(Credit {
+                    lang,
+                    from: k.map(|k| k.0),
+                    link: k.map(|k| k.1),
+                    licence: k.map(|k| k.2),
+                    voice,
+                })
+            })
+            .collect()
     }
 
     pub fn speaks(&self, lang: Lang) -> bool {
@@ -124,15 +196,30 @@ impl Voice {
         let model = self.model(lang).ok_or(Mute::NoVoice)?;
         let name = format!("{}.mp3", digest(model, text, chime));
         let path = dir.join(&name);
-        if path.is_file() {
+        let kept = |path: &Path| {
             // used again: kept longer
-            let _ = std::fs::File::options()
-                .append(true)
-                .open(&path)
-                .and_then(|f| f.set_modified(SystemTime::now()));
+            path.is_file()
+                && std::fs::File::options()
+                    .append(true)
+                    .open(path)
+                    .and_then(|f| f.set_modified(SystemTime::now()))
+                    .is_ok()
+        };
+        if kept(&path) {
             return Ok(name);
         }
+        // one at a time, a few waiting at most
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.waiting.fetch_add(1, SeqCst) >= QUEUE_MAX {
+            self.waiting.fetch_sub(1, SeqCst);
+            return Err(Mute::Busy);
+        }
         let _turn = self.turn.lock().await;
+        self.waiting.fetch_sub(1, SeqCst);
+        // made meanwhile by the one before (a hundred rabbits at :00, one sentence)
+        if kept(&path) {
+            return Ok(name);
+        }
         let failed = |what: &str| Mute::Failed(what.to_string());
         tokio::fs::create_dir_all(dir)
             .await
@@ -154,7 +241,7 @@ impl Voice {
             .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
-        let mut child = tokio::process::Command::new(&self.piper)
+        let mut child = low_priority(&self.piper)
             .arg("-m")
             .arg(model)
             .arg("-f")
@@ -168,7 +255,7 @@ impl Voice {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(format!("{line}\n").as_bytes()).await;
         }
-        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+        let status = tokio::time::timeout(TIMEOUT, child.wait())
             .await
             .map_err(|_| failed("piper took too long"))?
             .map_err(|e| failed(&format!("piper: {e}")))?;
@@ -188,8 +275,8 @@ impl Voice {
             .await
             .map_err(|_| failed("no room"))?;
         let status = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::process::Command::new(&self.lame)
+            TIMEOUT,
+            low_priority(&self.lame)
                 .args([
                     "--quiet",
                     "-t",
