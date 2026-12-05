@@ -8,6 +8,34 @@ probes, the mailbox) is in the infrastructure repository
 (`mailing-infra`, branch `clapier`, its `docs/runbooks.md`, "Clapier");
 this page is the whole procedure, both repositories together.
 
+**Status (2026-12-05): prepared and verified locally, nothing applied.**
+Both branches are to be reviewed from outside first; this page is the
+guide for the day they are applied.
+
+## Before applying
+
+- [ ] The outside review of both branches is done, and what it asked for
+      is in them: `hosted` in `clapier` (the unit, `publish-hosted`, the
+      backup script, this page), `clapier` in `mailing-infra` (the Caddy
+      site, DNS, ufw, backups, probes, the runbook).
+- [ ] `hosted` is merged into clapier's `main`, with whatever else must
+      ship with it (the claim by token, `--hosted` not starting the UDP
+      log listener, the capped fleet, being done on other branches), and
+      `just check` passes on the result; `clapier` is merged into
+      `mailing-infra`'s `main`, and `just lint` passes there.
+- [ ] The local verification below is run again on the merged
+      `main` (same steps, same results), and `cargo zigbuild` for
+      `x86_64-unknown-linux-musl` still builds.
+- [ ] The lapin image is the release meant for the rabbits (`lapin-0.2`
+      or later), built in `nabgcc` from its tagged sources.
+- [ ] On Yuki: nothing listens on 8383 or 4434 (step 2), and the yuki
+      Caddy binary is the pinned build with `caddy-ratelimit`
+      (`caddy list-modules | grep rate_limit`).
+- [ ] The mailbox is wanted now or later (step 8), and its credential
+      will be made on Yuki only.
+- [ ] A quiet hour: `just apply --tags caddy` reloads Caddy for every
+      site on Yuki.
+
 ## What runs where
 
 ```
@@ -118,7 +146,10 @@ Every step says what should be seen; anything else, stop there.
    the unit, and ends with `active`, `ok` (`/health` through Caddy) and
    `http://clapier.synthe.se/vl/bc.jsp answers 404, no redirect` (404:
    no rabbit named itself; a 30x there means the Caddy site is not the
-   one above). If the unit is not `active`: `ssh yuki-apps journalctl
+   one above). The journal at start says `adoption on: …/garenne.bin
+   serves as bc.jsp for new rabbits` (`adoption off` means garenne.bin is
+   missing: no new rabbit would get garenne) and `lapin: …/lapin.sim kept
+   as lapin-0.2.bin`. If the unit is not `active`: `ssh yuki-apps journalctl
    --user -u clapier -n 50` says why (a sandbox line this systemd refuses
    is taken out of `deploy/clapier-hosted.service`, then publish again).
 
@@ -130,7 +161,10 @@ Every step says what should be seen; anything else, stop there.
    code, create the passkey (the phone or the computer keeps it), **keep
    the ten recovery codes** (in the password manager). That account is the
    clapier's admin. A wrong code makes nothing; the code serves until an
-   account exists.
+   account exists. Then open `https://clapier.synthe.se/wake`: step 1
+   must show `clapier.synthe.se/vl` as the address a rabbit will be given
+   (`--advertise`; without it the page would give the server's own private
+   address, useless from a home), and name the lapin it carries (0.2).
 
 7. **Backups and probes**: `just check yuki --tags vykar,hora`, then
    `just apply yuki --tags vykar,hora`. Only after step 5: the backup's
@@ -213,10 +247,28 @@ touched. A restart tells every line to call back spread over a minute.
 
 ## Limits in front of clapier
 
-Caddy's rate limits sit above clapier's own (sign-in, registration,
-recovery, claims) and only stop floods: `/api/*` 600 requests a minute per
-address, `/vl/line` 30 calls a minute per address (a 429 with
-`Retry-After`, which the line obeys). Bodies: 8 MiB for a sound (clapier
+Caddy's rate limits sit above clapier's own (sign-in,
+registration, recovery, claims) and only stop floods; a 429 carries
+`Retry-After`, which the line obeys. A household shares one address, and
+a carrier's NAT may share it between households:
+
+One address can carry dozens of rabbits (a collector) or hundreds of
+homes (a carrier's shared IPv4, CGNAT), so the rabbits' paths count per
+rabbit (the address and the `m=` every rabbit request carries) as well as
+per address, and the web app per session as well as per address. The
+template's header has the whole sizing.
+
+| what | per | limit | why |
+|---|---|---|---|
+| `/vl/*`, ports 80 and 443 together | rabbit | 60 a minute | a start is 3 to 5 requests (bc.jsp, the line, a sound); then one per sound, choreography or image it is told to fetch: no single rabbit (nor a made-up MAC) floods |
+| `/vl/*`, ports 80 and 443 together | address | 600 every 10 s | 50 rabbits starting together after a power cut use under half a window; 500 behind one CGNAT address coming back over a minute ask about 40 a second |
+| `/vl/line` | rabbit | 10 a minute | its backoff (2 s doubling) calls about 6 times in its worst minute |
+| `/vl/line` | address | 300 every 10 s | a restart's BYE (30 to 60 s, spread) brings 500 rabbits back at 8 to 17 a second |
+| `/api/*` | session | 300 a minute | an open page asks `/api/status` every 3 s, every 2 s more while a claim waits, plus the person's gestures |
+| `/api/*` | address | 500 every 10 s | a hundred pages open behind one CGNAT address ask about 35 a second |
+| the doors: sign-in, registration, recovery, invitations, address checks, claims | address | 120 a minute | a person passes one in two or three requests; clapier counts failures itself, this caps the passkey ceremonies one address can start |
+
+Bodies: 8 MiB for a sound (clapier
 takes 4 MiB of sound), 2 MiB for a firmware image, 1 MiB for the rest.
 Only the web app's `/assets` are compressed (JSON that carries a token is
 never compressed). No access log: the rabbits' queries carry their MAC
@@ -225,7 +277,8 @@ back within seconds.
 
 ## Verified before the first publish (2026-12-05, on a Mac)
 
-The release build in hosted mode behind Caddy 2.11.9 built with the
+The release build of `hosted` (with `big-bang` at 126eb62 merged) in
+hosted mode, with the unit's flags, behind Caddy 2.11.9 built with the
 estate's plugins, from a configuration rendered from the template, with
 `clapier.localhost` and Caddy's local CA:
 
@@ -237,15 +290,27 @@ estate's plugins, from a configuration rendered from the template, with
   (`/vl/c/<token>/bc.jsp` too);
 - the line through Caddy: `101 Switching Protocols`, `Upgrade:
   clapier/1`, the WELCOME (keepalive 50 s), PINGs answered, held 100 s;
-  the 31st call in a minute gets `429` with `Retry-After: 60`, the 601st
-  API request in a minute too, while `/assets` stays served;
+  every limit of the table trips at its number and not before: a
+  rabbit's 61st request in a minute (and its next over HTTPS: one count
+  for both ports) while another rabbit at the same address is served;
+  the 601st of 650 rabbits behind one address within 10 s; a rabbit's
+  11th line call; the 301st of 320 rabbits' calls within 10 s; a
+  session's 301st API request while another session is served; the 501st
+  of 520 sessions within 10 s; the 121st at the doors; each `429` with
+  `Retry-After`; `/assets` and the shell stay served meanwhile;
 - the line over TLS on clapier's own port: TLS 1.3,
   `TLS_AES_128_GCM_SHA256`, a raw public key (P-256);
 - the first account in Chrome (a virtual authenticator): the code from
   the log, a wrong code refused, the passkey, ten recovery codes, a
   `__Host-` cookie, `Secure`, `HttpOnly`; an invitation made by the admin
-  (refused without the page's CSRF value); signed out and in again with
-  the passkey;
+  (refused without the page's CSRF value); `/api/wake` gives the server
+  field `clapier.localhost/vl` (from `--advertise`), adoption on, lapin
+  0.2, and the trust a rabbit is handed (line pin, TLS port 4434,
+  bytecode key), and the setup page's step 1 shows that address; signed
+  out and in again with the passkey;
+- `just wake-e2e` with nabgcc's lapin 0.2 `.sim` (the setup page whole in
+  Chrome against a stand-in rabbit, at home: first account, flash, Wi-Fi
+  and server, a claim by colours, sign-in again): passed;
 - `--db-status` while clapier runs; `clapier-backup db` gives a copy that
   says `ok` to `integrity_check` and leaves nothing behind;
   `clapier-backup keys` gives both keys; `--backup` refuses an existing
@@ -291,5 +356,5 @@ password is the fallback), the real host.
   rarer or the line should not pass through Caddy.
 - **Claims by token** (`/vl/c/<token>/…`, another branch): Caddy passes
   that path untouched; nothing to change here when it lands. The server
-  field holds 40 characters: `clapier.synthe.se/vl/c/` leaves 17 for the
+  field holds 39 characters at most: `clapier.synthe.se/vl/c/` leaves 16 for the
   token.
