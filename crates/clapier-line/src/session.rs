@@ -125,6 +125,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
     }
 }
 
+/// What a line may say: a bucket of frames, refilled every second.
+struct Chatter {
+    tokens: f64,
+    burst: f64,
+    per_s: f64,
+    at: Instant,
+}
+
+impl Chatter {
+    fn new(burst: u32, per_s: u32) -> Self {
+        Chatter {
+            tokens: burst as f64,
+            burst: burst as f64,
+            per_s: per_s as f64,
+            at: Instant::now(),
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        let now = Instant::now();
+        self.tokens =
+            (self.tokens + now.duration_since(self.at).as_secs_f64() * self.per_s).min(self.burst);
+        self.at = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
 /// Runs the line to its end. `stream` is the upgraded connection.
 pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission) {
     let hub = adm.hub.clone();
@@ -172,6 +203,8 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
         }
     }
     let view = LineView {
+        id: 0,
+        via: adm.via.clone(),
         mac: mac.clone(),
         peer: adm.peer,
         since: Instant::now(),
@@ -209,6 +242,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
     }
 
     let mut pending: HashMap<u16, oneshot::Sender<Result<String, OrderError>>> = HashMap::new();
+    let mut chatter = if keyed {
+        Chatter::new(hub.config.keyed_burst, hub.config.keyed_per_s)
+    } else {
+        Chatter::new(hub.config.open_burst, hub.config.open_per_s)
+    };
     let silence = hub.config.silence();
     let mut deadline = tokio::time::Instant::now() + silence;
     let why: String = loop {
@@ -224,6 +262,11 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, adm: Admission)
                     }
                 };
                 deadline = tokio::time::Instant::now() + silence;
+                if !chatter.take() {
+                    hub.counters.bad_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let _ = wire.send(Kind::Bye, 0, &frame::bye_body(600, "too many frames")).await;
+                    break "too many frames".into();
+                }
                 match Kind::from_u8(f.header.kind) {
                     Some(Kind::Answer) => {
                         if let Some((seq, k)) = &offered

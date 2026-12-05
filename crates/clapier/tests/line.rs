@@ -172,7 +172,8 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     // Claimed: its key, over the line that is up.
     claim(&app).await;
     let k = stored_key(&app);
-    clapier::line::hand_key(&app, MAC);
+    let id = app.line.hub.line(MAC).unwrap().id;
+    assert!(clapier::line::hand_key_on(&app, MAC, id));
     let key = r.recv().await.unwrap();
     assert_eq!(key.header.kind, Kind::Key as u8);
     assert_eq!(key.body, k.0);

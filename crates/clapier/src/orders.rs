@@ -49,11 +49,7 @@ pub fn on_lan(ip: IpAddr) -> bool {
 }
 
 fn last_seen(app: &AppState, mac: &str) -> Option<IpAddr> {
-    app.fleet
-        .snapshot()
-        .into_iter()
-        .find(|r| r.mac.as_deref() == Some(mac))
-        .map(|r| r.ip)
+    app.fleet.get(mac).map(|r| r.ip)
 }
 
 async fn by_lan(app: &AppState, ip: IpAddr, verb: &str) -> Result<String, NoReply> {
@@ -87,6 +83,40 @@ pub async fn send(app: &AppState, mac: &str, verb: &str) -> Result<String, NoRep
     match lan {
         Some(ip) => by_lan(app, ip, verb).await,
         None => Err(NoReply::Unreachable),
+    }
+}
+
+/// The one road a claim's orders take, chosen when the claim starts and
+/// kept to its end: the very line that was up then (by its id), or the
+/// LAN's control port at one private address. A line that takes over
+/// meanwhile, or an address that moves, is someone else: the claim's
+/// lights, its `claim` verb and its key never follow them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Road {
+    Line(u64),
+    Lan(IpAddr),
+}
+
+/// A verb to a rabbit over `road` only, its reply awaited.
+pub async fn send_on(app: &AppState, mac: &str, road: Road, verb: &str) -> Result<String, NoReply> {
+    match road {
+        Road::Line(id) => {
+            let within = if verb.starts_with("claim ") {
+                CLAIM_TIMEOUT
+            } else {
+                LINE_TIMEOUT
+            };
+            app.line
+                .hub
+                .order_on(mac, id, verb, within)
+                .await
+                .map_err(|e| match e {
+                    OrderError::NoLine => NoReply::Unreachable,
+                    _ => NoReply::Silent,
+                })
+        }
+        Road::Lan(ip) if on_lan(ip) => by_lan(app, ip, verb).await,
+        Road::Lan(_) => Err(NoReply::Unreachable),
     }
 }
 

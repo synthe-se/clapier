@@ -326,10 +326,11 @@ async fn adoption_installs_garenne_on_first_boot_fetch() {
         .await
         .expect("join");
     assert_eq!(got, bytecode, "the new rabbit gets clapier's garenne");
-    // its burrow is made; its brain is not copied there, so that the next
-    // garenne reaches it without anyone deploying
-    assert!(overlay.join("rabbits/001122aabbcc").is_dir());
-    assert!(!overlay.join("rabbits/001122aabbcc/vl/bc.jsp").exists());
+    // nothing is made on the disk for it: anyone may ask in any MAC's
+    // name; its folder appears when its household first keeps something
+    // there (its name, its sounds), and its brain is never copied, so
+    // that the next garenne reaches it without anyone deploying
+    assert!(!overlay.join("rabbits/001122aabbcc").exists());
 }
 
 /// A new garenne reaches every rabbit that is not pinned at its next

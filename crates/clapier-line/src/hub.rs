@@ -57,6 +57,15 @@ pub struct Config {
     pub max_pending: usize,
     /// Free text in the WELCOME ("clapier 0.7.0").
     pub server: String,
+    /// Frames a rabbit may send in a burst on an open line, and how many
+    /// more a second; beyond, the line is closed with a BYE asking for a
+    /// long pause. Anyone may hold an open line in any MAC's name: what
+    /// it says reaches the events every line shares, and the log.
+    pub open_burst: u32,
+    pub open_per_s: u32,
+    /// The same on a keyed line, which is the rabbit's.
+    pub keyed_burst: u32,
+    pub keyed_per_s: u32,
 }
 
 impl Default for Config {
@@ -71,6 +80,10 @@ impl Default for Config {
             hello_timeout: Duration::from_secs(15),
             max_pending: 8,
             server: format!("clapier {}", env!("CARGO_PKG_VERSION")),
+            open_burst: 40,
+            open_per_s: 4,
+            keyed_burst: 120,
+            keyed_per_s: 20,
         }
     }
 }
@@ -91,6 +104,14 @@ pub enum Event {
         peer: SocketAddr,
         keyed: bool,
         version: String,
+        /// The line's id ([`LineView::id`]): what binds an order, a
+        /// press or a key to this very line.
+        id: u64,
+        /// What the call came with in its path, opaque here
+        /// ([`Admission::via`]).
+        via: Option<String>,
+        /// The line of the same MAC this one took over, if one was up.
+        replaced: Option<LineView>,
     },
     Down {
         mac: String,
@@ -186,8 +207,11 @@ pub(crate) enum Command {
 }
 
 /// A line as the rest of the server may see it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineView {
+    /// This line's own number, never reused while the hub lives: a line
+    /// that takes over from another has a new one.
+    pub id: u64,
     pub mac: String,
     pub peer: SocketAddr,
     pub since: Instant,
@@ -196,6 +220,8 @@ pub struct LineView {
     /// claimed again elsewhere): on this open line it takes only a claim.
     pub stale_key: bool,
     pub version: String,
+    /// What the call came with in its path ([`Admission::via`]).
+    pub via: Option<String>,
 }
 
 struct Line {
@@ -255,6 +281,10 @@ pub struct Admission {
     pub call: Call,
     pub peer: SocketAddr,
     pub mode: Mode,
+    /// Set by the server after [`Hub::admit`]: what the call came with in
+    /// its path (clapier: a claim token). The hub carries it to the
+    /// line's view and its `Up` event, and reads nothing in it.
+    pub via: Option<String>,
 }
 
 impl Drop for Admission {
@@ -367,6 +397,7 @@ impl Hub {
             call,
             peer,
             mode,
+            via: None,
         })
     }
 
@@ -375,23 +406,30 @@ impl Hub {
     /// not noticed yet). Returns its id and its command queue.
     /// None when an open line would push a keyed one aside: whoever
     /// calls in a keyed rabbit's name without its key waits.
-    pub(crate) fn register(&self, view: LineView) -> Option<(u64, mpsc::Receiver<Command>)> {
+    pub(crate) fn register(&self, mut view: LineView) -> Option<(u64, mpsc::Receiver<Command>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        view.id = id;
         let (tx, rx) = mpsc::channel(16);
         let mac = view.mac.clone();
-        let up = Event::Up {
-            mac: mac.clone(),
-            peer: view.peer,
-            keyed: view.keyed,
-            version: view.version.clone(),
-        };
         let mut s = self.state.lock().expect("hub");
         if !view.keyed && s.lines.get(&mac).is_some_and(|l| l.view.keyed) {
             return None;
         }
+        let mut up = Event::Up {
+            mac: mac.clone(),
+            peer: view.peer,
+            keyed: view.keyed,
+            version: view.version.clone(),
+            id,
+            via: view.via.clone(),
+            replaced: None,
+        };
         // Dropping the old line's queue ends it.
         let old = s.lines.insert(mac, Line { id, view, tx });
         drop(s);
+        if let (Event::Up { replaced, .. }, Some(old)) = (&mut up, &old) {
+            *replaced = Some(old.view.clone());
+        }
         drop(old);
         self.emit(up);
         Some((id, rx))
@@ -421,6 +459,18 @@ impl Hub {
             .expect("hub")
             .lines
             .get(mac)
+            .map(|l| l.tx.clone())
+    }
+
+    /// The queue of `mac`'s line, only while it is line `id`: a line
+    /// that took over since is another caller, perhaps not the rabbit.
+    fn sender_on(&self, mac: &str, id: u64) -> Option<mpsc::Sender<Command>> {
+        self.state
+            .lock()
+            .expect("hub")
+            .lines
+            .get(mac)
+            .filter(|l| l.id == id)
             .map(|l| l.tx.clone())
     }
 
@@ -455,6 +505,28 @@ impl Hub {
         within: Duration,
     ) -> Result<String, OrderError> {
         let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
+        Self::order_by(tx, verb, within).await
+    }
+
+    /// The same, over line `id` of `mac` only: `NoLine` once another
+    /// line took over. The answer comes back on the line the order went
+    /// out on, never on another.
+    pub async fn order_on(
+        &self,
+        mac: &str,
+        id: u64,
+        verb: &str,
+        within: Duration,
+    ) -> Result<String, OrderError> {
+        let tx = self.sender_on(mac, id).ok_or(OrderError::NoLine)?;
+        Self::order_by(tx, verb, within).await
+    }
+
+    async fn order_by(
+        tx: mpsc::Sender<Command>,
+        verb: &str,
+        within: Duration,
+    ) -> Result<String, OrderError> {
         let (reply, answer) = oneshot::channel();
         tx.try_send(Command::Order {
             body: verb.to_string(),
@@ -477,6 +549,15 @@ impl Hub {
     /// rabbit a person just proved, on the line that proved it.
     pub fn give_key(&self, mac: &str, key: Key) -> Result<(), OrderError> {
         let tx = self.sender(mac).ok_or(OrderError::NoLine)?;
+        tx.try_send(Command::Key(key)).map_err(|_| OrderError::Busy)
+    }
+
+    /// The same, over line `id` of `mac` only: refused (`NoLine`) once
+    /// that line is gone or another took over. What a claim uses: the key
+    /// goes to the caller that proved it, never to whoever holds the MAC
+    /// at the moment.
+    pub fn give_key_on(&self, mac: &str, id: u64, key: Key) -> Result<(), OrderError> {
+        let tx = self.sender_on(mac, id).ok_or(OrderError::NoLine)?;
         tx.try_send(Command::Key(key)).map_err(|_| OrderError::Busy)
     }
 

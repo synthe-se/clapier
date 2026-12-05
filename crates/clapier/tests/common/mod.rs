@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use clapier::{AppState, Config};
 
 pub mod authenticator;
+pub mod rabbit;
 
 pub struct Burrow {
     pub addr: SocketAddr,
