@@ -1,0 +1,336 @@
+//! Messages between paired rabbits: from the web app, a short voice
+//! recorded in the browser, or a sound of the household's library, sent
+//! through one of the person's rabbits to its partner, which plays it
+//! (`docs/partners.md`).
+//!
+//! - **The voice.** The browser records, decodes and resamples (Web
+//!   Audio: no library), and sends a WAV: 16-bit PCM, mono, 32 kHz, at
+//!   most [`VOICE_MAX_S`] seconds. The burrow makes it the MP3 a rabbit
+//!   plays: mono, 32 kHz, CBR 64 kbit/s (8 KB a second, well within what
+//!   its stream takes), with `audio2mp3-core` (pure Rust, no dependency,
+//!   MIT OR Apache-2.0).
+//! - **Where it waits.** In the partner's own folder,
+//!   `rabbits/<mac>/vl/msg/`, which only that rabbit's fetches reach; the
+//!   last [`KEPT`] are kept, older ones removed: a sender cannot fill
+//!   another household's disk.
+//! - **Now or never.** A partner away is said so (`rabbit_away`), and
+//!   nothing is kept for it: as for the ears.
+//! - **The wall.** A person sends through a rabbit they may drive, to its
+//!   partner, which they never name: no rabbit is reached that a pair
+//!   both households agreed to does not lead to.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::StatusCode,
+    routing::post,
+};
+use clapier_accounts::{Id, audit::Entry, limits::Rule};
+use serde::Deserialize;
+
+use crate::access::Signed;
+use crate::{ApiError, AppState, household_dir, mac_ok, too_many};
+
+/// The longest voice message, in seconds.
+pub const VOICE_MAX_S: usize = 20;
+/// Samples a second.
+pub const RATE: u32 = 32_000;
+/// Messages kept for a rabbit; older ones go.
+pub const KEPT: usize = 3;
+/// A sound of the library sent as a message: at most this big.
+const SOUND_MAX: u64 = 4 * 1024 * 1024;
+/// A person sends a few messages, not a stream of them.
+const SEND: Rule = Rule::per_minutes(30, 10);
+
+const WAV_MAX: usize = 44 + VOICE_MAX_S * RATE as usize * 2 + 4096;
+
+pub fn routes() -> Router<Arc<AppState>> {
+    Router::new().route(
+        "/api/rabbits/{mac}/message",
+        post(api_sound)
+            .put(api_voice)
+            .layer(DefaultBodyLimit::max(WAV_MAX)),
+    )
+}
+
+/// The samples of a WAV the web app recorded: 16-bit PCM, mono, 32 kHz.
+/// Anything else is refused, never guessed at.
+pub fn pcm_of_wav(bytes: &[u8]) -> Result<Vec<i16>, &'static str> {
+    let shape = "message_shape";
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(shape);
+    }
+    let mut at = 12;
+    let mut format_ok = false;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().expect("4 bytes")) as usize;
+        let body = at + 8;
+        let end = body.checked_add(len).ok_or(shape)?;
+        if id == b"fmt " {
+            let f = bytes.get(body..body + 16).ok_or(shape)?;
+            let word = |i: usize| u16::from_le_bytes([f[i], f[i + 1]]);
+            let rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+            format_ok = word(0) == 1 && word(2) == 1 && rate == RATE && word(14) == 16;
+            if !format_ok {
+                return Err(shape);
+            }
+        } else if id == b"data" {
+            if !format_ok {
+                return Err(shape);
+            }
+            let data = bytes.get(body..end.min(bytes.len())).ok_or(shape)?;
+            if data.len() / 2 > VOICE_MAX_S * RATE as usize {
+                return Err("message_length");
+            }
+            if data.len() < 2 {
+                return Err(shape);
+            }
+            return Ok(data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|s| i16::from_le_bytes(*s))
+                .collect());
+        }
+        // chunks are padded to an even length
+        at = end + (len & 1);
+    }
+    Err(shape)
+}
+
+/// The MP3 a rabbit plays, from 32 kHz mono samples: CBR 64 kbit/s.
+pub fn mp3_of_pcm(pcm: &[i16]) -> Result<Vec<u8>, &'static str> {
+    use audio2mp3_core::{Bitrate, EncoderConfig, Mp3Encoder};
+    let mut enc = Mp3Encoder::new(EncoderConfig {
+        sample_rate: RATE,
+        channels: 1,
+        bitrate: Bitrate::Kbps64,
+    })
+    .map_err(|_| "message_encoder")?;
+    let mut out = Vec::with_capacity(pcm.len() / 4 + 4096);
+    enc.encode(pcm, &mut out).map_err(|_| "message_encoder")?;
+    enc.flush(&mut out).map_err(|_| "message_encoder")?;
+    Ok(out)
+}
+
+/// The person's rabbit `mac`, and its partner: whom a message goes to.
+async fn partner_through(app: &AppState, me: &Signed, mac: &str) -> Result<String, ApiError> {
+    if !mac_ok(mac) {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown_rabbit"));
+    }
+    me.rabbit(app, mac).await?;
+    app.limits
+        .take(&format!("message:{}", me.account.id), SEND)
+        .map_err(too_many)?;
+    let partner = app
+        .store
+        .read()
+        .await?
+        .partner_of(mac)
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "no_partner"))?
+        .partner;
+    if !crate::partners::reachable(app, &partner) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "rabbit_away"));
+    }
+    Ok(partner)
+}
+
+/// Keeps `mp3` in the partner's folder and has it play it.
+async fn deliver(
+    app: &AppState,
+    me: &Signed,
+    from: &str,
+    partner: &str,
+    mp3: Vec<u8>,
+) -> Result<StatusCode, ApiError> {
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+    };
+    let dir = overlay.join("rabbits").join(partner).join("vl/msg");
+    let name = format!("{}.mp3", Id::new());
+    let kept = async {
+        tokio::fs::create_dir_all(&dir).await?;
+        let tmp = dir.join(format!(".{name}.tmp"));
+        tokio::fs::write(&tmp, &mp3).await?;
+        tokio::fs::rename(&tmp, dir.join(&name)).await?;
+        prune(&dir).await
+    }
+    .await;
+    if kept.is_err() {
+        return Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "message_keep_failed",
+        ));
+    }
+    crate::order(app, partner, &format!("play /vl/msg/{name}")).await?;
+    app.audit(
+        Entry::new("message.sent")
+            .account(&me.account.id)
+            .rabbit(from)
+            .ip(me.ip),
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The last [`KEPT`] messages stay, the rest go (the names are random:
+/// their age is the file's).
+async fn prune(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut entries = tokio::fs::read_dir(dir).await?;
+    while let Some(e) = entries.next_entry().await? {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".mp3") && !name.starts_with('.') {
+            let at = e.metadata().await?.modified()?;
+            found.push((at, e.path()));
+        }
+    }
+    found.sort();
+    let extra = found.len().saturating_sub(KEPT);
+    for (_, path) in found.into_iter().take(extra) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    Ok(())
+}
+
+/// `PUT /api/rabbits/{mac}/message`: a voice (a WAV, as above) to the
+/// partner of the person's rabbit `mac`.
+async fn api_voice(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+    Path(mac): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, ApiError> {
+    let partner = partner_through(&app, &me, &mac).await?;
+    let pcm = pcm_of_wav(&body).map_err(|c| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, c))?;
+    let mp3 = tokio::task::spawn_blocking(move || mp3_of_pcm(&pcm))
+        .await
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "message_encoder"))?
+        .map_err(|c| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, c))?;
+    deliver(&app, &me, &mac, &partner, mp3).await
+}
+
+#[derive(Deserialize)]
+pub struct SoundRequest {
+    /// As the library lists it: `/vl/sound/name.mp3`.
+    path: String,
+    /// The household it is kept by; `None` for the tribe's sounds.
+    household: Option<String>,
+}
+
+/// `POST /api/rabbits/{mac}/message`: a sound of the person's library to
+/// the partner of their rabbit `mac`.
+async fn api_sound(
+    State(app): State<Arc<AppState>>,
+    me: Signed,
+    Path(mac): Path<String>,
+    Json(req): Json<SoundRequest>,
+) -> Result<StatusCode, ApiError> {
+    let unknown = || ApiError::new(StatusCode::NOT_FOUND, "unknown_sound");
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+    };
+    // a path under /vl/, of plain names, an MP3
+    let rel = req.path.strip_prefix("/vl/").ok_or_else(unknown)?;
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    if !rel.ends_with(".mp3") || !rel.split('/').all(plain) {
+        return Err(unknown());
+    }
+    let root = match req.household.as_deref() {
+        Some(h) => {
+            let h = Id::parse(h).ok_or_else(unknown)?;
+            me.role_in(&app, &h).await.map_err(|_| unknown())?;
+            household_dir(&overlay, &h).join("vl")
+        }
+        None => overlay.join("common/vl"),
+    };
+    let file = root.join(rel);
+    let meta = tokio::fs::metadata(&file).await.map_err(|_| unknown())?;
+    if !meta.is_file() || meta.len() > SOUND_MAX {
+        return Err(unknown());
+    }
+    let partner = partner_through(&app, &me, &mac).await?;
+    let mp3 = tokio::fs::read(&file).await.map_err(|_| unknown())?;
+    deliver(&app, &me, &mac, &partner, mp3).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn wav(pcm: &[i16], rate: u32, channels: u16) -> Vec<u8> {
+        let data: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&channels.to_le_bytes());
+        w.extend_from_slice(&rate.to_le_bytes());
+        w.extend_from_slice(&(rate * 2 * u32::from(channels)).to_le_bytes());
+        w.extend_from_slice(&(2 * channels).to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        w.extend_from_slice(&data);
+        w
+    }
+
+    fn tone(seconds: f32) -> Vec<i16> {
+        (0..(seconds * RATE as f32) as usize)
+            .map(|i| {
+                ((i as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 8000.0) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_voice_is_read_from_its_wav_and_nothing_else() {
+        let pcm = tone(0.5);
+        assert_eq!(pcm_of_wav(&wav(&pcm, RATE, 1)).unwrap(), pcm);
+        assert_eq!(pcm_of_wav(&wav(&pcm, 44_100, 1)), Err("message_shape"));
+        assert_eq!(pcm_of_wav(&wav(&pcm, RATE, 2)), Err("message_shape"));
+        assert_eq!(pcm_of_wav(b"ID3 not a wav"), Err("message_shape"));
+        assert_eq!(
+            pcm_of_wav(&wav(&tone(21.0), RATE, 1)),
+            Err("message_length")
+        );
+        // a chunk that claims more than there is: refused, not read past
+        let mut w = wav(&pcm, RATE, 1);
+        w[16] = 0xff;
+        w[17] = 0xff;
+        assert!(pcm_of_wav(&w).is_err());
+    }
+
+    #[test]
+    fn the_mp3_is_mono_32_khz_cbr_64() {
+        let mp3 = mp3_of_pcm(&tone(2.0)).unwrap();
+        // every frame: MPEG-1 Layer III, 64 kbit/s, 32 kHz, mono
+        let mut at = 0;
+        let mut frames = 0;
+        while at + 4 <= mp3.len() {
+            let h = &mp3[at..at + 4];
+            assert_eq!((h[0], h[1] & 0xFE), (0xFF, 0xFA), "frame {frames} at {at}");
+            assert_eq!(h[2] >> 4, 0b0101, "64 kbit/s");
+            assert_eq!((h[2] >> 2) & 3, 0b10, "32 kHz");
+            assert_eq!(h[3] >> 6, 0b11, "mono");
+            let padding = usize::from((h[2] >> 1) & 1);
+            at += 144 * 64_000 / 32_000 + padding;
+            frames += 1;
+        }
+        assert_eq!(at, mp3.len(), "whole frames");
+        // two seconds: about 2 * 32000 / 1152 frames
+        assert!((55..=60).contains(&frames), "{frames} frames");
+    }
+}

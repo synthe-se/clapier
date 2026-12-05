@@ -15,6 +15,7 @@ pub mod leave;
 pub mod line;
 pub mod line_tls;
 pub mod mail;
+pub mod messages;
 pub mod orders;
 pub mod partners;
 pub mod passkeys;
@@ -868,6 +869,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .merge(claim::routes())
         .merge(leave::routes())
         .merge(partners::routes())
+        .merge(messages::routes())
         .merge(relations::routes())
         .route("/assets/{*path}", get(web_asset))
         .route("/_clapier", get(|| async { Redirect::permanent("/") }))

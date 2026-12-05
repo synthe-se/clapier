@@ -632,3 +632,120 @@ async fn households_related_by_a_code_pair_a_rabbit_each_and_a_block_ends_it() {
         .await;
     assert_eq!(a.status, 204, "{}", a.text());
 }
+
+/// A WAV as the web app sends a voice: 16-bit PCM, mono, 32 kHz.
+fn voice_wav(seconds: f32) -> Vec<u8> {
+    let pcm: Vec<i16> = (0..(seconds * 32_000.0) as usize)
+        .map(|i| ((i as f32 * 0.086).sin() * 6000.0) as i16)
+        .collect();
+    let data: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let mut w = Vec::new();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    for half in [1u16, 1] {
+        w.extend_from_slice(&half.to_le_bytes());
+    }
+    w.extend_from_slice(&32_000u32.to_le_bytes());
+    w.extend_from_slice(&64_000u32.to_le_bytes());
+    for half in [2u16, 16] {
+        w.extend_from_slice(&half.to_le_bytes());
+    }
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(&data);
+    w
+}
+
+#[tokio::test]
+async fn a_voice_or_a_sound_reaches_the_partner_and_no_one_else() {
+    let h = home().await;
+    let (b, lea, tom) = (&h.b, &h.lea, &h.tom);
+    // not paired: nobody to send to
+    let a = lea
+        .put(b, &format!("/api/rabbits/{GAREN}/message"), &voice_wav(1.0))
+        .await;
+    assert_eq!((a.status, a.code().as_str()), (409, "no_partner"));
+    let a = lea
+        .call(
+            b,
+            "POST",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": NOISETTE }),
+        )
+        .await;
+    assert_eq!(a.status, 204);
+    let mut noisette = Rabbit::call(b, NOISETTE).await;
+
+    // Léa records a voice for Noisette, through Garen
+    let (voice, to) = (voice_wav(1.5), format!("/api/rabbits/{GAREN}/message"));
+    let (a, play) = tokio::join!(
+        lea.put(b, &to, &voice),
+        noisette.order(Duration::from_secs(5))
+    );
+    assert_eq!(a.status, 204, "{}", a.text());
+    let play = play.expect("an order");
+    let path = play
+        .strip_prefix("play ")
+        .expect("a play order")
+        .to_string();
+    assert!(
+        path.starts_with("/vl/msg/") && path.ends_with(".mp3"),
+        "{path}"
+    );
+    // Noisette fetches it (at home, her MAC suffices): an MP3, mono, 32 kHz
+    let got = common::send(b.addr, "GET", &format!("{path}?m={NOISETTE}"), &[], b"").await;
+    assert_eq!(got.status, 200);
+    assert_eq!((got.body[0], got.body[1] & 0xFE), (0xFF, 0xFA));
+    assert_eq!(got.body[3] >> 6, 0b11, "mono");
+    // Garen, and anyone else, do not find it
+    let other = common::send(b.addr, "GET", &format!("{path}?m={GAREN}"), &[], b"").await;
+    assert_eq!(other.status, 404);
+
+    // a sound of Léa's library
+    let dir = b
+        .overlay()
+        .join("households")
+        .join(&h.chez_lea)
+        .join("vl/sound");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("coucou.mp3"), b"ID3 a sound").unwrap();
+    let (a, play) = tokio::join!(
+        lea.call(
+            b,
+            "POST",
+            &to,
+            json!({ "path": "/vl/sound/coucou.mp3", "household": h.chez_lea }),
+        ),
+        noisette.order(Duration::from_secs(5))
+    );
+    assert_eq!(a.status, 204, "{}", a.text());
+    let play = play.expect("an order");
+    assert!(play.starts_with("play /vl/msg/"));
+
+    // the wall: Tom through Garen, Tom with Léa's sound through his Pompon
+    let a = tom
+        .put(b, &format!("/api/rabbits/{GAREN}/message"), &voice_wav(1.0))
+        .await;
+    assert_eq!((a.status, a.code().as_str()), (404, "unknown_rabbit"));
+    let a = tom
+        .call(
+            b,
+            "POST",
+            &format!("/api/rabbits/{POMPON}/message"),
+            json!({ "path": "/vl/sound/coucou.mp3", "household": h.chez_lea }),
+        )
+        .await;
+    assert_eq!((a.status, a.code().as_str()), (404, "unknown_sound"));
+    // a voice that is not what the web app sends: refused
+    let a = lea
+        .put(
+            b,
+            &format!("/api/rabbits/{GAREN}/message"),
+            b"ID3 not a wav",
+        )
+        .await;
+    assert_eq!((a.status, a.code().as_str()), (422, "message_shape"));
+    assert!(noisette.order(Duration::from_millis(100)).await.is_none());
+}
