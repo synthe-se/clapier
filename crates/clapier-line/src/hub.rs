@@ -1,9 +1,9 @@
 //! The hub: every rabbit's line, by MAC, and the doors to it.
 //!
 //! - [`Hub::admit`] decides, from a call alone, whether a line may open:
-//!   per-address rate and count, a ceiling on lines in all, and which
-//!   key (if any) the rabbit must prove. Nothing is allocated for a call
-//!   that is refused.
+//!   per-address rate, which key (if any) the rabbit must prove, and the
+//!   caps, split by trust (below). Nothing is allocated for a call that
+//!   is refused.
 //! - [`Hub::order`] sends a verb to a rabbit over its line and waits for
 //!   its answer, or says why there is none: the one door the server's
 //!   API needs, whatever the network between them.
@@ -39,15 +39,31 @@ pub enum Pairing {
     Claim,
 }
 
+/// The caps, by trust. An open (unkeyed) line can be opened by anyone,
+/// in any rabbit's name (a MAC is printed under every rabbit): it gets
+/// a small share, [`Config::max_per_address`] (32) from one address and
+/// [`Config::open_share`] (a quarter of the lines) in all, so that
+/// filling even that share takes some eighty addresses, and the other
+/// three quarters stay for keyed lines whatever strangers do. A keyed
+/// line calls with the id of a key a household holds and must prove the
+/// key itself before it is up: one address may hold as many as the
+/// server does (a collector's house, a shared IPv4 that hundreds of
+/// homes leave through), bounded by [`Config::max_lines`] alone. When
+/// the table is full, a keyed call is still admitted ([`KEYED_OVERFLOW`]
+/// at most past the ceiling, while open lines are held) and, once its
+/// key is proved, an open line makes room for it: the one from the
+/// address that holds the most, asked to call again in five minutes.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// What the rabbits are asked: a PING after this long without a frame.
     pub keepalive_s: u16,
     pub pairing: Pairing,
-    /// Lines in all; beyond, calls get a 503 and a pause.
+    /// Lines in all, keyed or not; beyond, calls get a 503 and a pause.
     pub max_lines: usize,
-    /// Lines from one address (a household behind one router).
+    /// Open lines from one address.
     pub max_per_address: usize,
+    /// Open lines in all; None: a quarter of `max_lines`.
+    pub max_open_lines: Option<usize>,
     /// Calls an address may make in a burst, and one more per this long.
     pub calls_burst: u32,
     pub calls_every: Duration,
@@ -65,9 +81,9 @@ impl Default for Config {
             keepalive_s: 50,
             pairing: Pairing::FirstContact,
             max_lines: 10_000,
-            // one public address may be a collector's house, or a shared
-            // IPv4 (CGNAT) that hundreds of homes leave through
-            max_per_address: 1024,
+            // open lines: anyone's, in anyone's name (see `Config`)
+            max_per_address: 32,
+            max_open_lines: None,
             // a power cut puts every rabbit behind it back at once
             calls_burst: 64,
             calls_every: Duration::from_secs(1),
@@ -78,7 +94,17 @@ impl Default for Config {
     }
 }
 
+/// Keyed calls admitted past `max_lines` while each waits for an open
+/// line to make room: what a flood of calls naming a known key id (seen
+/// on a plain line) can add, at most, for the HELLO's fifteen seconds.
+pub const KEYED_OVERFLOW: usize = 64;
+
 impl Config {
+    /// Open lines in all.
+    pub fn open_share(&self) -> usize {
+        self.max_open_lines.unwrap_or(self.max_lines / 4)
+    }
+
     /// How long a line may stay silent before it is taken for dead:
     /// two missed keepalives and some slack for a slow rabbit.
     pub fn silence(&self) -> Duration {
@@ -215,9 +241,11 @@ struct Bucket {
 #[derive(Default)]
 struct State {
     lines: HashMap<String, Line>,
-    /// Admitted calls (open lines and handshakes) per address.
+    /// Admitted open calls (lines and handshakes) per address.
     per_address: HashMap<IpAddr, usize>,
+    /// Admitted calls in all, and the open ones among them.
     admitted: usize,
+    admitted_open: usize,
     buckets: HashMap<IpAddr, Bucket>,
 }
 
@@ -264,6 +292,10 @@ impl Drop for Admission {
     fn drop(&mut self) {
         let mut s = self.hub.state.lock().expect("hub");
         s.admitted = s.admitted.saturating_sub(1);
+        if matches!(self.mode, Mode::Keyed(_)) {
+            return;
+        }
+        s.admitted_open = s.admitted_open.saturating_sub(1);
         let ip = self.peer.ip();
         if let Some(n) = s.per_address.get_mut(&ip) {
             *n -= 1;
@@ -330,18 +362,6 @@ impl Hub {
                 });
             }
             b.tokens -= 1.0;
-            if s.admitted >= self.config.max_lines {
-                drop(s);
-                return refused(Refusal::Busy {
-                    retry_s: spread(60),
-                });
-            }
-            if s.per_address.get(&ip).copied().unwrap_or(0) >= self.config.max_per_address {
-                drop(s);
-                return refused(Refusal::TooMany {
-                    retry_s: spread(60),
-                });
-            }
         }
         let first_contact = self.config.pairing == Pairing::FirstContact;
         let mode = match (self.keyring.key(&call.mac), &call.key_id) {
@@ -361,9 +381,34 @@ impl Hub {
                 stale: false,
             },
         };
+        // The caps, by trust (`Config`).
         let mut s = self.state.lock().expect("hub");
+        if matches!(mode, Mode::Keyed(_)) {
+            let room = s.admitted < self.config.max_lines
+                || (s.admitted_open > 0 && s.admitted < self.config.max_lines + KEYED_OVERFLOW);
+            if !room {
+                drop(s);
+                return refused(Refusal::Busy {
+                    retry_s: spread(60),
+                });
+            }
+        } else {
+            if s.admitted >= self.config.max_lines || s.admitted_open >= self.config.open_share() {
+                drop(s);
+                return refused(Refusal::Busy {
+                    retry_s: spread(60),
+                });
+            }
+            if s.per_address.get(&ip).copied().unwrap_or(0) >= self.config.max_per_address {
+                drop(s);
+                return refused(Refusal::TooMany {
+                    retry_s: spread(60),
+                });
+            }
+            s.admitted_open += 1;
+            *s.per_address.entry(ip).or_insert(0) += 1;
+        }
         s.admitted += 1;
-        *s.per_address.entry(ip).or_insert(0) += 1;
         drop(s);
         Ok(Admission {
             hub: self.clone(),
@@ -392,10 +437,39 @@ impl Hub {
         if !view.keyed && s.lines.get(&mac).is_some_and(|l| l.view.keyed) {
             return None;
         }
+        // A keyed line, its key proved, past the ceiling: an open line
+        // makes room, the one from the address that holds the most.
+        let evicted = if view.keyed && s.admitted > self.config.max_lines {
+            let s = &mut *s;
+            let victim = s
+                .lines
+                .values()
+                .filter(|l| !l.view.keyed && l.view.mac != mac)
+                .max_by_key(|l| {
+                    (
+                        s.per_address.get(&l.view.peer.ip()).copied().unwrap_or(0),
+                        l.view.since,
+                    )
+                })
+                .map(|l| l.view.mac.clone());
+            victim.and_then(|v| s.lines.remove(&v))
+        } else {
+            None
+        };
         // Dropping the old line's queue ends it.
         let old = s.lines.insert(mac, Line { id, view, tx });
         drop(s);
         drop(old);
+        if let Some(line) = evicted {
+            let _ = line.tx.try_send(Command::Bye {
+                retry_s: spread(300),
+                reason: "room for a keyed line".into(),
+            });
+            self.emit(Event::Down {
+                mac: line.view.mac.clone(),
+                why: "made room for a keyed line".into(),
+            });
+        }
         self.emit(up);
         Some((id, rx))
     }
