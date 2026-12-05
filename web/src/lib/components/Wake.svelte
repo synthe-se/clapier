@@ -332,12 +332,12 @@
 									<button class="btn ghost" onclick={editServer}><Icon name="pencil" size={16} />{m.wake_server_edit()}</button>
 								</div>
 								<p class="hint">{serverHint}</p>
-								{#if httpsGuess}<p class="hint warn-text">{m.wake_server_https()}</p>{/if}
+								{#if httpsGuess}<p class="hint warn-text">{who.account?.admin ? m.wake_server_https() : m.wake_server_https_ask()}</p>{/if}
 							{/if}
 						</div>
 
 						{#if wake.info && !wake.info.adoption && wake.info.overlay}
-							<p class="callout warn"><span class="warn-text">{m.wake_adoption_off()}</span></p>
+							<p class="callout warn"><span class="warn-text">{who.account?.admin ? m.wake_adoption_off() : m.wake_adoption_off_ask()}</span></p>
 						{/if}
 						<p class="hint">{m.wake_prepare_note()}</p>
 						<div class="actions">
