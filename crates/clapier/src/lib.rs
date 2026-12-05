@@ -18,6 +18,7 @@ pub mod line_tls;
 pub mod mail;
 pub mod orders;
 pub mod passkeys;
+pub mod services;
 pub mod wake;
 
 use std::{
@@ -90,6 +91,8 @@ pub struct Config {
     pub lines: clapier_line::Config,
     /// How long a claim token waits for its rabbit (`claim_token.rs`).
     pub claim_token_ttl: Duration,
+    /// What rabbits do by themselves: the weather's source, the voice.
+    pub services: services::Config,
 }
 
 impl Default for Config {
@@ -111,6 +114,7 @@ impl Default for Config {
             mailer: None,
             lines: clapier_line::Config::default(),
             claim_token_ttl: claim_token::TOKEN_TTL,
+            services: services::Config::default(),
         }
     }
 }
@@ -147,6 +151,8 @@ pub struct AppState {
     pub hashing: tokio::sync::Semaphore,
     /// The lines rabbits open to this burrow (`docs/line.md`).
     pub line: line::Lines,
+    /// Sleep hours, the weather, the voice (`services/`).
+    pub services: services::Services,
     started: Instant,
     journal: Journal,
 }
@@ -246,6 +252,7 @@ impl AppState {
             claim_tokens: claim_token::Tokens::new(config.claim_token_ttl),
             hashing: tokio::sync::Semaphore::new(2),
             line: lines,
+            services: services::Services::new(&config.services).await,
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         }))
@@ -859,6 +866,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         .merge(claim::routes())
         .merge(claim_token::routes())
         .merge(leave::routes())
+        .merge(services::routes())
         .route("/assets/{*path}", get(web_asset))
         .route("/_clapier", get(|| async { Redirect::permanent("/") }))
         .route("/_clapier/", get(|| async { Redirect::permanent("/") }))

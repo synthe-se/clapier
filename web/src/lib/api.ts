@@ -131,6 +131,68 @@ export interface ClaimTokenState {
 	expires_s: number;
 }
 
+// ── what a rabbit does by itself (crates/clapier/src/services) ──
+
+export type Lang = 'fr' | 'en';
+export type Sky = 'sun' | 'clouds' | 'fog' | 'rain' | 'snow' | 'storm';
+/** One weekday: when it wakes, when it goes to sleep (`HH:MM`; a bedtime not after waking is the next morning's). */
+export interface Day {
+	wake: string;
+	sleep: string;
+}
+/** Monday first. */
+export interface Week {
+	days: Day[];
+}
+export interface Place {
+	name: string;
+	lat: number;
+	lon: number;
+}
+export interface WeatherSettings {
+	place: Place;
+	/** Said aloud once a day at this hour (`HH:MM`), when the burrow has a voice. */
+	speak_at?: string;
+}
+export interface Credit {
+	lang: Lang;
+	voice: string;
+	from: string | null;
+	link: string | null;
+	licence: string | null;
+}
+export interface Services {
+	tz: string;
+	lang: Lang;
+	/** The household never said where and how the rabbit speaks. */
+	clock_set: boolean;
+	/** The languages the burrow's voice speaks: none, no voice here. */
+	voice: Lang[];
+	credits: Credit[];
+	weather_ready: boolean;
+	asleep: boolean;
+	/** A hand on it ("sleep now", "wake now"), until a time (seconds) or the next gesture. */
+	hold: { asleep: boolean; until: number | null } | null;
+	/** The week's next change. */
+	next: { at: number; asleep: boolean } | null;
+	sleep: { enabled: boolean; settings: Week };
+	weather: { enabled: boolean; settings: WeatherSettings | null };
+	clock: { enabled: boolean };
+	report: { now: { sky: Sky; celsius: number; day: boolean } | null; age_s: number | null; failed: boolean } | null;
+}
+export interface Found {
+	name: string;
+	region: string;
+	lat: number;
+	lon: number;
+	tz: string | null;
+}
+export interface Tried {
+	said: string | null;
+	sky: Sky | null;
+	celsius: number | null;
+}
+
 export interface Reply {
 	reply: string | null;
 	bytes?: number;
@@ -293,6 +355,18 @@ export const api = {
 	/** Keeps a .sim (or a raw image) in a household; answers the name it is kept under. */
 	keepFirmware: (file: File, household: string) =>
 		call<Reply>(`firmware/${encodeURIComponent(file.name)}?${q(household)}`, { method: 'PUT', headers: { 'content-type': 'application/octet-stream' }, body: file }),
+
+	// ── what it does by itself ──
+	services: (mac: string) => call<Services>(`rabbits/${mac}/services`),
+	setClock: (mac: string, tz: string, lang: Lang) => send<void>('PUT', `rabbits/${mac}/clock`, { tz, lang }),
+	setService: (mac: string, kind: 'sleep' | 'weather' | 'clock', enabled: boolean, settings: unknown = {}) =>
+		send<void>('PUT', `rabbits/${mac}/services/${kind}`, { enabled, settings }),
+	/** "Sleep now" (true) or "wake now" (false): until its week agrees. */
+	sleep: (mac: string, asleep: boolean) => post<void>(`rabbits/${mac}/sleep`, { asleep }),
+	/** A service right now, with settings not kept yet if given. */
+	tryService: (mac: string, kind: 'weather' | 'clock', settings?: unknown) => post<Tried>(`rabbits/${mac}/try/${kind}`, { settings }),
+	say: (mac: string, text: string) => post<Tried>(`rabbits/${mac}/say`, { text }),
+	places: (q: string, lang: Lang) => call<Found[]>(`places?q=${encodeURIComponent(q)}&lang=${lang}`),
 
 	// ── getting in ──
 	setup: (login: string, password: string, locale: string, code?: string, email?: string) => post<Codes>('setup', { login, password, locale, code, email }),
