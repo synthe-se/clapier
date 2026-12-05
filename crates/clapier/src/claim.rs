@@ -438,12 +438,12 @@ async fn settle(app: &AppState, mac: &str, c: &Challenge, ip: IpAddr) -> Result<
         {
             Some((h, _)) => h.id,
             None => {
-                let login = d
+                let own = d
                     .account(&c.account)
                     .await?
-                    .map(|a| a.login)
+                    .map(|a| clapier_accounts::default_household_name(&a.login, &a.locale))
                     .unwrap_or_default();
-                d.create_household(&login, &c.account).await?
+                d.create_household(&own, &c.account).await?
             }
         },
     };
