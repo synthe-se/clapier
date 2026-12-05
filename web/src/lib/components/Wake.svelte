@@ -11,6 +11,7 @@
 	import { live } from '#lib/live.svelte.ts';
 	import { keepOffline } from '#lib/offline.ts';
 	import { route } from '#lib/route.svelte.ts';
+	import { who } from '#lib/session.svelte.ts';
 	import { ui } from '#lib/ui.svelte.ts';
 	import { FLASH_S, wake } from '#lib/wake.svelte.ts';
 	import { keysToSend, newcomer, serverField, serverOk, setupFields, STEPS, wifiProblems, type Security, type Step, type WifiProblem } from '#lib/wake.ts';
