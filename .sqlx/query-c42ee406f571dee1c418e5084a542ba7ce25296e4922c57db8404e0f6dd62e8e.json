@@ -1,0 +1,62 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT mac AS \"mac!\", partner, relation, since FROM partners WHERE mac = ?1",
+  "describe": {
+    "columns": [
+      {
+        "name": "mac!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "partners",
+            "name": "mac"
+          }
+        }
+      },
+      {
+        "name": "partner",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "partners",
+            "name": "partner"
+          }
+        }
+      },
+      {
+        "name": "relation",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "partners",
+            "name": "relation"
+          }
+        }
+      },
+      {
+        "name": "since",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "partners",
+            "name": "since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "c42ee406f571dee1c418e5084a542ba7ce25296e4922c57db8404e0f6dd62e8e"
+}

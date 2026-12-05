@@ -272,6 +272,10 @@ pub async fn follow(app: Arc<AppState>) {
                 {
                     crate::claim::pressed(&app, &mac, ip).await;
                 }
+                // ears a hand moved: perhaps a partner to follow them
+                if let Some(pose) = text.strip_prefix("ears ") {
+                    crate::partners::heard(&app, &mac, pose).await;
+                }
                 let mut said = app.line.said.lock().expect("said");
                 // bounded by the fleet: one entry per rabbit that has a line
                 if said.len() < 100_000 || said.contains_key(&mac) {

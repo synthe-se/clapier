@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT (SELECT count(*) FROM partners WHERE mac = ?1)\n                    + (SELECT count(*) FROM offers WHERE mac = ?1) AS \"n!: i64\"",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7dc45d12b866d8f47d4e1c3ec87b99347f0181ae01213c42161338c6aaa47bd4"
+}

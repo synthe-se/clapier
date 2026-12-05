@@ -16,7 +16,9 @@ pub mod line;
 pub mod line_tls;
 pub mod mail;
 pub mod orders;
+pub mod partners;
 pub mod passkeys;
+pub mod relations;
 pub mod wake;
 
 use std::{
@@ -141,6 +143,8 @@ pub struct AppState {
     pub hashing: tokio::sync::Semaphore,
     /// The lines rabbits open to this burrow (`docs/line.md`).
     pub line: line::Lines,
+    /// Pairs in motion: who was moved by its partner, the last moves.
+    pub partners: partners::Partners,
     started: Instant,
     journal: Journal,
 }
@@ -231,6 +235,7 @@ impl AppState {
                 line_keys,
                 config.state.as_deref(),
             ),
+            partners: partners::Partners::default(),
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         }))
@@ -813,6 +818,9 @@ pub async fn listen_pulses(app: Arc<AppState>, port: u16) {
         } else if line.trim() == "button: click" {
             // a press on a rabbit's head: perhaps the proof a claim waits for
             claim::button_pressed(&app, src.ip()).await;
+        } else if let Some(pose) = line.trim().strip_prefix("ears: ") {
+            // ears a hand moved: perhaps a partner to follow them
+            partners::heard_on_lan(&app, src.ip(), pose).await;
         }
     }
 }
@@ -859,6 +867,8 @@ pub fn router(app: Arc<AppState>) -> Router {
         .merge(households::routes())
         .merge(claim::routes())
         .merge(leave::routes())
+        .merge(partners::routes())
+        .merge(relations::routes())
         .route("/assets/{*path}", get(web_asset))
         .route("/_clapier", get(|| async { Redirect::permanent("/") }))
         .route("/_clapier/", get(|| async { Redirect::permanent("/") }))

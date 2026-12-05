@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO relations (id, proposer, digest, by_account, created, expires) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 6
+    },
+    "nullable": []
+  },
+  "hash": "77c43010a597e006bde9b074bfe870ac62a1899db0c9ace1b7186d1e04053f31"
+}

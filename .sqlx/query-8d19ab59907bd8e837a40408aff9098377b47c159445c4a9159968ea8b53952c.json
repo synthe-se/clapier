@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT blocked, since FROM blocks WHERE household = ?1 ORDER BY since, blocked",
+  "describe": {
+    "columns": [
+      {
+        "name": "blocked",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "blocks",
+            "name": "blocked"
+          }
+        }
+      },
+      {
+        "name": "since",
+        "ordinal": 1,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "blocks",
+            "name": "since"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8d19ab59907bd8e837a40408aff9098377b47c159445c4a9159968ea8b53952c"
+}

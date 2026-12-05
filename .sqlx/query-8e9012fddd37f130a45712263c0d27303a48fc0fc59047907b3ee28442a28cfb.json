@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM partners WHERE mac = ?1 OR partner = ?1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": []
+  },
+  "hash": "8e9012fddd37f130a45712263c0d27303a48fc0fc59047907b3ee28442a28cfb"
+}

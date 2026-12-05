@@ -294,7 +294,11 @@ async fn pragma(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn from_an_empty_file_and_from_each_earlier_version() {
     let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    assert_eq!(versions, [1, 2, 3, 4, 6], "a new migration gets its test here");
+    assert_eq!(
+        versions,
+        [1, 2, 3, 4, 6],
+        "a new migration gets its test here"
+    );
     // from nothing at all
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();

@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO partners (mac, partner, relation, by_account, since) VALUES (?1, ?2, ?3, ?4, ?5)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "1c4d0b1b5962b7a30e1167046bb52d537e558ad83039e2b245ccbdc53b5735d8"
+}

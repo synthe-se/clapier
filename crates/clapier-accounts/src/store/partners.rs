@@ -204,12 +204,9 @@ impl Db {
             .await?;
             return Ok(r.rows_affected() > 0);
         };
-        sqlx::query!(
-            "DELETE FROM partners WHERE mac = ?1 OR partner = ?1",
-            mac
-        )
-        .execute(&mut *self.tx)
-        .await?;
+        sqlx::query!("DELETE FROM partners WHERE mac = ?1 OR partner = ?1", mac)
+            .execute(&mut *self.tx)
+            .await?;
         if p.relation.is_some() {
             let hid = household.as_str();
             sqlx::query!(
