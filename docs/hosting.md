@@ -28,9 +28,10 @@ guide for the day they are applied.
       `x86_64-unknown-linux-musl` still builds.
 - [ ] The lapin image is the release meant for the rabbits (`lapin-0.2`
       or later), built in `nabgcc` from its tagged sources.
-- [ ] On Yuki: nothing listens on 8383 or 4434 (step 2), and the yuki
-      Caddy binary is the pinned build with `caddy-ratelimit`
-      (`caddy list-modules | grep rate_limit`).
+- [ ] On Yuki: nothing listens on 8383 or 4434 (step 2), and
+      `just caddy-validate yuki` (in `mailing-infra`, merged) ends with
+      `Valid configuration`: yuki's own Caddy build, with
+      `caddy-ratelimit`, takes the whole configuration.
 - [ ] The mailbox is wanted now or later (step 8), and its credential
       will be made on Yuki only; the voice now or later (step 9): it needs
       the `services` branch merged and `just apply yuki --tags base` (LAME,
@@ -97,9 +98,10 @@ invite --bind 127.0.0.1:8383 --line-tls 0.0.0.0:4434`, the overlay, the
 garenne and lapin files, `--pulse-port 0 --poll-secs 0`; restart on
 failure; `ProtectSystem=strict`, home read-only but the overlay, no
 devices, no address family but IPv4, IPv6 and the local one, no new
-privileges; half a core (`CPUQuota=50%`, clapier and its voice together),
-1 GB and 16384 descriptors at most. Mail from `secrets/mail.env`, the voice
-from `voice.env`, each read only when there. Registration is **by
+privileges, no memory both writable and executable; half a core
+(`CPUQuota=50%`), 512 MB and 16384 descriptors at most. Mail from
+`secrets/mail.env`, the voice from `voice.env`, each read only when there;
+the voice runs in a sandbox of its own (step 9). Registration is **by
 invitation** until the project is announced: the admin invites people
 from the web app.
 
@@ -138,7 +140,13 @@ Every step says what should be seen; anything else, stop there.
    dns-apply` (type `yes`). `dig +short clapier.synthe.se A` gives Yuki's
    address, `dig +short clapier.synthe.se AAAA` nothing.
 
-4. **Firewall and Caddy**: `just check yuki --tags hardening,caddy`
+4. **Firewall and Caddy**: first `just caddy-validate yuki`, which
+   renders yuki's Caddyfile and sites.d as the branch would write them into
+   a private directory on Yuki and validates them with Yuki's own Caddy
+   build (its modules: caddy-ratelimit), changing nothing live; it ends
+   with `Valid configuration`. Anything else: stop, nothing is applied.
+   (On a Mac it cannot validate: the configuration names files only Yuki
+   has.) Then `just check yuki --tags hardening,caddy`
    shows the ufw rule `4434/tcp clapier line over TLS`, the new file
    `/etc/caddy/sites.d/clapier.caddy` and, in `/etc/caddy/Caddyfile`, the
    `servers { timeouts { read_header 10s } }` block (any other change is
@@ -217,12 +225,31 @@ Every step says what should be seen; anything else, stop there.
    - `just publish-voice` here: Piper in a venv at `~/clapier/voice/piper`
      (`pip install piper-tts==1.9.0`), the two voices in
      `~/clapier/voice/voices` (from Hugging Face, `rhasspy/piper-voices`),
-     one sentence said and made an MP3 as a check (`the voice speaks: …
-     bytes`), then `~/clapier/voice.env` (`CLAPIER_PIPER`, `CLAPIER_VOICES`,
-     `CLAPIER_LAME`) and a restart, `active`;
+     `~/clapier/voice/clapier-piper` (`deploy/clapier-piper`), one sentence
+     said through it and made an MP3 as a check (`the voice speaks: …
+     bytes`), then `~/clapier/voice.env` (`CLAPIER_PIPER` naming
+     clapier-piper, `CLAPIER_VOICES`, `CLAPIER_LAME`) and a restart,
+     `active`;
+   - **Piper's own sandbox.** Clapier faces the internet and keeps every
+     protection of its unit, `MemoryDenyWriteExecute` included, a seccomp
+     filter every child inherits. Piper (Python, onnxruntime) is not proven
+     under it, so it is never clapier's child: `clapier-piper` has the
+     user's systemd run each sentence as a transient service of its own
+     (`systemd-run --user --wait --pipe`), with its own limits: half a core,
+     512 MB (Piper peaks at 175 MB for an hour said, 303 MB for 200
+     characters), a minute at most, no network, nothing written but the
+     overlay. Clapier stays at half a core and 512 MB;
+   - **what to check on Yuki** (not provable on a Mac, which has no
+     systemd): `publish-voice` warns if the `cpu` or `memory` controller is
+     not delegated to the `apps` user's systemd (the limits would then not
+     hold); its check sentence goes through `clapier-piper` as `apps`; then
+     one sentence from clapier itself ("make it say" on a rabbit, or the
+     next hour), which proves that clapier's sandbox lets it reach the user
+     manager: during it, `systemctl --user list-units 'run-*'` shows the
+     transient unit, and `journalctl --user -u clapier` shows no `piper
+     failed` nor `piper wrote nothing`;
    - the journal says which languages the voice speaks (`a voice: fr,
-     en`), or why it has none. The unit keeps clapier and its voice to half
-     a core (`CPUQuota=50%`), one sentence at a time at `nice 19`.
+     en`), or why it has none.
    Without `voice.env`, or with a clapier from before the services, the
    voice is simply absent: nothing else changes. To take it away: remove
    `voice.env`, restart.

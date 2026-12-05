@@ -95,37 +95,41 @@ publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" or
     ssh {{host}} 'journalctl --user -u clapier.service --since "-2min" -o cat | grep -E "adoption (on|off)|lapin: |line over TLS|voice" | tail -6' || echo "(the user journal is not readable as this user: sudo journalctl _SYSTEMD_USER_UNIT=clapier.service)"
 
 # docs/hosting.md, "The voice": Piper 1.9.0 (GPL-3.0-or-later, a separate program) in a venv under
-# ~/clapier/voice, the voices fr_FR-siwis-medium and en_GB-cori-medium (CC BY 4.0) beside it, LAME
-# from the host's packages (mailing-infra: base_packages_extra), ~/clapier/voice.env pointing
-# clapier at them; one sentence said as a check, then a restart. Run again, it changes nothing.
-# Without it the voice features are simply absent
+# ~/clapier/voice, the voices fr_FR-siwis-medium and en_GB-cori-medium (CC BY 4.0) beside it,
+# clapier-piper (each sentence a transient service of the user's systemd, in its own sandbox),
+# LAME from the host's packages (mailing-infra: base_packages_extra), ~/clapier/voice.env
+# pointing clapier at them; one sentence said through clapier-piper as a check, then a
+# restart. Run again, it changes nothing. Without it the voice features are simply absent
 
 # The hosted clapier's optional voice installed on its server
 publish-voice host="yuki-apps":
     #!/usr/bin/env bash
     set -euo pipefail
+    ssh {{host}} 'mkdir -p ~/clapier/voice'
+    rsync -a --chmod=F755 deploy/clapier-piper {{host}}:clapier/voice/clapier-piper.next
     ssh {{host}} 'bash -s' <<'VOICE'
     set -euo pipefail
     command -v lame >/dev/null || { echo "no lame on the host: mailing-infra's base_packages_extra (just apply yuki --tags base)" >&2; exit 1; }
     v=$HOME/clapier/voice
+    mv "$v/clapier-piper.next" "$v/clapier-piper"
     mkdir -p "$v/voices"
     [ -x "$v/piper/bin/python3" ] || python3 -m venv "$v/piper"
     "$v/piper/bin/pip" install --quiet --disable-pip-version-check piper-tts==1.9.0
-    exe=""
-    for c in piper-tts piper; do [ -x "$v/piper/bin/$c" ] && { exe="$v/piper/bin/$c"; break; }; done
-    [ -n "$exe" ] || { echo "piper-tts installed no command in $v/piper/bin" >&2; exit 1; }
+    [ -x "$v/piper/bin/piper-tts" ] || [ -x "$v/piper/bin/piper" ] || { echo "piper-tts installed no command in $v/piper/bin" >&2; exit 1; }
+    ctl=/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers
+    for c in cpu memory; do grep -qw "$c" "$ctl" || echo "warning: the $c controller is not delegated to this user's systemd ($ctl): the voice's $c limit is not enforced" >&2; done
     base=https://huggingface.co/rhasspy/piper-voices/resolve/main
     for m in fr/fr_FR/siwis/medium/fr_FR-siwis-medium en/en_GB/cori/medium/en_GB-cori-medium; do
       f=${m##*/}
       [ -s "$v/voices/$f.onnx" ] || curl -fsSL -o "$v/voices/$f.onnx" "$base/$m.onnx"
       [ -s "$v/voices/$f.onnx.json" ] || curl -fsSL -o "$v/voices/$f.onnx.json" "$base/$m.onnx.json"
     done
-    t=$(mktemp -d)
-    echo "Il est dix-neuf heures." | nice -n 19 "$exe" -m "$v/voices/fr_FR-siwis-medium.onnx" -f "$t/check.wav" >/dev/null 2>&1
+    mkdir -p "$HOME/clapier/overlay/.voice-check" && t=$(mktemp -d "$HOME/clapier/overlay/.voice-check/XXXXXX")
+    echo "Il est dix-neuf heures." | nice -n 19 "$v/clapier-piper" -m "$v/voices/fr_FR-siwis-medium.onnx" -f "$t/check.wav" >/dev/null
     lame --quiet -t -m m --resample 32 --cbr -b 48 "$t/check.wav" "$t/check.mp3"
     echo "the voice speaks: $(stat -c %s "$t/check.wav") bytes of WAV, $(stat -c %s "$t/check.mp3") of MP3"
-    rm -rf "$t"
-    printf 'CLAPIER_PIPER=%s\nCLAPIER_VOICES=%s\nCLAPIER_LAME=%s\n' "$exe" "$v/voices" "$(command -v lame)" > "$HOME/clapier/voice.env"
+    rm -rf "$HOME/clapier/overlay/.voice-check"
+    printf 'CLAPIER_PIPER=%s\nCLAPIER_VOICES=%s\nCLAPIER_LAME=%s\n' "$v/clapier-piper" "$v/voices" "$(command -v lame)" > "$HOME/clapier/voice.env"
     systemctl --user restart clapier.service && sleep 2 && systemctl --user is-active clapier.service
     VOICE
 

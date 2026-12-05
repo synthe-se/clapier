@@ -1,0 +1,32 @@
+#!/bin/sh
+# clapier hosted: Piper in a sandbox of its own (docs/hosting.md, "The
+# voice"). Installed as ~/clapier/voice/clapier-piper by `just publish-voice`
+# and named by voice.env as clapier's Piper (CLAPIER_PIPER): clapier runs it
+# as it would run Piper (`-m MODEL -f WAV`, the sentence on its input), and it
+# hands the work to the user's systemd as a transient service.
+#
+# Why not run Piper as clapier's child: clapier's unit forbids memory that is
+# both writable and executable (MemoryDenyWriteExecute, a seccomp filter
+# every child inherits and cannot drop), and Piper is Python and
+# onnxruntime, not proven under it; clapier, which faces the internet, keeps
+# it. The transient service is started by the user manager, not by clapier,
+# so it carries none of clapier's filters, only its own limits below: half a
+# core, 512 MB (Piper peaks at 175 MB for an hour said, 303 MB for 200
+# characters), a minute at most (clapier gives up at 45 s; this ends what it
+# leaves behind), no network, nothing written but the overlay where clapier
+# asked for the WAV. `--pipe` hands it the sentence and `--wait` returns its
+# exit status, as a child's would be.
+set -eu
+voice=$(cd "$(dirname "$0")" && pwd)
+home=$(cd "$voice/.." && pwd)
+exe=$voice/piper/bin/piper-tts
+[ -x "$exe" ] || exe=$voice/piper/bin/piper
+exec systemd-run --user --quiet --collect --wait --pipe \
+	--description="clapier's voice: one sentence" \
+	-p MemoryMax=512M -p MemorySwapMax=0 -p CPUQuota=50% -p TasksMax=64 \
+	-p Nice=19 -p RuntimeMaxSec=60 -p UMask=0077 \
+	-p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \
+	-p ReadWritePaths="$home/overlay" -p PrivateTmp=yes -p PrivateDevices=yes \
+	-p RestrictAddressFamilies=AF_UNIX -p RestrictNamespaces=yes \
+	-p LockPersonality=yes -p SystemCallArchitectures=native \
+	-- "$exe" "$@"
