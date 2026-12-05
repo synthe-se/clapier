@@ -104,7 +104,12 @@ pub async fn tick(app: &Arc<AppState>, now: Timestamp) {
         let mut clocks_on: Vec<(words::Lang, TimeZone)> = Vec::new();
         for row in rows.iter().filter(|r| r.kind == super::CLOCK && r.enabled) {
             let c = RabbitClock::of(clocks.iter().find(|c| c.mac == row.mac));
-            if app.services.voice.as_ref().is_some_and(|v| v.speaks(c.lang)) {
+            if app
+                .services
+                .voice
+                .as_ref()
+                .is_some_and(|v| v.speaks(c.lang))
+            {
                 clocks_on.push((c.lang, c.tz));
             }
         }

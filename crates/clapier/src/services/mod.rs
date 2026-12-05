@@ -583,7 +583,10 @@ async fn api_say(
     // a household's rabbits say twenty typed sentences an hour at most
     if let Some(h) = &owner {
         app.limits
-            .take(&format!("say:{}", h.as_str()), Rule::per_minutes(SAY_PER_HOUR, 60))
+            .take(
+                &format!("say:{}", h.as_str()),
+                Rule::per_minutes(SAY_PER_HOUR, 60),
+            )
             .map_err(too_many)?;
     }
     let hand = app.services.hand(&mac);

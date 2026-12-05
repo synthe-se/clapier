@@ -385,7 +385,7 @@
 	.inline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s-2); align-items: end; }
 	.inline .btn { min-height: var(--control-h); }
 	.found { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: var(--s-2); }
-	.narrow { max-width: 16rem; }
+	.narrow { max-width: 16rem; justify-self: start; width: 100%; }
 	.actions .grow { flex: 1; }
 	.say textarea { min-height: calc(2 * var(--control-h)); }
 	.credits { display: grid; gap: var(--s-1); }
