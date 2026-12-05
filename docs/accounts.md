@@ -208,7 +208,11 @@ the page was given. JSON bodies add a fourth wall: no form can send them.
 **Limits** (in memory, per sliding window): sign-in 20 tries per address
 and 5 failures per login every 15 minutes; registration 5 per address and
 60 in all per hour (counted whether they succeed or not); recovery links 5
-per address and 3 per e-mail address per hour; claims as below.
+per address and 3 per e-mail address per hour; claims as below. An IPv6
+address counts as its /64 (`limits::by_address`): one host may take any
+address of its network, and would otherwise bring a fresh budget with
+each; a provider that gives a home a /56 or a /48 still gives it many,
+which the limits in all are there for.
 
 **Open doors.** A hosted clapier that sends mail takes registrations from
 anybody by default (`--registration invite` closes them; without mail it

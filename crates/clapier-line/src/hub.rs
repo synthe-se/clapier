@@ -12,7 +12,7 @@
 //!   blocks a line.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -261,13 +261,23 @@ impl Drop for Admission {
     fn drop(&mut self) {
         let mut s = self.hub.state.lock().expect("hub");
         s.admitted = s.admitted.saturating_sub(1);
-        let ip = self.peer.ip();
+        let ip = counted(self.peer.ip());
         if let Some(n) = s.per_address.get_mut(&ip) {
             *n -= 1;
             if *n == 0 {
                 s.per_address.remove(&ip);
             }
         }
+    }
+}
+
+/// The address a call is counted under: an IPv6 one cut to its /64, the
+/// smallest network a host is given, any address of which it may call
+/// from (as the accounts' limits count, `clapier_accounts::limits`).
+fn counted(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(v6.to_bits() & !(u128::MAX >> 64))),
+        v4 => v4,
     }
 }
 
@@ -300,7 +310,7 @@ impl Hub {
             self.counters.refused.fetch_add(1, Ordering::Relaxed);
             Err(r)
         };
-        let ip = peer.ip();
+        let ip = counted(peer.ip());
         {
             let mut s = self.state.lock().expect("hub");
             let now = Instant::now();

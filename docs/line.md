@@ -27,8 +27,9 @@ Upgrade: clapier/1
 - `101 Switching Protocols` (`Upgrade: clapier/1`): the line is open,
   frames follow, the server's first.
 - `400`: the call is malformed. The rabbit calls again in ten minutes.
-- `429` or `503`, with `Retry-After`: too many calls from this address,
-  or the server is full. The rabbit waits that long, plus up to a
+- `429` or `503`, with `Retry-After`: too many calls from this address
+  (an IPv6 address counts as its /64, which one host may roam), or the
+  server is full. The rabbit waits that long, plus up to a
   quarter more at random.
 - Anything else (an older clapier answers `404`): the server does not
   speak `clapier/1`. The rabbit calls again in ten minutes; everything else

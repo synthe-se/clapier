@@ -595,3 +595,31 @@ async fn a_claim_hands_its_key_over_the_line_that_proved_it() {
     assert!(matches!(next_event(&mut events).await, Event::Keyed { .. }));
     assert_eq!(r.recv().await.unwrap().header.kind, Kind::Bye as u8);
 }
+
+/// One IPv6 host picks any address of its /64: the admission counts the
+/// /64, so the per-address cap and the call rate hold for it as for one
+/// IPv4 address.
+#[tokio::test]
+async fn one_ipv6_network_counts_as_one_address() {
+    let (hub, _events, _) = hub_with(Config {
+        calls_burst: 8,
+        calls_every: Duration::from_secs(60),
+        max_per_address: 3,
+        ..Config::default()
+    });
+    let v6 = |s: &str| SocketAddr::new(s.parse().unwrap(), 40000);
+    let held: Vec<Admission> = ["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:a::3"]
+        .iter()
+        .map(|ip| hub.admit(call(None, [0; 8]), v6(ip)).unwrap())
+        .collect();
+    let r = hub
+        .admit(call(None, [0; 8]), v6("2001:db8:1:2:ffff::9"))
+        .err()
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    // the next /64 is someone else
+    assert!(hub.admit(call(None, [0; 8]), v6("2001:db8:1:3::1")).is_ok());
+    // its places come back as its lines end
+    drop(held);
+    assert!(hub.admit(call(None, [0; 8]), v6("2001:db8:1:2::7")).is_ok());
+}

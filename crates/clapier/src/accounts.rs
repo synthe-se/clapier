@@ -26,7 +26,9 @@ use axum::{
 use clapier_accounts::store::{Db, Fail};
 use clapier_accounts::{
     Id, PasskeyEntry, Purpose, RECOVERY_SESSION, Role, SESSION_MAX, SessionKind, Token,
-    audit::Entry, limits::Rule, secret, vet_email, vet_login, vet_password,
+    audit::Entry,
+    limits::{Rule, by_address},
+    secret, vet_email, vet_login, vet_password,
 };
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
@@ -500,7 +502,7 @@ async fn may_register(
     email: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
     app.limits
-        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+        .take(&by_address("register", visitor.ip), REGISTER_IP)
         .map_err(too_many)?;
     match invitation {
         Some(token) => {
@@ -620,7 +622,7 @@ async fn api_setup(
         return Err(ApiError::new(StatusCode::FORBIDDEN, "passwords_off"));
     }
     app.limits
-        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+        .take(&by_address("register", visitor.ip), REGISTER_IP)
         .map_err(too_many)?;
     may_set_up(&app, visitor.ip, req.code.as_deref()).await?;
     let login = vet_login(&req.login)?;
@@ -724,7 +726,7 @@ async fn api_sign_in(
     }
     let by_login = format!("signin-login:{}", req.login.trim().to_lowercase());
     app.limits
-        .take(&format!("signin-ip:{}", visitor.ip), SIGNIN_IP)
+        .take(&by_address("signin-ip", visitor.ip), SIGNIN_IP)
         .map_err(too_many)?;
     app.limits
         .check(&by_login, SIGNIN_LOGIN)
@@ -775,7 +777,7 @@ async fn api_sign_in_code(
 ) -> Result<Response, ApiError> {
     let by_login = format!("signin-login:{}", req.login.trim().to_lowercase());
     app.limits
-        .take(&format!("signin-ip:{}", visitor.ip), SIGNIN_IP)
+        .take(&by_address("signin-ip", visitor.ip), SIGNIN_IP)
         .map_err(too_many)?;
     app.limits
         .check(&by_login, SIGNIN_LOGIN)
@@ -1034,7 +1036,7 @@ async fn api_verify(
     Json(req): Json<TokenRequest>,
 ) -> Result<StatusCode, ApiError> {
     app.limits
-        .take(&format!("verify:{}", visitor.ip), RECOVER_IP)
+        .take(&by_address("verify", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
     let mut d = app.store.write().await?;
     let t = d.take_token(&req.token).await?;
@@ -1076,7 +1078,7 @@ async fn api_recover(
         return Err(ApiError::new(StatusCode::CONFLICT, "no_mail"));
     }
     app.limits
-        .take(&format!("recover-ip:{}", visitor.ip), RECOVER_IP)
+        .take(&by_address("recover-ip", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
     let address = req.address.trim().to_lowercase();
     if app
@@ -1125,7 +1127,7 @@ async fn api_recover_open(
     Json(req): Json<TokenRequest>,
 ) -> Result<Response, ApiError> {
     app.limits
-        .take(&format!("recover-ip:{}", visitor.ip), RECOVER_IP)
+        .take(&by_address("recover-ip", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
     let mut d = app.store.write().await?;
     let t = d.take_token(&req.token).await?;
@@ -1201,7 +1203,7 @@ async fn api_register_start(
     let why = match req.why.as_str() {
         "setup" => {
             app.limits
-                .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+                .take(&by_address("register", visitor.ip), REGISTER_IP)
                 .map_err(too_many)?;
             may_set_up(&app, visitor.ip, req.code.as_deref()).await?;
             Why::Setup {
@@ -1426,7 +1428,7 @@ async fn api_sign_in_start(
 ) -> Result<Json<Ceremony<webauthn_rs::prelude::RequestChallengeResponse>>, ApiError> {
     let pk = passkeys(&app)?;
     app.limits
-        .take(&format!("signin-ip:{}", visitor.ip), SIGNIN_IP)
+        .take(&by_address("signin-ip", visitor.ip), SIGNIN_IP)
         .map_err(too_many)?;
     let (ceremony, options) = pk
         .start_sign_in()

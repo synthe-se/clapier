@@ -568,3 +568,26 @@ async fn uploads_sent_together_stay_within_the_quota() {
         .sum();
     assert_eq!(bytes, 3 * SOUND as u64);
 }
+
+/// One IPv6 host may take any address of its /64: the limits per address
+/// count the /64, or a single host would bring billions of fresh budgets.
+#[tokio::test]
+async fn an_ipv6_network_has_one_budget() {
+    let b = open_doors(Arc::new(Outbox::default()), None).await;
+    for i in 1..=5 {
+        let a = register(
+            &b,
+            &format!("2001:db8:1:2:{i:x}::{i:x}"),
+            &format!("x{i}"),
+            "short",
+            "x@example.org",
+        )
+        .await;
+        assert_eq!(a.code(), "password_short", "{i}");
+    }
+    let a = register(&b, "2001:db8:1:2:ffff::1", "x6", "short", "x@example.org").await;
+    assert_eq!((a.status, a.code().as_str()), (429, "too_many"));
+    // the next /64 is someone else's
+    let a = register(&b, "2001:db8:1:3::1", "x7", "short", "x@example.org").await;
+    assert_eq!(a.code(), "password_short");
+}
