@@ -90,8 +90,9 @@ rabbit  ──TLS 4434/tcp (lapin 0.2)──────────────
   (`--pulse-port 0`): reachable from the internet it would let anyone move
   a rabbit's address and fake a button press, a claim's proof. No
   firewall rule opens 9999 (that channel) or 9998 (the control port
-  clapier calls on a LAN). The status polling is off too
-  (`--poll-secs 0`): orders go over the lines.
+  clapier calls on a LAN). A rabbit's state is asked once a
+  minute over its line only (`--poll-secs 60`; a hosted clapier never
+  calls a household's address): orders go over the lines.
 
 On the host (`/home/apps`):
 
@@ -112,7 +113,7 @@ clapier/overlay/state/keys/        line.pk8, bytecode.pk8: precious
 The unit (`deploy/clapier-hosted.service`): `--hosted --public-origin
 https://clapier.synthe.se --advertise clapier.synthe.se --registration
 invite --bind 127.0.0.1:8383 --line-tls 0.0.0.0:4434`, the overlay, the
-garenne and lapin files, `--pulse-port 0 --poll-secs 0`; restart on
+garenne and lapin files, `--pulse-port 0 --poll-secs 60`; restart on
 failure; `ProtectSystem=strict`, home read-only but the overlay, no
 devices, no address family but IPv4, IPv6 and the local one, no new
 privileges, no memory both writable and executable; half a core

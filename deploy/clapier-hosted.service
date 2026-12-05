@@ -25,8 +25,9 @@
 # No LAN here, and what belongs to one is off: the rabbits' UDP log channel
 # (--pulse-port 0; 9999 by default) would let anyone on the internet move a
 # rabbit's address in the fleet and fake a press of its button, a claim's
-# proof; the polling of their status page (--poll-secs 0) would call
-# households' public addresses. Orders go over the lines. The firewall
+# proof. A rabbit's state (its firmware, its ears, its Wi-Fi) is asked once a
+# minute over its line, and nowhere else: a hosted clapier never calls a
+# household's address. Orders go over the lines. The firewall
 # opens neither 9999 nor 9998 (the control port clapier calls on a LAN).
 [Unit]
 Description=clapier: the rabbits' server and its web app (clapier.synthe.se)
@@ -50,7 +51,7 @@ ExecStart=%h/clapier/bin/clapier \
     --garenne %h/clapier/garenne.bin \
     --lapin %h/clapier/lapin.sim \
     --pulse-port 0 \
-    --poll-secs 0
+    --poll-secs 60
 Restart=on-failure
 RestartSec=2
 # At a stop the rabbits are told to call back spread over a minute; the

@@ -129,7 +129,8 @@ pub async fn status(app: &AppState, mac: &str, ip: IpAddr) -> Option<String> {
             .ok()
             .filter(|s| !s.starts_with("err "));
     }
-    if on_lan(ip) {
+    // a hosted clapier has no LAN: its rabbits are asked over their lines only
+    if !app.hosted && on_lan(ip) {
         return crate::fetch_status(ip).await.ok();
     }
     None
