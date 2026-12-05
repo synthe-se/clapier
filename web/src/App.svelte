@@ -56,6 +56,7 @@
 	{:else if who.state === null}
 		{#if who.unreachable}
 			<div class="page body">
+				<h1 class="sr-only">{m.live_lost()}</h1>
 				<div class="banner warn" role="status">
 					<Icon name="wifi-off" />
 					<p>{m.live_never()}</p>
