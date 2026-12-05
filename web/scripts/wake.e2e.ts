@@ -111,8 +111,8 @@ function up() {
 					log.push(`POST ${target} ${len} bytes`);
 					// the frame, then the image in it: lapin whole, its signature after it
 					const i = body.indexOf('-violet-');
-					const len = i >= 0 ? Number.parseInt(body.subarray(i + 8, i + 16).toString(), 16) : NaN;
-					const frame = Number.isNaN(len) ? null : new Uint8Array(body.subarray(i, i + 24 + len));
+					const hexLen = i >= 0 ? Number.parseInt(body.subarray(i + 8, i + 16).toString(), 16) : NaN;
+					const frame = Number.isNaN(hexLen) ? null : new Uint8Array(body.subarray(i, i + 24 + hexLen));
 					const got = frame && isSim(frame) ? Buffer.from(decodeSim(frame)) : null;
 					const whole =
 						got !== null &&
