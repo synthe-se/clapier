@@ -1,0 +1,39 @@
+#!/bin/sh
+# clapier hosted: LAME in a sandbox of its own (docs/hosting.md, "The
+# sandbox"). Installed as ~/clapier/bin/clapier-lame by `just publish-hosted`
+# and named by the unit as clapier's LAME (CLAPIER_LAME): clapier runs it as
+# it would run LAME (options, then the source and the MP3 to write, both in
+# one folder of the overlay), and it hands the work to the user's systemd as
+# a transient service.
+#
+# Why: LAME decodes what people send (a voice recorded in a browser, an MP3
+# added to the library), and a decoder of a format is where a crafted file
+# finds a fault. As clapier's child it would see what clapier sees: the
+# accounts' database and the keys. Here it sees neither (state/ and the
+# secrets are out of its reach), writes only the folder its two files are in,
+# has no network, half a core, 256 MB and two minutes at most (clapier gives
+# up at 90 s).
+set -eu
+home=$(cd "$(dirname "$0")/.." && pwd)
+lame=$(command -v lame) || { echo "clapier-lame: no lame on this host" >&2; exit 127; }
+# the last argument is the file LAME writes; with fewer than two (--version)
+# nothing is written anywhere
+work=
+if [ $# -ge 2 ]; then
+	for last in "$@"; do :; done
+	work=$(cd "$(dirname "$last")" && pwd)
+	case $work in "$home/overlay"/*) ;; *) echo "clapier-lame: $work is not in the overlay" >&2; exit 2 ;; esac
+fi
+exec systemd-run --user --quiet --collect --wait --pipe \
+	--description="clapier's LAME: one sound" \
+	-p MemoryMax=256M -p MemorySwapMax=0 -p CPUQuota=50% -p TasksMax=16 \
+	-p Nice=19 -p RuntimeMaxSec=120 -p UMask=0077 \
+	-p NoNewPrivileges=yes -p ProtectSystem=strict -p ProtectHome=read-only \
+	${work:+-p ReadWritePaths="$work"} \
+	-p InaccessiblePaths="-$home/overlay/state" -p InaccessiblePaths="-$home/secrets" \
+	-p InaccessiblePaths="-$HOME/.ssh" -p InaccessiblePaths="-$HOME/.config" \
+	-p PrivateTmp=yes -p PrivateDevices=yes -p PrivateNetwork=yes \
+	-p RestrictAddressFamilies=AF_UNIX -p RestrictNamespaces=yes \
+	-p LockPersonality=yes -p MemoryDenyWriteExecute=yes \
+	-p SystemCallArchitectures=native \
+	-- "$lame" "$@"

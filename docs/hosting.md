@@ -18,6 +18,14 @@ Day to day, from clapier's sources:
     just publish-hosted      # build, send, restart, check (step 5)
     just logs                # its journal, followed (`just logs yuki-apps -n 500` for the last lines)
 
+LAME, which makes the rabbits' MP3s of what people send (a voice
+recorded in a browser, an MP3 added to the library), runs through
+`~/clapier/bin/clapier-lame` (the unit's `CLAPIER_LAME`): each sound a
+transient service of the user's systemd that cannot open the database,
+the keys or the secrets, writes only the folder of its two files, and
+has no network. A crafted file that finds a fault in the decoder finds
+it there.
+
 `just publish-hosted` also sends the tribe's own files, when there are
 any: what is under `garenne/overlay/common/vl/` here (choreographies in
 `config/chor/`, sounds in `sound/`; the folder is not in git) is added

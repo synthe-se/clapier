@@ -1879,7 +1879,6 @@ async fn serve_vl(
     let app = app.clone();
     let peer = access::client_ip(&app, peer.ip(), headers);
     let mac = clapier_vl::rabbit_id(&uri);
-    // a rabbit owned is served its household's files too, and only it
     // a rabbit owned is served its household's files too, and only it:
     // proven by the ticket its key gives it (docs/line.md), or, on a
     // home network, by its MAC as before

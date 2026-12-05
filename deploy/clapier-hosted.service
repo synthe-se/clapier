@@ -36,6 +36,9 @@ After=network-online.target
 WorkingDirectory=%h/clapier
 EnvironmentFile=-%h/clapier/secrets/mail.env
 EnvironmentFile=-%h/clapier/voice.env
+# LAME decodes what people send (voices, MP3s): it runs in a transient
+# service of its own, away from the database and the keys (clapier-lame).
+Environment=CLAPIER_LAME=%h/clapier/bin/clapier-lame
 ExecStart=%h/clapier/bin/clapier \
     --hosted \
     --public-origin https://clapier.synthe.se \

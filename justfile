@@ -90,6 +90,7 @@ publish-hosted host="yuki-apps" lapin="../nabgcc/lapin/target/lapin-full.sim" or
     echo "== the files"
     rsync -a --chmod=F755 target/x86_64-unknown-linux-musl/release/clapier {{host}}:clapier/bin/clapier.next
     rsync -a --chmod=F755 deploy/clapier-backup {{host}}:clapier/bin/clapier-backup
+    rsync -a --chmod=F755 deploy/clapier-lame {{host}}:clapier/bin/clapier-lame
     rsync -a --chmod=F644 garenne/build/garenne.bin {{host}}:clapier/garenne.bin
     rsync -a --chmod=F644 "{{lapin}}" {{host}}:clapier/lapin.sim
     rsync -a --chmod=F644 deploy/clapier-mail.env.example {{host}}:clapier/mail.env.example
@@ -151,7 +152,7 @@ publish-voice host="yuki-apps":
     lame --quiet -t -m m --resample 32 --cbr -b 48 "$t/check.wav" "$t/check.mp3"
     echo "the voice speaks: $(stat -c %s "$t/check.wav") bytes of WAV, $(stat -c %s "$t/check.mp3") of MP3"
     rm -rf "$HOME/clapier/overlay/.voice-check"
-    printf 'CLAPIER_PIPER=%s\nCLAPIER_VOICES=%s\nCLAPIER_LAME=%s\n' "$v/clapier-piper" "$v/voices" "$(command -v lame)" > "$HOME/clapier/voice.env"
+    printf 'CLAPIER_PIPER=%s\nCLAPIER_VOICES=%s\n' "$v/clapier-piper" "$v/voices" > "$HOME/clapier/voice.env"
     systemctl --user restart clapier.service && sleep 2 && systemctl --user is-active clapier.service
     VOICE
 
