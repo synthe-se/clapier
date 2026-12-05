@@ -10,17 +10,14 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::crypto::ring as provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::AlwaysResolvesServerRawPublicKeys;
 use rustls::sign::CertifiedKey;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::server::TlsStream;
 
 use crate::keys::P256;
 
@@ -50,87 +47,48 @@ pub fn server_config(key: &P256) -> anyhow::Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
-/// TCP accepted, TLS shaken hands on its own task (ten seconds at most,
-/// so a caller that stalls holds nothing but its own task), then handed
-/// to axum.
+/// The line's TLS port, the same on every clapier: a rabbit that holds a
+/// pin calls it and nothing else (garenne's `LN_TLS_PORT`).
+pub const PORT: u16 = 4434;
+
+/// The TLS port, bound. It serves rabbits only (`rabbit_router`).
 pub struct TlsListener {
-    rx: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
-    local: SocketAddr,
+    tcp: TcpListener,
+    acceptor: TlsAcceptor,
 }
 
 impl TlsListener {
     pub async fn bind(addr: SocketAddr, config: Arc<ServerConfig>) -> std::io::Result<TlsListener> {
-        let tcp = TcpListener::bind(addr).await?;
-        let local = tcp.local_addr()?;
-        let acceptor = TlsAcceptor::from(config);
-        let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
-            loop {
-                let Ok((sock, peer)) = tcp.accept().await else {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                };
-                let (acceptor, tx) = (acceptor.clone(), tx.clone());
-                tokio::spawn(async move {
-                    if let Ok(Ok(tls)) =
-                        tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await
-                    {
-                        let _ = tx.send((tls, peer)).await;
-                    }
-                });
-            }
-        });
-        Ok(TlsListener { rx, local })
+        Ok(TlsListener {
+            tcp: TcpListener::bind(addr).await?,
+            acceptor: TlsAcceptor::from(config),
+        })
+    }
+
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.tcp.local_addr()
     }
 }
 
-impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.rx.recv().await {
-            Some(accepted) => accepted,
-            // the accepting task never ends while the listener lives
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.local)
-    }
-}
-
-/// The caller of a TLS connection, as axum hands it over.
-#[derive(Clone, Copy, Debug)]
-pub struct TlsPeer(pub SocketAddr);
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
-    for TlsPeer
-{
-    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
-        TlsPeer(*stream.remote_addr())
-    }
-}
-
-/// Serves `router` on the TLS listener: every route finds its caller's
-/// address where the plain port puts it.
+/// Serves `router` on the TLS port for ever, under the port's limits
+/// (`conns::Limits::TLS`): each connection counted against its address
+/// and in all, ten seconds for the handshake and for a request head, a
+/// minute of HTTP at most unless it becomes a line.
 pub async fn serve(listener: TlsListener, router: axum::Router) -> std::io::Result<()> {
-    use axum::extract::{ConnectInfo, Request};
-    use axum::middleware::{self, Next};
-    let router = router.layer(middleware::from_fn(
-        |mut req: Request, next: Next| async move {
-            if let Some(ConnectInfo(TlsPeer(addr))) =
-                req.extensions().get::<ConnectInfo<TlsPeer>>().copied()
-            {
-                req.extensions_mut().insert(ConnectInfo(addr));
-            }
-            next.run(req).await
-        },
-    ));
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<TlsPeer>(),
+    serve_with(listener, router, crate::conns::Limits::TLS).await
+}
+
+pub async fn serve_with(
+    listener: TlsListener,
+    router: axum::Router,
+    limits: crate::conns::Limits,
+) -> std::io::Result<()> {
+    crate::conns::serve(
+        listener.tcp,
+        router,
+        crate::conns::Gate::new(limits),
+        Some(listener.acceptor),
     )
-    .await
+    .await;
+    Ok(())
 }

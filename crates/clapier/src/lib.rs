@@ -8,6 +8,7 @@ pub mod access;
 pub mod accounts;
 pub mod brain;
 pub mod claim;
+pub mod conns;
 pub mod firmware;
 pub mod households;
 pub mod keys;
@@ -860,6 +861,17 @@ pub fn router(app: Arc<AppState>) -> Router {
             get(|| async { Redirect::permanent("/") }),
         )
         .fallback(serve_content)
+        .with_state(app)
+}
+
+/// What the line's TLS port serves: what a rabbit asks of its clapier,
+/// and nothing else. Its call (`/vl/line`, upgraded) and its files under
+/// `/vl/`, as the plain port serves them; no web app, no `/api`.
+pub fn rabbit_router(app: Arc<AppState>) -> Router {
+    Router::new()
+        .route(clapier_line::PATH, get(line::call_in))
+        .route("/vl/{*path}", get(serve_content))
+        .fallback(|| async { StatusCode::NOT_FOUND })
         .with_state(app)
 }
 

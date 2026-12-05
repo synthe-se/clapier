@@ -67,9 +67,9 @@ struct Args {
     max_lines: usize,
 
     /// Also offer the rabbits' line over TLS on this address (TLS 1.3,
-    /// a raw public key the rabbits pin; docs/line.md). Off by default
-    /// until the firmware speaks it
-    #[arg(long)]
+    /// a raw public key the rabbits pin; docs/line.md). Alone, on
+    /// 0.0.0.0:4434, the port every rabbit that holds a pin calls
+    #[arg(long, num_args = 0..=1, default_missing_value = "0.0.0.0:4434")]
     line_tls: Option<SocketAddr>,
 
     /// Where accounts, households and the audit trail are kept (private
@@ -444,7 +444,14 @@ async fn main() -> Result<()> {
             "the line over TLS on {addr}, pin {}",
             app.line.keys.line.pin()
         );
-        let tls_router = router.clone();
+        if addr.port() != clapier::line_tls::PORT {
+            warn!(
+                "rabbits call the line over TLS on port {}: forward it to {addr}",
+                clapier::line_tls::PORT
+            );
+        }
+        // rabbits only on that port: no web app, no API
+        let tls_router = clapier::rabbit_router(app.clone());
         tokio::spawn(async move {
             if let Err(e) = clapier::line_tls::serve(listener, tls_router).await {
                 warn!("the line over TLS stopped: {e}");
@@ -473,16 +480,18 @@ async fn main() -> Result<()> {
         ),
         (None, None) => unreachable!("rejected above"),
     }
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal().await;
-        // the rabbits are asked to call back spread over a minute
-        hub.bye_all("clapier is restarting").await;
-    })
-    .await?;
+    // every connection under the port's limits (conns.rs), until asked to stop
+    tokio::select! {
+        _ = clapier::conns::serve(
+            listener,
+            router,
+            clapier::conns::Gate::new(clapier::conns::Limits::PLAIN),
+            None,
+        ) => {}
+        _ = shutdown_signal() => {}
+    }
+    // the rabbits are asked to call back spread over a minute
+    hub.bye_all("clapier is restarting").await;
     // the planner's statistics kept, the log folded in and emptied
     app.store.close().await;
     info!("clapier shut down");

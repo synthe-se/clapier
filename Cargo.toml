@@ -38,10 +38,11 @@ getrandom = "0.4"
 http = "1"
 http-body-util = "0.1"
 # outgoing mail goes through JMAP over HTTPS: hyper's client (axum already carries hyper),
-# rustls with ring, the system's trust roots
-hyper = { version = "1", features = ["client", "http1"] }
+# rustls with ring, the system's trust roots; hyper's server for the connections' limits
+# (conns.rs: axum::serve sets no head timeout)
+hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", "service", "tokio"] }
 percent-encoding = "2"
 # accounts: SQLite through sqlx, its own SQLite sources built in (no system library to
 # match), on tokio; compile-time checked queries from the offline data in .sqlx/
