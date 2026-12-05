@@ -13,6 +13,7 @@ export const PAGES = {
 	wake: '/wake',
 	account: '/account',
 	household: '/household',
+	friends: '/friends',
 	join: '/join',
 	verify: '/verify',
 	recover: '/recover'

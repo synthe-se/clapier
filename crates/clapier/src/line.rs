@@ -17,6 +17,7 @@ use axum::{
     response::Response,
 };
 use clapier_accounts::store::Store;
+use clapier_line::hub::Mode;
 use clapier_line::{Event, Hub, Key, Keyring, call, session};
 use tokio::sync::mpsc;
 use tracing::info;
@@ -36,7 +37,22 @@ pub struct Lines {
     pub forgetting: Arc<Forgetting>,
     events: Mutex<Option<mpsc::Receiver<Event>>>,
     said: Mutex<HashMap<String, (Instant, String)>>,
+    /// MACs two callers held open lines for, from two addresses, and
+    /// since when (`CONTESTED_FOR`): nothing on an open line tells the
+    /// rabbit from someone calling in its name, so neither is believed.
+    contested: Mutex<HashMap<String, Instant>>,
 }
+
+/// How long a MAC two open lines disputed stays unclaimable by its
+/// button or its colours, and is given no key on first contact.
+pub const CONTESTED_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// The path a call may come by besides `/vl/...`: `/vl/c/<token>/...`,
+/// the server field a person's phone wrote into the rabbit's setup page
+/// with a claim token in it (`claim_token.rs`). The router takes the
+/// token out of the path and leaves it on the request as this.
+#[derive(Clone, Debug)]
+pub struct Via(pub String);
 
 impl Lines {
     pub fn new(
@@ -55,6 +71,23 @@ impl Lines {
             forgetting,
             events: Mutex::new(Some(events)),
             said: Mutex::new(HashMap::new()),
+            contested: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Two open lines disputed `mac` lately (`CONTESTED_FOR`).
+    pub fn contested(&self, mac: &str) -> bool {
+        let mut c = self.contested.lock().expect("contested");
+        c.retain(|_, at| at.elapsed() < CONTESTED_FOR);
+        c.contains_key(mac)
+    }
+
+    fn contest(&self, mac: &str) {
+        let mut c = self.contested.lock().expect("contested");
+        c.retain(|_, at| at.elapsed() < CONTESTED_FOR);
+        // bounded by the lines: one entry per MAC two lines disputed lately
+        if c.len() < 100_000 || c.contains_key(mac) {
+            c.insert(mac.to_string(), Instant::now());
         }
     }
 
@@ -204,13 +237,27 @@ pub async fn call_in(
         Err(why) => return refused(400, why.reason(), None),
     };
     let mac = call.mac.clone();
-    let admission = match app.line.hub.admit(call, from) {
+    let mut admission = match app.line.hub.admit(call, from) {
         Ok(a) => a,
         Err(r) => {
             info!("🐰 {mac} call from {from} refused: {}", r.reason());
             return refused(r.status(), r.reason(), r.retry_after());
         }
     };
+    admission.via = req.extensions().get::<Via>().map(|v| v.0.clone());
+    // First contact (home only): an owned rabbit calling without its key
+    // is given it back only from the home network, by a caller no other
+    // open line disputes. From anywhere else, it takes a claim (a token,
+    // or its button at home): a MAC alone proves nothing.
+    if let Mode::Open {
+        offer: Some(_),
+        stale,
+    } = admission.mode
+        && !first_contact_ok(&app, &mac, from)
+    {
+        info!("🐰 {mac} calls from {from} without its key: not handed it there");
+        admission.mode = Mode::Open { offer: None, stale };
+    }
     let upgraded = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
         match upgraded.await {
@@ -226,6 +273,20 @@ pub async fn call_in(
         .expect("static response")
 }
 
+/// Whether a key may go back on first contact to `mac` calling from
+/// `from` without it: a caller on the home network (a private address,
+/// where the LAN's control port already obeys anyone), whose MAC no two
+/// open lines dispute now or lately.
+fn first_contact_ok(app: &AppState, mac: &str, from: SocketAddr) -> bool {
+    crate::access::is_local(from.ip())
+        && !app.line.contested(mac)
+        && app
+            .line
+            .hub
+            .line(mac)
+            .is_none_or(|l| l.keyed || l.peer.ip() == from.ip())
+}
+
 /// What the lines bring up, into the fleet register, the claims and the
 /// log, for as long as clapier runs. Taken once.
 pub async fn follow(app: Arc<AppState>) {
@@ -236,9 +297,48 @@ pub async fn follow(app: Arc<AppState>) {
         let now = Instant::now();
         match event {
             Event::Up {
-                mac, peer, keyed, ..
+                mac,
+                peer,
+                keyed,
+                id,
+                via,
+                replaced,
+                ..
             } => {
+                // Two open lines in one name, from two addresses: one is
+                // not the rabbit, and nothing on an open line says which.
+                if !keyed
+                    && let Some(old) = &replaced
+                    && !old.keyed
+                    && old.peer.ip() != peer.ip()
+                {
+                    tracing::warn!(
+                        "🐰 {mac}: two open lines in its name, from {} then {}: unclaimable for {} min",
+                        old.peer.ip(),
+                        peer.ip(),
+                        CONTESTED_FOR.as_secs() / 60
+                    );
+                    app.line.contest(&mac);
+                    let (app, mac) = (app.clone(), mac.clone());
+                    tokio::spawn(async move {
+                        app.audit(
+                            clapier_accounts::audit::Entry::new("rabbit.line_contested")
+                                .rabbit(&mac)
+                                .ip(peer.ip()),
+                        )
+                        .await;
+                    });
+                }
                 app.fleet.seen_http(&mac, peer.ip(), false, now);
+                // a call with a claim token in its path: perhaps the
+                // rabbit a person set up, come to be claimed
+                if let Some(token) = via {
+                    let app = app.clone();
+                    let mac = mac.clone();
+                    tokio::spawn(async move {
+                        crate::claim_token::line_up(&app, &mac, id, keyed, &token).await;
+                    });
+                }
                 // let go while away, it proved the old key: forget it now
                 if keyed
                     && key_of(&app.store, &mac).is_none()
@@ -259,42 +359,65 @@ pub async fn follow(app: Arc<AppState>) {
                     });
                 }
             }
-            Event::Pulse { peer, line, .. } => {
-                if let Some(pulse) = clapier_fleet::parse_pulse(&line) {
+            Event::Pulse { mac, peer, line } => {
+                // a line speaks for the MAC it was opened for, never for
+                // another its pulse would name
+                if let Some(mut pulse) = clapier_fleet::parse_pulse(&line) {
+                    pulse.mac = Some(mac);
                     app.fleet.pulse(peer.ip(), pulse, now);
                 }
             }
             Event::Said { mac, text } => {
-                info!("🐰 {mac}: {text}");
-                // a press, for a claim by the button that waits for one
-                if text == "button click"
-                    && let Some(ip) = app.line.hub.line(&mac).map(|l| l.peer.ip())
-                {
-                    crate::claim::pressed(&app, &mac, ip).await;
+                // its log lines are many and anyone's on an open line: kept
+                // out of the server's own log unless asked for
+                if text.starts_with("log ") {
+                    tracing::debug!("🐰 {mac}: {text}");
+                } else {
+                    info!("🐰 {mac}: {text}");
                 }
+                // ears a hand moved: perhaps a partner to follow them. Said
+                // on a keyed line only: on an open one anyone may say it in
+                // the rabbit's name, and would move its partner's ears
+                if let Some(pose) = text.strip_prefix("ears ")
+                    && app.line.hub.line(&mac).is_some_and(|l| l.keyed)
+                {
+                    crate::partners::heard(&app, &mac, pose).await;
+                }
+                // A press said as an event proves nothing: anyone may hold
+                // an open line in a rabbit's name and say it. A claim by the
+                // button waits for the answer to its own `claim` order, on
+                // the very line it went out on (claim.rs).
                 let mut said = app.line.said.lock().expect("said");
                 // bounded by the fleet: one entry per rabbit that has a line
                 if said.len() < 100_000 || said.contains_key(&mac) {
                     said.insert(mac, (now, text));
                 }
             }
-            Event::Keyed { mac, key_id } => info!("🐰 {mac} keeps its key ({key_id})"),
+            Event::Keyed { mac, key_id } => {
+                info!("🐰 {mac} keeps its key ({key_id})");
+                app.claim_tokens.keyed(&mac);
+            }
             Event::Down { .. } => {}
         }
     }
 }
 
-/// The rabbit just proved on its line is handed its key, the one its
-/// claim issued, over that very line. A rabbit with no line up gets it
-/// at its next call where this clapier trusts first contact (home); a
-/// hosted one is claimed again.
-pub fn hand_key(app: &AppState, mac: &str) {
+/// The rabbit just proved on line `id` is handed its key, the one its
+/// claim issued, over that very line and no other: refused (`false`)
+/// once that line is gone or another took over, whoever holds the MAC
+/// now. A rabbit with no line up gets it at its next call where this
+/// clapier trusts first contact (home, from the LAN); a hosted one is
+/// claimed again.
+pub fn hand_key_on(app: &AppState, mac: &str, id: u64) -> bool {
     app.line.forgetting.done(mac);
-    if let Some(key) = key_of(&app.store, mac)
-        && app.line.hub.give_key(mac, key).is_err()
-    {
-        info!("🐰 {mac}: no line to hand its key over now");
+    let Some(key) = key_of(&app.store, mac) else {
+        return false;
+    };
+    if app.line.hub.give_key_on(mac, id, key).is_err() {
+        info!("🐰 {mac}: the line that proved it is gone, no key handed over");
+        return false;
     }
+    true
 }
 
 /// Before a rabbit is let go: told over its keyed line to forget its

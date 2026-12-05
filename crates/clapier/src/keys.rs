@@ -4,8 +4,11 @@
 //!   presents as a raw public key (RFC 7250). A rabbit pins it: the pin
 //!   is the SHA-256 of its SubjectPublicKeyInfo, handed over at setup.
 //!   It never renews, so it does not follow a proxy's certificates.
-//! - **the bytecode key**, ECDSA P-256 too, which signs every `bc.jsp`
-//!   served; a boot that knows its public key refuses any other code.
+//! - **the program key** (`bytecode.pk8`), ECDSA P-256 too, which signs
+//!   every `bc.jsp` and every firmware image served, as lapin 0.2 checks
+//!   them (nabgcc's `docs/lapin-natives.md`): a trailer at the end of the
+//!   program or image, `seq ‖ r ‖ s ‖ mark` ([`Signer::trailer`]). A
+//!   rabbit given its public key at setup refuses anything else.
 //!
 //! Both are made at the first start and kept in the state folder,
 //! `state/keys/`, readable by the owner alone, as PKCS#8. Without a
@@ -18,8 +21,13 @@ use ring::signature::{
     ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
 };
 
-/// The response header that carries a `bc.jsp`'s signature.
-pub const SIGNATURE_HEADER: &str = "x-garenne-signature";
+/// The mark that ends a signed program (`bc.jsp`'s bytecode)...
+pub const PROGRAM: &[u8; 4] = b"LPRG";
+/// ...and a signed firmware image: each is signed with its mark, so a
+/// program's signature is never taken for an image's.
+pub const FIRMWARE: &[u8; 4] = b"LFWR";
+/// seq (4 bytes, big-endian), r and s (32 bytes each), the mark.
+pub const TRAILER: usize = 4 + 64 + 4;
 
 /// What precedes a P-256 point in a SubjectPublicKeyInfo.
 const P256_SPKI_PREFIX: [u8; 26] = [
@@ -103,15 +111,49 @@ pub struct Signer {
 }
 
 impl Signer {
-    /// The signature of `bytes`: ECDSA P-256 over SHA-256, r ‖ s (64
-    /// bytes, the form a firmware checks without a DER parser), in hex.
-    pub fn sign_hex(&self, bytes: &[u8]) -> String {
+    /// The signature of `body` at `seq` under `mark`: ECDSA P-256 over
+    /// SHA-256(body ‖ seq ‖ mark), r ‖ s (64 bytes, the form lapin checks
+    /// without a DER parser). Randomised: the same body signed twice gives
+    /// two signatures, which is why they are kept (`signing.rs`).
+    pub fn sign(&self, body: &[u8], seq: u32, mark: &[u8; 4]) -> [u8; 64] {
+        let signed = [body, &seq.to_be_bytes(), mark].concat();
         let sig = self
             .pair
-            .sign(&SystemRandom::new(), bytes)
+            .sign(&SystemRandom::new(), &signed)
             .expect("an ECDSA signature");
-        clapier_line::auth::hex(sig.as_ref())
+        sig.as_ref().try_into().expect("r and s, 32 bytes each")
     }
+
+    /// The program key as a rabbit's setup page takes it: 130 hex digits.
+    pub fn public_hex(&self) -> String {
+        clapier_line::auth::hex(self.key.public())
+    }
+}
+
+/// What ends a signed body: `seq ‖ r ‖ s ‖ mark`.
+pub fn trailer(seq: u32, signature: &[u8; 64], mark: &[u8; 4]) -> [u8; TRAILER] {
+    let mut t = [0u8; TRAILER];
+    t[..4].copy_from_slice(&seq.to_be_bytes());
+    t[4..68].copy_from_slice(signature);
+    t[68..].copy_from_slice(mark);
+    t
+}
+
+/// Whether `signed` ends with a trailer under `mark` that `public` (04 ‖
+/// x ‖ y) verifies, as lapin checks it; its seq if so.
+pub fn verify(public: &[u8], signed: &[u8], mark: &[u8; 4]) -> Option<u32> {
+    use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
+    let cut = signed.len().checked_sub(TRAILER)?;
+    let (body, t) = signed.split_at(cut);
+    if &t[68..] != mark {
+        return None;
+    }
+    let seq = u32::from_be_bytes(t[..4].try_into().ok()?);
+    let message = [body, &t[..4], mark].concat();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, public)
+        .verify(&message, &t[4..68])
+        .ok()
+        .map(|()| seq)
 }
 
 /// The server's keys, made or read at start.
@@ -169,16 +211,33 @@ mod tests {
     }
 
     #[test]
-    fn a_signature_verifies_with_the_public_key_alone() {
+    fn a_trailer_verifies_with_the_public_key_alone() {
         let k = Keys::open(None).unwrap();
-        let sig = unhex(&k.signer.sign_hex(b"amber garenne"));
-        assert_eq!(sig.len(), 64);
+        let sig = k.signer.sign(b"garenne", 7, PROGRAM);
+        let signed = [&b"garenne"[..], &trailer(7, &sig, PROGRAM)].concat();
+        assert_eq!(signed.len(), 7 + 72);
+        assert_eq!(&signed[7..11], &[0, 0, 0, 7], "seq, big-endian");
+        assert_eq!(&signed[75..], b"LPRG");
+        // exactly what lapin checks: SHA-256(body ‖ seq ‖ mark), r ‖ s
         let public = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, k.signer.key.public());
-        assert!(public.verify(b"amber garenne", &sig).is_ok());
-        assert!(public.verify(b"amber garennf", &sig).is_err());
-    }
-
-    fn unhex(s: &str) -> Vec<u8> {
-        clapier_line::auth::unhex(s).unwrap()
+        assert!(public.verify(b"garenne\0\0\0\x07LPRG", &sig).is_ok());
+        assert_eq!(verify(k.signer.key.public(), &signed, PROGRAM), Some(7));
+        assert_eq!(
+            verify(k.signer.key.public(), &signed, FIRMWARE),
+            None,
+            "not an image's"
+        );
+        let mut tampered = signed.clone();
+        tampered[0] ^= 1;
+        assert_eq!(verify(k.signer.key.public(), &tampered, PROGRAM), None);
+        let mut replayed = signed.clone();
+        replayed[10] = 8;
+        assert_eq!(
+            verify(k.signer.key.public(), &replayed, PROGRAM),
+            None,
+            "seq is signed"
+        );
+        assert_eq!(k.signer.public_hex().len(), 130);
+        assert!(k.signer.public_hex().starts_with("04"));
     }
 }

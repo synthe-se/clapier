@@ -10,6 +10,8 @@ const EARS_HOLES = 17;;
 const EARS_TICK_MS = 40;;
 const EARS_STALL_MS = 1500;;   // no hole while driving = jammed or broken
 const EARS_CAL_MIN_GAPS = 3;;  // gap samples needed before trusting the average
+const EARS_LETGO_MS = 1000;;   // a touched ear still this long: the hand let go
+const EARS_SETTLE_MS = 400;;   // holes this soon after the motor stops are its own
 
 const EAR_IDLE = 0;;
 const EAR_CAL = 1;;      // driving forward, hunting the double gap
@@ -26,10 +28,21 @@ type Ear = [
     ear_hole_ms      // when the last hole passed
     ear_avg_ms       // smoothed gap between holes
     ear_gaps         // gap samples seen this calibration
+    ear_touch_ms     // last hole a hand turned, until the ear is found again; or nil
+    ear_find         // holes driven since a hand let go, while looking for the notch; or nil
+    ear_stop_ms      // when the motor last stopped on arrival; or nil
 ];;
 
 var _ears = nil;;    // list of the two Ear records
-var ears_moved_cb = nil;;  // fun [n] _, fired when an idle ear is turned by hand
+var ears_moved_cb = nil;;  // fun [n] _, fired when a hand starts turning an idle ear
+// fun [r l] _, once the ears a hand moved are found again: where each
+// stands ("0".."16", "-" when unknown). The way a paired rabbit hears
+// a pose: a hand cannot be read as it turns (the sensor counts holes,
+// not their direction), so the ear finds where it was left by driving
+// to its notch, counting, then goes back there: one turn, two when the
+// notch comes too soon to be told.
+var ears_found_cb = nil;;
+var _ears_found = 0;;      // a find resolved, its report not sent yet
 
 // The simulator has no motor opcodes at all; the edges are stubs there
 // and the state machine is tested on its pure core.
@@ -64,6 +77,7 @@ fun _ear_arrive e =
     _ear_hw_set e.ear_n 0;
     set e.ear_state = EAR_IDLE;
     set e.ear_target = nil;
+    set e.ear_stop_ms = e.ear_hole_ms;
     log_send (strcatlist "ear " :: (itoa e.ear_n) :: " at " :: (itoa e.ear_pos) :: nil);
     0;;
 
@@ -76,6 +90,16 @@ fun _ear_cal_hole e gap =
     (
         set e.ear_pos = 0;
         set e.ear_dirty = 0;
+        if e.ear_find != nil then
+        (
+            // looking for where a hand left it: that many holes before
+            // the notch, and it goes back there
+            set e.ear_target = ear_mod (0 - e.ear_find);
+            set e.ear_find = nil;
+            set _ears_found = 1;
+            0
+        )
+        else 0;
         if e.ear_target == nil then _ear_arrive e
         else if e.ear_target == 0 then _ear_arrive e
         else (set e.ear_state = EAR_MOVE; 0)
@@ -94,7 +118,11 @@ fun _ear_on_holes e nholes now =
     let now - e.ear_hole_ms -> gap in
     (
         set e.ear_hole_ms = now;
-        if e.ear_state == EAR_CAL then _ear_cal_hole e gap
+        if e.ear_state == EAR_CAL then
+        (
+            if e.ear_find != nil then (set e.ear_find = e.ear_find + nholes; 0) else 0;
+            _ear_cal_hole e gap
+        )
         else if e.ear_state == EAR_MOVE then
         (
             set e.ear_pos = ear_mod (e.ear_pos + nholes);
@@ -111,6 +139,19 @@ fun _ear_tick e now =
         if (e.ear_state == EAR_CAL) || (e.ear_state == EAR_MOVE) then
         (
             if delta > 0 then _ear_on_holes e delta now
+            else if ((now - e.ear_hole_ms) > EARS_STALL_MS) && (e.ear_find != nil) then
+            (
+                // Looking for where a hand left it, and held: the hand
+                // is still there. Let go of the motor; it looks again
+                // when the hand turns it once more.
+                _ear_hw_set e.ear_n 0;
+                set e.ear_state = EAR_IDLE;
+                set e.ear_find = nil;
+                set e.ear_target = nil;
+                set e.ear_dirty = 1;
+                log_send (strcat "ear held: " (itoa e.ear_n));
+                0
+            )
             else if (now - e.ear_hole_ms) > EARS_STALL_MS then
             (
                 // Jammed or unplugged: give up on this ear, not the app.
@@ -121,20 +162,62 @@ fun _ear_tick e now =
             )
             else 0
         )
+        else if (delta > 0) && (e.ear_pos != nil) && (!e.ear_dirty)
+            && (e.ear_stop_ms != nil) && ((now - e.ear_stop_ms) < EARS_SETTLE_MS) then
+            // The motor's own momentum, just after it stopped: still
+            // known, and no hand (a partner's ears moved by an order
+            // must not answer back as if touched).
+            (set e.ear_pos = ear_mod (e.ear_pos + delta); 0)
         else if delta > 0 then
         (
             // Somebody is playing with an idle ear: position is gone,
-            // and that touch is an input the app may want.
+            // and that touch is an input the app may want, once.
             set e.ear_dirty = 1;
-            if ears_moved_cb != nil then call ears_moved_cb [e.ear_n] else 0
+            if e.ear_touch_ms == nil then
+            (
+                set e.ear_touch_ms = now;
+                if ears_moved_cb != nil then call ears_moved_cb [e.ear_n] else 0
+            )
+            else (set e.ear_touch_ms = now; 0)
+        )
+        else if (e.ear_touch_ms != nil) && ((now - e.ear_touch_ms) >= EARS_LETGO_MS) then
+        (
+            // The hand let go: find where it left the ear.
+            set e.ear_touch_ms = nil;
+            set e.ear_find = 0;
+            set e.ear_target = nil;
+            _ear_start_cal e;
+            set e.ear_hole_ms = now;
+            0
         )
         else 0
+    );;
+
+fun _ear_pending e = (e.ear_touch_ms != nil) || (e.ear_find != nil);;
+
+// Where an ear stands for a report: its destination while it goes back
+// where a hand left it, its place when known, else "-".
+fun _ear_report e =
+    if e.ear_state == EAR_MOVE then itoa e.ear_target
+    else if (e.ear_state == EAR_IDLE) && (e.ear_pos != nil) && (!e.ear_dirty) then itoa e.ear_pos
+    else "-";;
+
+// Once every ear a hand touched is found again, one report for both.
+fun _ears_report_found =
+    let _ear_find _ears 0 -> r in
+    let _ear_find _ears 1 -> l in
+    if (r == nil) || (l == nil) || (_ear_pending r) || (_ear_pending l) then 0
+    else
+    (
+        set _ears_found = 0;
+        if ears_found_cb != nil then call ears_found_cb [(_ear_report r) (_ear_report l)] else 0
     );;
 
 fun _ears_task task =
     let time_ms -> now in
     for l = _ears; l != nil; tl l do
         _ear_tick (hd l) now;
+    if _ears_found then _ears_report_found else 0;
     TaskRun;;
 
 // Send an ear to an absolute position; recalibrates on the way when
@@ -144,6 +227,10 @@ fun ears_goto n target =
     if (e == nil) || (e.ear_state == EAR_BROKEN) then 0
     else
     (
+        // an order wins over a hand: what it was looking for is moot
+        set e.ear_touch_ms = nil;
+        set e.ear_find = nil;
+        set _ears_found = 0;
         set e.ear_target = ear_mod target;
         if (e.ear_pos == nil) || e.ear_dirty then _ear_start_cal e
         else if e.ear_pos == e.ear_target then (_ear_arrive e; 0)
@@ -165,7 +252,8 @@ fun ears_status =
 
 fun _ear_new n =
     [ear_n:n ear_state:EAR_IDLE ear_pos:nil ear_target:nil ear_dirty:0
-     ear_count:(_ear_hw_get n) ear_hole_ms:0 ear_avg_ms:nil ear_gaps:0];;
+     ear_count:(_ear_hw_get n) ear_hole_ms:0 ear_avg_ms:nil ear_gaps:0
+     ear_touch_ms:nil ear_find:nil ear_stop_ms:nil];;
 
 // No boot dance: two motors starting together is the exact load spike
 // a tired power supply cannot take (learned on a 5 V shaver brick),

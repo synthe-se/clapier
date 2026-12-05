@@ -1,0 +1,21 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT count(*) AS \"n!: i64\" FROM blocks\n               WHERE (household = ?1 AND blocked = ?2) OR (household = ?2 AND blocked = ?1)",
+  "describe": {
+    "columns": [
+      {
+        "name": "n!: i64",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "804524e53c81e9d1edd91b22bb3d6a4f58f05ac56770a37e197531591484a705"
+}

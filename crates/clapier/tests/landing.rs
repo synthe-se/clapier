@@ -111,13 +111,39 @@ async fn the_landing_learns_the_doors_and_nothing_of_anyone() {
     assert_eq!(c["hosted"], true);
     assert_eq!(c["registration"], "invite");
     assert_eq!(c["mail"], false);
+    // no Piper here: the voice is not offered, the rest is
     assert_eq!(
         c["features"],
-        serde_json::json!(clapier::FEATURES),
+        serde_json::json!(["sleep", "weather", "pairing"]),
         "the features this clapier offers"
     );
     // signed out: the doors, never a person
     let keys: Vec<_> = s.as_object().expect("an object").keys().cloned().collect();
     assert_eq!(keys, ["clapier", "state"]);
     assert!(!s.to_string().contains("lea"));
+}
+
+/// The landing says "soon" of what this clapier does not run: the list
+/// follows how it was started.
+#[tokio::test]
+async fn the_features_follow_the_configuration() {
+    let features = |b: &common::Burrow| {
+        let addr = b.addr;
+        async move {
+            send(addr, "GET", "/api/session", &[], b"").await.json()["clapier"]["features"].clone()
+        }
+    };
+    // the weather turned off (--weather-url off)
+    let b = burrow(|c| c.services.forecast = None).await;
+    assert_eq!(features(&b).await, serde_json::json!(["sleep", "pairing"]));
+    // a Piper that does not run is no voice
+    let b = burrow(|c| {
+        c.services.voice.piper = Some("/nonexistent/piper".into());
+        c.services.voice.voices = Some("/nonexistent/voices".into());
+    })
+    .await;
+    assert_eq!(
+        features(&b).await,
+        serde_json::json!(["sleep", "weather", "pairing"])
+    );
 }

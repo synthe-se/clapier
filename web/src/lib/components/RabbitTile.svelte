@@ -12,8 +12,10 @@
 	import Claim from './Claim.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
+	import Partner from './Partner.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
 	import Select from './Select.svelte';
+	import Services from './Services.svelte';
 
 	interface Props {
 		rabbit: Rabbit;
@@ -273,6 +275,8 @@
 		{/each}
 	</dl>
 
+	<Partner {rabbit} {owner} {name} sounds={shelf} />
+
 	<div class="gestures">
 			{#each quick as q (q.key)}
 				<button class="btn" disabled={busy !== null} onclick={() => ctl(q.key, q.cmd)}>
@@ -429,6 +433,15 @@
 							<Icon name="volume-2" busy={busy === 'vol'} />{m.action_volume()}
 						</button>
 					</div>
+				</Accordion.Content>
+			</Accordion.Item>
+
+			<Accordion.Item value="services" class="more-item">
+				<Accordion.Header level={4}>
+					<Accordion.Trigger class="more-trigger"><Icon name="sun-moon" />{m.section_services()}<Icon name="chevron-down" class="chev" /></Accordion.Trigger>
+				</Accordion.Header>
+				<Accordion.Content class="more-body">
+					<Services mac={rabbit.mac} {name} />
 				</Accordion.Content>
 			</Accordion.Item>
 

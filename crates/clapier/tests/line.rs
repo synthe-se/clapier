@@ -44,6 +44,16 @@ impl Rabbit {
     /// The call, byte for byte as garenne/line.mtl writes it; the
     /// HTTP answer's head; the rabbit then holds the line.
     async fn call(addr: SocketAddr, key: Option<&Key>, nr: [u8; 8]) -> Result<Rabbit, String> {
+        Rabbit::call_saying(addr, key, nr, b"garenne 0.16.0").await
+    }
+
+    /// The same, its HELLO saying `hello`.
+    async fn call_saying(
+        addr: SocketAddr,
+        key: Option<&Key>,
+        nr: [u8; 8],
+        hello: &[u8],
+    ) -> Result<Rabbit, String> {
         let mut sock = TcpStream::connect(addr).await.unwrap();
         let request = format!(
             "GET /vl/line?m={MAC}&v=0.16.0&n={}&k={} HTTP/1.1\r\nHost: clapier.example.org\r\n\
@@ -89,7 +99,7 @@ impl Rabbit {
             r.session = Some(s);
         }
         let keyed = r.session.is_some();
-        r.send(Kind::Hello, 1, b"garenne 0.16.0", keyed).await;
+        r.send(Kind::Hello, 1, hello, keyed).await;
         Ok(r)
     }
 
@@ -172,7 +182,8 @@ async fn a_rabbit_claimed_gets_its_key_over_its_line_and_proves_it() {
     // Claimed: its key, over the line that is up.
     claim(&app).await;
     let k = stored_key(&app);
-    clapier::line::hand_key(&app, MAC);
+    let id = app.line.hub.line(MAC).unwrap().id;
+    assert!(clapier::line::hand_key_on(&app, MAC, id));
     let key = r.recv().await.unwrap();
     assert_eq!(key.header.kind, Kind::Key as u8);
     assert_eq!(key.body, k.0);
@@ -304,7 +315,7 @@ async fn callers_that_are_not_rabbits_get_a_status_and_nothing_else() {
 
     // A flood from one address: refused with a pause, and nothing held.
     let mut refused = 0;
-    for _ in 0..40 {
+    for _ in 0..100 {
         if let Err(head) = Rabbit::call(addr, Some(&foreign), [1; 8]).await
             && head.starts_with("HTTP/1.1 429")
         {
@@ -345,152 +356,46 @@ async fn a_rabbit_let_go_while_away_forgets_its_key_at_its_next_call() {
     drop(r);
 }
 
+/// A garenne on lapin 0.2 tags every frame and says so in its HELLO:
+/// an untagged frame then ends its line. An older one is held to its HELLO.
 #[tokio::test]
-async fn the_bytecode_carries_its_signature() {
-    use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("garenne.bin");
-    std::fs::write(&bin, b"amber garenne").unwrap();
-    let app = AppState::new(None, Some(dir.path().to_path_buf()), None, Some(bin)).await;
-    let router = clapier::router(app.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    sock.write_all(format!("GET /vl/bc.jsp?m={MAC} HTTP/1.0\r\n\r\n").as_bytes())
-        .await
-        .unwrap();
-    let mut out = Vec::new();
-    sock.read_to_end(&mut out).await.unwrap();
-    let text = String::from_utf8_lossy(&out).to_string();
-    let (head, body) = text.split_once("\r\n\r\n").unwrap();
-    let sig = head
-        .lines()
-        .find_map(|l| l.strip_prefix("x-garenne-signature: "))
-        .expect("a signature header");
-    let trust = clapier::line::trust(&app);
-    let key = clapier_line::auth::unhex(&trust.bytecode_key).unwrap();
-    let sig = clapier_line::auth::unhex(sig).unwrap();
-    assert!(
-        UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &key)
-            .verify(body.as_bytes(), &sig)
-            .is_ok()
-    );
-    assert_eq!(trust.line_pin.len(), 64);
-}
-
-/// A client that pins the server's raw public key, as a rabbit will.
-#[derive(Debug)]
-struct Pin(String, Arc<rustls::crypto::CryptoProvider>);
-
-impl rustls::client::danger::ServerCertVerifier for Pin {
-    fn verify_server_cert(
-        &self,
-        end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let seen = clapier_line::auth::hex(
-            ring::digest::digest(&ring::digest::SHA256, end_entity.as_ref()).as_ref(),
-        );
-        if seen == self.0 {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General("not the pinned key".into()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.3 only".into()))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &rustls::pki_types::CertificateDer<'_>,
-        dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature_with_raw_key(
-            message,
-            &rustls::pki_types::SubjectPublicKeyInfoDer::from(cert.as_ref()),
-            dss,
-            &self.1.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.1.signature_verification_algorithms.supported_schemes()
-    }
-
-    fn requires_raw_public_keys(&self) -> bool {
-        true
-    }
-}
-
-async fn tls_call(addr: SocketAddr, pin: String) -> Result<String, String> {
-    let provider = Arc::new(clapier::line_tls::crypto());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pin(pin, provider)))
-        .with_no_client_auth();
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect(
-            rustls::pki_types::ServerName::try_from("clapier").unwrap(),
-            tcp,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    tls.write_all(
-        format!(
-            "GET /vl/line?m={MAC}&v=0.17.0&n=1111111111111111&k=0 HTTP/1.1\r\nHost: x\r\n\
-             Connection: Upgrade\r\nUpgrade: clapier/1\r\n\r\n"
-        )
-        .as_bytes(),
-    )
-    .await
-    .unwrap();
-    let mut buf = vec![0u8; 512];
-    let n = tls.read(&mut buf).await.map_err(|e| e.to_string())?;
-    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
-}
-
-#[tokio::test]
-async fn the_line_over_tls_is_reached_by_its_pin_and_by_nothing_else() {
+async fn a_rabbit_that_tags_every_frame_is_held_to_it() {
     let overlay = tempfile::tempdir().unwrap();
-    let app = AppState::new(None, Some(overlay.path().to_path_buf()), None, None).await;
-    tokio::spawn(clapier::line::follow(app.clone()));
-    let config = clapier::line_tls::server_config(&app.line.keys.line).unwrap();
-    let listener = clapier::line_tls::TlsListener::bind("127.0.0.1:0".parse().unwrap(), config)
+    let (app, addr) = serve(overlay.path().to_path_buf()).await;
+    claim(&app).await;
+    let k = stored_key(&app);
+
+    let mut r = Rabbit::call_saying(addr, Some(&k), [0x44; 8], b"garenne 0.18.0 tag=all")
         .await
         .unwrap();
-    let addr = axum::serve::Listener::local_addr(&listener).unwrap();
-    tokio::spawn(clapier::line_tls::serve(
-        listener,
-        clapier::router(app.clone()),
-    ));
+    until("the keyed line", || {
+        app.line.hub.line(MAC).is_some_and(|l| l.keyed)
+    })
+    .await;
+    r.send(Kind::Event, 0, b"button click", true).await;
+    r.send(Kind::Ping, 0, b"", true).await;
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
+    assert!(app.line.hub.line(MAC).is_some(), "tagged frames keep it");
+    r.send(Kind::Event, 0, b"button click", false).await;
+    until("the line ended", || app.line.hub.line(MAC).is_none()).await;
 
-    let head = tls_call(addr, app.line.keys.line.pin()).await.unwrap();
-    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-    let wrong = tls_call(addr, "00".repeat(32)).await;
-    assert!(
-        wrong.is_err(),
-        "a rabbit pinning another key does not talk to this one"
-    );
+    // a garenne of before: its HELLO tagged, the rest may ride untagged
+    let mut r = Rabbit::call(addr, Some(&k), [0x55; 8]).await.unwrap();
+    until("the keyed line again", || {
+        app.line.hub.line(MAC).is_some_and(|l| l.keyed)
+    })
+    .await;
+    r.send(Kind::Ping, 0, b"", false).await;
+    assert_eq!(r.recv().await.unwrap().header.kind, Kind::Pong as u8);
+    assert!(app.line.hub.line(MAC).is_some());
 }
+
+#[tokio::test]
+async fn trust_carries_the_pin_and_the_program_key() {
+    let app = AppState::new(None, None, None, None).await;
+    let trust = clapier::line::trust(&app);
+    assert_eq!(trust.line_pin.len(), 64);
+    assert_eq!(trust.bytecode_key.len(), 130);
+}
+
+// The line over TLS: tests/line_tls.rs.

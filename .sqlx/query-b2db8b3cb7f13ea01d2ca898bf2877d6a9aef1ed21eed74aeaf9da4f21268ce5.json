@@ -1,0 +1,26 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO signing_seq (key, last) VALUES (?1, 1) ON CONFLICT (key) DO UPDATE SET last = last + 1 RETURNING last",
+  "describe": {
+    "columns": [
+      {
+        "name": "last",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "signing_seq",
+            "name": "last"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b2db8b3cb7f13ea01d2ca898bf2877d6a9aef1ed21eed74aeaf9da4f21268ce5"
+}

@@ -21,15 +21,18 @@
 // or 503 with Retry-After) gets it. A server that does not speak
 // line (an older clapier) is asked again every ten minutes only.
 //
-// Authenticity, not secrecy (the rabbit cannot do TLS): a rabbit that
+// Authenticity, and secrecy only over TLS (a rabbit with a pin calls
+// inside it, tls.mtl; the plain line hides nothing): a rabbit that
 // holds a key for its server proves it, and has the server prove it,
 // at every call, under a key fresh to that call. After that, the
 // frames that carry authority (orders, keys) must bear a 16-byte
 // HMAC-SHA256 tag the rabbit checks; the rest rides on the TCP
 // connection the handshake opened. Not every frame: a 64-byte block
 // of SHA-256 costs this VM about 135 ms (measured in the emulator, on
-// lapin), and the VM stops for it, sound included. docs/line.md
-// says what that buys and what it does not. The key is given by the
+// lapin), and the VM stops for it, sound included. On lapin 0.2, whose
+// HMAC is native (well under a millisecond a frame), every frame is
+// tagged and checked, both ways. docs/line.md says what that buys and
+// what it does not. The key is given by the
 // server once, kept in the settings sector, and tied to the server's
 // name: a rabbit that moves house starts without one.
 
@@ -80,6 +83,9 @@ const LN_KEEPALIVE_S = 50;;
 const LN_HTTP_MAX = 1024;;
 const LN_SEQ_MAX = 65000;;           // past this the line is opened afresh
 const LN_TOKENS = 10;;               // events in a burst; one more a second
+// A rabbit that holds a pin (lapin 0.2) calls over TLS, to this port on
+// every clapier, and never in plain (tls.mtl, docs/line.md).
+const LN_TLS_PORT = 4434;;
 
 // The key's slot in the settings sector: beyond Violet's 226 bytes,
 // below lapin's identity card (0xF00) and its last word. "TER1", the
@@ -114,6 +120,7 @@ var _ln_tokens = 10;;
 var _ln_tokens_ms = 0;;
 var _ln_hook = nil;;         // test seam: fun [bytes] I, in place of tcp_write
 var _ln_slot_hook = nil;;    // test seam: fun [slot] I, in place of the flash write
+var _ln_tls = 0;;            // this call goes over TLS
 var claim_nonce = nil;;
 var claim_seq = nil;;          // the order awaiting the press, on the line
 var _claim_until = 0;;
@@ -170,20 +177,27 @@ fun ln_session_key key_prep mac nr ns =
 
 // The frames a keyed line must tag from the server, and the rabbit
 // checks: those that carry authority. The server tags everything; the
-// rabbit spends its hashes on these alone.
+// rabbit spends its hashes on these alone, unless its firmware has them
+// native (lapin 0.2): then it checks every one, and tags all of its own.
 fun ln_must_verify type =
-    (type == LN_WELCOME) || (type == LN_ORDER) || (type == LN_KEY);;
+    crypto_native || (type == LN_WELCOME) || (type == LN_ORDER) || (type == LN_KEY);;
+
+// What the HELLO says: the version, and with the natives that every
+// frame is tagged, which the server then holds us to (its tag vouches for
+// the HELLO; an older server reads nothing of it).
+fun ln_hello =
+    strcatlist "garenne " :: GARENNE_VERSION :: (if crypto_native then " tag=all" else "") :: nil;;
 
 // What the rabbit's fetches carry (&t=) to be served its household's
 // files: 16 bytes of HMAC-SHA256(K, "clapier ticket"), in hex.
 fun ln_ticket key_prep = hex_str (strsub (hmac_with key_prep "clapier ticket") 0 16);;
 
 // What names a key without showing it: 4 bytes of its hash, in hex.
-fun ln_kid key = if key == nil then "0" else hex_str (strsub (sha256 key) 0 4);;
+fun ln_kid key = if key == nil then "0" else hex_str (strsub (digest256 key) 0 4);;
 
 // The server a key belongs to: its host, lowercased, and port.
 fun ln_server_mark host port =
-    strsub (sha256 (strcatlist (ln_lower host) :: ":" :: (itoa port) :: nil)) 0 4;;
+    strsub (digest256 (strcatlist (ln_lower host) :: ":" :: (itoa port) :: nil)) 0 4;;
 
 fun ln_slot_make mark key = strcatlist LN_SLOT_MAGIC :: mark :: key :: nil;;
 
@@ -195,7 +209,7 @@ fun ln_slot_key slot mark =
     else strsub slot 8 32;;
 
 fun ln_request host mac nr kid =
-    strcatlist "GET " :: LN_PATH ::
+    strcatlist "GET " :: CLAPIER_LINE_PATH ::
         "?m=" :: (hex_str mac) :: "&v=" :: GARENNE_VERSION ::
         "&n=" :: (hex_str nr) :: "&k=" :: kid ::
         " HTTP/1.1\13\10Host: " :: host ::
@@ -241,10 +255,12 @@ fun _ln_jitter max = (max * (rand & 1023)) >> 10;;
 
 fun _ln_write bytes =
     if _ln_hook != nil then call _ln_hook [bytes]
-    else if _ln_conn != nil then tcp_write _ln_conn bytes
+    else if _ln_conn != nil then
+        (if _ln_tls then tls_write _ln_conn bytes else tcp_write _ln_conn bytes)
     else 0;;
 
-// tagged: 1 to tag the frame (a keyed line's HELLO), 0 otherwise.
+// tagged: 1 to tag the frame (a keyed line's HELLO; every frame with
+// lapin 0.2's natives), 0 otherwise.
 fun _ln_send_ex type ref body tagged =
     if (_ln_conn == nil) && (_ln_hook == nil) then 0
     else let if (strlen body) > LN_MAX_BODY then strsub body 0 LN_MAX_BODY else body -> b in
@@ -260,7 +276,7 @@ fun _ln_send_ex type ref body tagged =
         )
     );;
 
-fun _ln_send type ref body = _ln_send_ex type ref body 0;;
+fun _ln_send type ref body = _ln_send_ex type ref body crypto_native;;
 
 // Fresh for every call, unique rather than secret: what this boot has
 // lived through (time, radio, traffic) and the server's last nonce,
@@ -268,7 +284,7 @@ fun _ln_send type ref body = _ln_send_ex type ref body 0;;
 // the generator the TCP initial sequence numbers come from, so a
 // stranger off the path cannot guess where the line's bytes sit.
 fun _ln_nonce =
-    let strsub (sha256 (strcatlist net_mac :: (itoa time_ms) :: (itoa netRssi) ::
+    let strsub (digest256 (strcatlist net_mac :: (itoa time_ms) :: (itoa netRssi) ::
         (itoa stat_rx_frames) :: (itoa rand) :: (itoa stat_ln_dials) :: _ln_seed :: nil)) 0 8 -> n in
     (
         srand ((strgetword n 0) ^ ((strgetword n 2) << 8) ^ (strgetword n 4));
@@ -281,7 +297,8 @@ fun _ln_pulse_body =
         " ip=" :: (ip_str NET_IP) :: nil;;
 
 fun _ln_close conn dead =
-    if conn == nil then 0
+    if _ln_tls then tls_close conn dead
+    else if conn == nil then 0
     else if dead then tcp_abort conn
     else if (tcp_close conn) == 0 then tcp_abort conn
     else 0;;
@@ -325,7 +342,7 @@ fun _ln_open auth =
     set _ln_state = LN_UP;
     set _ln_up_ms = time_ms;
     set stat_ln_ups = stat_ln_ups + 1;
-    _ln_send_ex LN_HELLO 1 (strcat "garenne " GARENNE_VERSION) 1;
+    _ln_send_ex LN_HELLO 1 ln_hello 1;
     _ln_send LN_PING 0 _ln_pulse_body;
     log_send (strcatlist "line: up to " :: clapier_host_header ::
         (if auth == LN_AUTH_KEYED then ", keyed"
@@ -501,6 +518,7 @@ fun _ln_ev conn ev data =
         _ln_write (ln_request clapier_host_header net_mac _ln_nr (ln_kid _ln_key))
     else if ev == TCP_EV_DATA then _ln_data conn data
     else if ev == TCP_EV_CLOSED then _ln_fail "closed by the server"
+    else if ev == TLS_EV_REFUSED then (set _ln_retry_ms = LN_STRANGER_MS; _ln_end data 0)
     else _ln_end (strcat "tcp " (if data == nil then "error" else data)) 1;;
 
 fun _ln_resolved ip =
@@ -509,9 +527,15 @@ fun _ln_resolved ip =
     else
     (
         set CLAPIER_IP = ip;
-        set _ln_conn = tcp_connect ip CLAPIER_PORT #_ln_ev;
+        set _ln_conn = if _ln_tls then tls_connect ip LN_TLS_PORT #_ln_ev
+            else tcp_connect ip CLAPIER_PORT #_ln_ev;
         0
     );;
+
+// Which way a call goes: a slot when the rabbit holds a pin (TLS, and
+// nothing else), -2 when it holds none or its firmware has no TLS (the
+// plain line, as before), -1 or -3 when a slot cannot be had.
+fun _ln_transport = if tls_native then tls_begin CLAPIER_HOST else (-2);;
 
 fun _ln_dial =
     set _ln_state = LN_DIAL;
@@ -524,7 +548,16 @@ fun _ln_dial =
     set _ln_prep = nil;
     set _ln_retry_ms = nil;
     set _ln_nr = _ln_nonce;
-    dns_resolve CLAPIER_HOST #_ln_resolved;;
+    let _ln_transport -> t in
+    (
+        set _ln_tls = (t >= 0);
+        if (t >= 0) || (t == (-2)) then dns_resolve CLAPIER_HOST #_ln_resolved
+        else
+        (
+            if t == (-3) then set _ln_retry_ms = LN_STRANGER_MS else nil;
+            _ln_fail (strcat "tls: no slot, " (itoa t))
+        )
+    );;
 
 // Events and log lines over the line: ten in a burst, then one a
 // second; beyond, they are counted and dropped, never queued.
@@ -603,6 +636,7 @@ fun _ln_state_name s =
 fun line_summary =
     let time_ms -> now in
     strcatlist "line " :: (_ln_state_name _ln_state) ::
+        (if _ln_tls then " tls" else "") ::
         (if _ln_state == LN_UP then
             strcatlist " " :: (itoa ((now - _ln_up_ms) / 1000)) :: "s " ::
                 (if _ln_auth then "keyed" else "open") :: nil
@@ -630,6 +664,7 @@ fun line_unpair =
     0;;
 
 fun line_init =
+    tls_init;
     if CLAPIER_HOST != nil then
         (set _ln_key = ln_slot_key _ln_slot_read (ln_server_mark CLAPIER_HOST CLAPIER_PORT); 0)
     else 0;

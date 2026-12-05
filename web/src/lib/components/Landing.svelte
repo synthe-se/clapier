@@ -40,7 +40,7 @@
 	// the features being finished: shown as coming until this clapier lists them
 	const more: { key: string; scene: SceneName; label: () => string }[] = [
 		{ key: 'sleep', scene: 'sleep', label: m.landing_sleep },
-		{ key: 'weather', scene: 'weather', label: m.landing_weather },
+		{ key: 'weather', scene: 'weather', label: m.svc_weather_title },
 		{ key: 'voice', scene: 'voice', label: m.landing_voice },
 		{ key: 'pairing', scene: 'pairing', label: m.landing_pairing }
 	];
@@ -108,9 +108,9 @@
 						<a class="btn big on-brand" href="/" onclick={(e) => go(e, 'burrow')}><Icon name="rabbit" />{m.landing_mine()}</a>
 					{:else if open}
 						<a class="btn big on-brand" href="/register" onclick={(e) => go(e, 'register')}>{m.landing_create()}</a>
-						<a class="btn big on-brand-ghost" href="/signin" onclick={(e) => go(e, 'signin')}>{m.landing_signin()}</a>
+						<a class="btn big on-brand-ghost" href="/signin" onclick={(e) => go(e, 'signin')}>{m.door_signin_go()}</a>
 					{:else}
-						<a class="btn big on-brand" href="/signin" onclick={(e) => go(e, 'signin')}>{m.landing_signin()}</a>
+						<a class="btn big on-brand" href="/signin" onclick={(e) => go(e, 'signin')}>{m.door_signin_go()}</a>
 					{/if}
 				</div>
 				{#if !signedIn && !open && c?.hosted}

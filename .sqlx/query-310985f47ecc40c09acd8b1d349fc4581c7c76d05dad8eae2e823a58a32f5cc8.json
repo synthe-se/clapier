@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT seq, signature FROM signed WHERE key = ?1 AND mark = ?2 AND body = ?3",
+  "describe": {
+    "columns": [
+      {
+        "name": "seq",
+        "ordinal": 0,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "signed",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "name": "signature",
+        "ordinal": 1,
+        "type_info": "Blob",
+        "origin": {
+          "Table": {
+            "table": "signed",
+            "name": "signature"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 3
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "310985f47ecc40c09acd8b1d349fc4581c7c76d05dad8eae2e823a58a32f5cc8"
+}

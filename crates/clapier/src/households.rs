@@ -12,7 +12,12 @@ use axum::{
     http::StatusCode,
     routing::{delete, post},
 };
-use clapier_accounts::{Id, Role, audit::Entry, limits::Rule, vet_email, vet_household_name};
+use clapier_accounts::{
+    Id, Role,
+    audit::Entry,
+    limits::{Rule, by_address},
+    vet_email, vet_household_name,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::access::{Signed, Visitor};
@@ -239,7 +244,7 @@ async fn api_peek(
     Json(req): Json<TokenRequest>,
 ) -> Result<Json<Peek>, ApiError> {
     app.limits
-        .take(&format!("peek:{}", visitor.ip), PEEK)
+        .take(&by_address("peek", visitor.ip), PEEK)
         .map_err(too_many)?;
     let mut d = app.store.read().await?;
     let i = d
@@ -265,7 +270,7 @@ async fn api_join(
     Json(req): Json<TokenRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     app.limits
-        .take(&format!("peek:{}", me.ip), PEEK)
+        .take(&by_address("peek", me.ip), PEEK)
         .map_err(too_many)?;
     let mut d = app.store.write().await?;
     let i = d

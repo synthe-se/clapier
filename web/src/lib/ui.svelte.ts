@@ -38,9 +38,10 @@ class Ui {
 		}
 	}
 
-	/** A short message under the fingers, read once. Errors stay until dismissed. */
+	/** A short message under the fingers, read once: the newest news replaces the one before
+	 *  (one at a time, never a stack over the page's own buttons). Errors stay until dismissed. */
 	toast(text: string, warn = false) {
-		for (const t of this.toasts) if (t.text === text && t.warn === warn) this.dismiss(t.id);
+		for (const t of this.toasts) if (warn ? t.warn && t.text === text : !t.warn) this.dismiss(t.id);
 		const id = this.#next++;
 		this.toasts.push({ id, text, warn });
 		const region = warn ? 'assertive' : 'polite';

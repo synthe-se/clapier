@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "INSERT INTO services (mac, kind, enabled, settings, updated) VALUES (?1, ?2, ?3, ?4, ?5)\n             ON CONFLICT (mac, kind) DO UPDATE SET enabled = ?3, settings = ?4, updated = ?5",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "db54fb5bff4c02045eb4eef0caa39c28f7bb8c49dd17de18d2c67757959520d1"
+}

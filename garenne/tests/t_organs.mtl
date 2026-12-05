@@ -139,6 +139,126 @@ fun _t_ear_status =
     set _ears = nil;
     0;;
 
+// Ears moved by hand: one touch said once, found again after the hand
+// lets go (that many holes before the notch), reported once for both,
+// and never a touch out of the motor's own momentum.
+var _t_found = nil;;
+var _t_touches = 0;;
+
+fun _t_fcb r l = set _t_found = strcatlist r :: " " :: l :: nil; 0;;
+fun _t_tcb n = set _t_touches = _t_touches + 1; 0;;
+
+// Drives a find from `at`: `n` holes 160 ms apart, then the notch's
+// long gap and the hole that ends it; returns the time reached.
+fun _t_ear_drive e at n =
+    let at -> t in
+    (
+        for i = 0; i < n do (set t = t + 160; _ear_on_holes e 1 t);
+        set t = t + 640;
+        _ear_on_holes e 1 t;
+        t
+    );;
+
+fun _t_ear_hand =
+    set ears_moved_cb = #_t_tcb;
+    set ears_found_cb = #_t_fcb;
+    set _t_touches = 0;
+    set _t_found = nil;
+    set _ears_found = 0;
+    set _ears = (_ear_new 0) :: (_ear_new 1) :: nil;
+    let _ear_find _ears 0 -> e in
+    let _ear_find _ears 1 -> e2 in
+    (
+        set e2.ear_pos = 3; set e2.ear_dirty = 0;
+
+        // the motor's momentum just after it stopped: known, no hand
+        set e.ear_pos = 5; set e.ear_dirty = 0; set e.ear_stop_ms = 1000;
+        set e.ear_count = -1;
+        _ear_tick e 1200;
+        t_int "momentum counted" e.ear_pos 6;
+        t_int "momentum not a touch" e.ear_dirty 0;
+        t_int "momentum not said" _t_touches 0;
+
+        // a hand, long after: said once however many ticks it turns
+        set e.ear_count = -2;
+        _ear_tick e 2000;
+        set e.ear_count = -1;
+        _ear_tick e 2100;
+        t_int "hand dirties" e.ear_dirty 1;
+        t_int "touch said once" _t_touches 1;
+        _ear_tick e 3000;
+        t_true "still held, no find yet" (e.ear_find == nil);
+        _ears_report_found;
+        t_true "nothing reported while touched" (_t_found == nil);
+        _ear_tick e 3100;
+        t_int "let go: finding" e.ear_state EAR_CAL;
+        t_int "find counts from zero" e.ear_find 0;
+
+        // left at 10: holes 11..16, the notch, hole 0 is seven holes on
+        let _t_ear_drive e 3100 6 -> t in
+        (
+            t_int "notch found" e.ear_pos 0;
+            t_int "goes back where the hand left it" e.ear_target 10;
+            t_int "driving back" e.ear_state EAR_MOVE;
+            t_int "find resolved" _ears_found 1;
+            _ears_report_found;
+            t_eq "both ears reported" _t_found "10 3";
+            t_int "reported once" _ears_found 0;
+
+            _ear_on_holes e 10 (t + 1600);
+            t_int "back in place" e.ear_pos 10;
+            t_int "back at rest" e.ear_state EAR_IDLE;
+            set e.ear_count = -1;
+            _ear_tick e (t + 1800);
+            t_int "arrival momentum no touch" e.ear_dirty 0;
+            t_int "arrival momentum counted" e.ear_pos 11
+        );
+
+        // left at 15: the notch comes after one hole, too soon to be
+        // told; a full turn more, and still 15
+        set e.ear_count = -1;
+        _ear_tick e 10000;
+        _ear_tick e 11000;
+        t_int "second find" e.ear_state EAR_CAL;
+        let _t_ear_drive e 11000 1 -> t in
+        (
+            t_true "too soon to tell" (e.ear_pos != 0);
+            _t_ear_drive e t 16;
+            t_int "second notch" e.ear_pos 0;
+            t_int "a turn more, same place" e.ear_target 15
+        );
+
+        // the other ear unknown: reported as such
+        set e2.ear_dirty = 1;
+        _ears_report_found;
+        t_eq "unknown ear dashed" _t_found "15 -";
+
+        // still held by the hand while the motor looks: let go, no break
+        set e.ear_state = EAR_IDLE; set e.ear_find = nil;
+        set e.ear_count = -1;
+        _ear_tick e 20000;
+        _ear_tick e 21000;
+        t_int "third find" e.ear_state EAR_CAL;
+        _ear_tick e 23000;
+        t_int "held find lets go" e.ear_state EAR_IDLE;
+        t_true "held find not broken" (e.ear_find == nil);
+        t_int "held ear unknown" e.ear_dirty 1;
+
+        // an order wins over a hand
+        set e.ear_count = -1;
+        _ear_tick e 30000;
+        set _ears_found = 1;
+        ears_goto 0 4;
+        t_true "order cancels the touch" (e.ear_touch_ms == nil);
+        t_int "order cancels the report" _ears_found 0;
+        t_int "order calibrates" e.ear_state EAR_CAL;
+        t_true "order is no find" (e.ear_find == nil)
+    );
+    set ears_moved_cb = nil;
+    set ears_found_cb = nil;
+    set _ears = nil;
+    0;;
+
 fun t_organs =
     _t_button;
     _t_ear_mod;
@@ -146,4 +266,5 @@ fun t_organs =
     _t_ear_move;
     _t_ear_goto;
     _t_ear_status;
+    _t_ear_hand;
     0;;
