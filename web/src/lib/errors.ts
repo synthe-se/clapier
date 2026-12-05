@@ -74,7 +74,22 @@ const WORDS: Record<string, () => string> = {
 	confirm_login: m.error_confirm_login,
 	email_unverified: m.error_email_unverified,
 	email_taken: m.error_email_taken,
-	conflict: m.error_conflict
+	conflict: m.error_conflict,
+	no_partner: m.error_no_partner,
+	rabbit_paired: m.error_rabbit_paired,
+	pair_self: m.error_pair_self,
+	unknown_relation: m.error_unknown_relation,
+	relation_invitation_unknown: m.error_relation_invitation_unknown,
+	relation_own: m.error_relation_own,
+	relation_exists: m.error_relation_exists,
+	relation_blocked: m.error_relation_blocked,
+	unknown_block: m.error_unknown_relation,
+	unknown_sound: m.error_unknown_sound,
+	message_shape: m.error_message_shape,
+	message_length: m.error_message_length,
+	message_encoder: m.error_message_encoder,
+	message_keep_failed: m.error_message_keep_failed,
+	message_undecodable: m.error_message_undecodable
 };
 
 export function errorText(error: unknown): string {

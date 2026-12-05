@@ -211,7 +211,7 @@ export const wire = {
 	gone: (() => {}) as (code: string) => void
 };
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 	let res: Response;
 	const headers = new Headers(init.headers);
 	if (init.method && init.method !== 'GET' && wire.csrf) headers.set('x-clapier-csrf', wire.csrf);
@@ -230,7 +230,7 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 	return res.json();
 }
 
-const send = <T>(method: string, path: string, body: unknown = {}) =>
+export const send = <T>(method: string, path: string, body: unknown = {}) =>
 	call<T>(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const post = <T>(path: string, body: unknown = {}) => send<T>('POST', path, body);
 const q = (household: string) => `household=${encodeURIComponent(household)}`;

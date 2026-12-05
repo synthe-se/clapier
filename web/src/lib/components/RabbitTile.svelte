@@ -12,6 +12,7 @@
 	import Claim from './Claim.svelte';
 	import ConfirmDialog from './ConfirmDialog.svelte';
 	import Icon, { type IconName } from './Icon.svelte';
+	import Partner from './Partner.svelte';
 	import RabbitAvatar from './RabbitAvatar.svelte';
 	import Select from './Select.svelte';
 
@@ -272,6 +273,8 @@
 			</div>
 		{/each}
 	</dl>
+
+	<Partner {rabbit} {owner} {name} sounds={shelf} />
 
 	<div class="gestures">
 			{#each quick as q (q.key)}

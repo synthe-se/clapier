@@ -20,6 +20,7 @@
 	import Linked from '#lib/components/Linked.svelte';
 	import Nearby from '#lib/components/Nearby.svelte';
 	import RabbitTile from '#lib/components/RabbitTile.svelte';
+	import Relations from '#lib/components/Relations.svelte';
 	import Recovering from '#lib/components/Recovering.svelte';
 	import Toasts from '#lib/components/Toasts.svelte';
 	import Wake from '#lib/components/Wake.svelte';
@@ -72,6 +73,8 @@
 		<Account />
 	{:else if route.page === 'household'}
 		<Household />
+	{:else if route.page === 'friends'}
+		<Relations />
 	{:else}
 		<section class="door" aria-labelledby="door-title">
 			<div class="page door-inner">

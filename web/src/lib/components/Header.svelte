@@ -56,6 +56,7 @@
 						<h2 id="menu-title" class="settings-title">{who.account.login}</h2>
 						<nav class="menu-links" aria-label={m.menu_links()}>
 							<a class="btn ghost" href="/household" onclick={(e) => to(e, 'household')}><Icon name="users" />{m.household_title()}</a>
+							<a class="btn ghost" href="/friends" onclick={(e) => to(e, 'friends')}><Icon name="heart" />{m.friends_title()}</a>
 							<a class="btn ghost" href="/account" onclick={(e) => to(e, 'account')}><Icon name="user" />{m.account_title()}</a>
 							<button class="btn ghost" onclick={() => ((menu = false), who.signOut())}><Icon name="log-out" />{m.sign_out()}</button>
 						</nav>

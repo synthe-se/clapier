@@ -838,6 +838,7 @@ pub fn router(app: Arc<AppState>) -> Router {
         // rides in the address's fragment: never sent here, never logged)
         .route("/account", get(web_shell))
         .route("/household", get(web_shell))
+        .route("/friends", get(web_shell))
         .route("/join", get(web_shell))
         .route("/verify", get(web_shell))
         .route("/recover", get(web_shell))
