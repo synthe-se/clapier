@@ -76,6 +76,8 @@
 
 	// ── a message to the partner: a voice, recorded here or chosen, or a sound of the library ──
 	const recordable = canRecord();
+	// the burrow makes a voice the rabbit's MP3 only where it has LAME
+	const voice = $derived(partners.state?.voice ?? false);
 	let recording = $state<{ stop: () => Promise<ArrayBuffer>; cancel: () => void } | null>(null);
 	let elapsed = $state(0);
 	let clock: ReturnType<typeof setInterval> | undefined;
@@ -157,7 +159,7 @@
 				{#if recording}
 					<button class="btn primary" onclick={stopRecording}><Icon name="send" />{m.message_record_stop({ seconds: elapsed })}</button>
 					<button class="btn ghost" onclick={cancelRecording}><Icon name="x" />{m.cancel()}</button>
-				{:else}
+				{:else if voice}
 					{#if recordable}
 						<button class="btn" disabled={busy !== null || !partner.awake} onclick={startRecording}><Icon name="mic" busy={busy === 'voice'} />{m.message_record()}</button>
 					{/if}
@@ -165,7 +167,11 @@
 					<label class="btn" class:disabled={busy !== null || !partner.awake} for="{id}-clip"><Icon name="upload" busy={!recordable && busy === 'voice'} />{m.message_clip()}</label>
 				{/if}
 			</div>
-			{#if !recordable}<p class="hint">{m.message_record_needs_https()}</p>{/if}
+			{#if !voice}
+				<p class="hint">{m.message_no_voice()}</p>
+			{:else if !recordable}
+				<p class="hint">{m.message_record_needs_https()}</p>
+			{/if}
 			{#if soundOptions.length}
 				<div class="inline">
 					<Select label={m.message_sound()} value={sound} options={soundOptions} placeholder={m.sound_pick()} onchange={(v) => (sound = v)} />

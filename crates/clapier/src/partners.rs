@@ -291,6 +291,8 @@ pub struct PairView {
 
 #[derive(Serialize)]
 pub struct PartnersView {
+    /// A voice can be sent (the burrow has LAME); else library sounds only.
+    voice: bool,
     rabbits: Vec<PairView>,
     relations: Vec<crate::relations::RelationView>,
     blocks: Vec<crate::relations::BlockView>,
@@ -339,6 +341,7 @@ async fn api_partners(
     }
     let (relations, blocks) = crate::relations::views(&app, &me, &mut d).await?;
     Ok(Json(PartnersView {
+        voice: app.messages.ready(),
         rabbits,
         relations,
         blocks,

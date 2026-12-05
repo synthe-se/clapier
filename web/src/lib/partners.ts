@@ -54,6 +54,8 @@ export interface Block {
 }
 
 export interface Partners {
+	/** A voice can be sent (the burrow has LAME); else library sounds only. */
+	voice: boolean;
 	rabbits: Pair[];
 	relations: Relation[];
 	blocks: Block[];

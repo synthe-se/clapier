@@ -616,5 +616,6 @@
 	"error_message_length": "The message is longer than 20 seconds.",
 	"error_message_encoder": "The burrow could not prepare this message.",
 	"error_message_keep_failed": "The burrow could not keep this message.",
-	"error_message_undecodable": "This browser cannot read this recording."
+	"error_message_undecodable": "This browser cannot read this recording.",
+	"message_no_voice": "This clapier cannot make voice messages (it needs LAME): send a sound of your library."
 }

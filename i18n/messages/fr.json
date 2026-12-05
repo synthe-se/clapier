@@ -616,5 +616,6 @@
 	"error_message_length": "Le message dépasse 20 secondes.",
 	"error_message_encoder": "Le terrier n’a pas pu préparer ce message.",
 	"error_message_keep_failed": "Le terrier n’a pas pu garder ce message.",
-	"error_message_undecodable": "Ce navigateur ne sait pas lire cet enregistrement."
+	"error_message_undecodable": "Ce navigateur ne sait pas lire cet enregistrement.",
+	"message_no_voice": "Ce clapier ne sait pas faire de message vocal (il lui faut LAME) : envoie un son de ta bibliothèque."
 }

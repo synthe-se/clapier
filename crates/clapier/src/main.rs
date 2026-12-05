@@ -145,6 +145,11 @@ struct Args {
     /// write-ahead log, settings, last maintenance), then exits
     #[arg(long)]
     db_status: bool,
+
+    /// LAME's command, which makes a voice message for a paired rabbit the
+    /// MP3 it plays; without it, partners send library sounds only
+    #[arg(long, env = "CLAPIER_LAME", default_value = "lame")]
+    lame: PathBuf,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -378,6 +383,7 @@ async fn main() -> Result<()> {
             max_lines: args.max_lines,
             ..clapier_line::Config::default()
         },
+        lame: Some(args.lame.clone()),
     })
     .await?;
     tokio::spawn(clapier::line::follow(app.clone()));

@@ -37,10 +37,13 @@ account ──┬── member of ──▶ household ──owns──▶ rabbit
   code or a recovery link. A *recovery* session lasts a quarter of an hour
   and may only add a new way in.
 
-Relations between households (ear pairing, messages between friends, a
-directory one appears in by choice, blocking) are not built. They have a
-place: a relation is between two household ids, proposed by one, accepted
-by the other, and nothing in the model shares anything without it.
+Relations between households: a relation is between two household ids,
+proposed by one (a code used once within a week), accepted by the other,
+and nothing in the model shares anything without it. Ear pairing and the
+messages between paired rabbits stand on it, and a household may block
+another (`docs/partners.md`; tables `relations`, `blocks`, `offers`,
+`partners`, migration 7). A directory one appears in by choice is not
+built.
 
 ## Where it is kept
 

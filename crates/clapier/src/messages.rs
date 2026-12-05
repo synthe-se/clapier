@@ -6,9 +6,10 @@
 //! - **The voice.** The browser records, decodes and resamples (Web
 //!   Audio: no library), and sends a WAV: 16-bit PCM, mono, 32 kHz, at
 //!   most [`VOICE_MAX_S`] seconds. The burrow makes it the MP3 a rabbit
-//!   plays: mono, 32 kHz, CBR 64 kbit/s (8 KB a second, well within what
-//!   its stream takes), with `audio2mp3-core` (pure Rust, no dependency,
-//!   MIT OR Apache-2.0).
+//!   plays, as the services' voice does: LAME, a separate program (LGPL,
+//!   never linked; `--lame`, found at start), mono, 32 kHz, CBR 48 kbit/s,
+//!   one at a time, at the lowest priority, within [`ENCODE_TIMEOUT`].
+//!   Without LAME there is no voice: library sounds only.
 //! - **Where it waits.** In the partner's own folder,
 //!   `rabbits/<mac>/vl/msg/`, which only that rabbit's fetches reach; the
 //!   last [`KEPT`] are kept, older ones removed: a sender cannot fill
@@ -19,8 +20,10 @@
 //!   partner, which they never name: no rabbit is reached that a pair
 //!   both households agreed to does not lead to.
 
-use std::path::PathBuf;
+use std::path::{Path as FsPath, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -46,6 +49,10 @@ const SOUND_MAX: u64 = 4 * 1024 * 1024;
 const SEND: Rule = Rule::per_minutes(30, 10);
 
 const WAV_MAX: usize = 44 + VOICE_MAX_S * RATE as usize * 2 + 4096;
+/// LAME's longest allowed run for one message.
+pub const ENCODE_TIMEOUT: Duration = Duration::from_secs(30);
+/// What LAME may hand back: 20 s at 48 kbit/s, and room to spare.
+const MP3_MAX: usize = VOICE_MAX_S * 6000 + 64 * 1024;
 
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new().route(
@@ -57,7 +64,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 }
 
 /// The samples of a WAV the web app recorded: 16-bit PCM, mono, 32 kHz.
-/// Anything else is refused, never guessed at.
+/// Anything else is refused, never guessed at, before LAME sees it.
 pub fn pcm_of_wav(bytes: &[u8]) -> Result<Vec<i16>, &'static str> {
     let shape = "message_shape";
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -102,19 +109,127 @@ pub fn pcm_of_wav(bytes: &[u8]) -> Result<Vec<i16>, &'static str> {
     Err(shape)
 }
 
-/// The MP3 a rabbit plays, from 32 kHz mono samples: CBR 64 kbit/s.
-pub fn mp3_of_pcm(pcm: &[i16]) -> Result<Vec<u8>, &'static str> {
-    use audio2mp3_core::{Bitrate, EncoderConfig, Mp3Encoder};
-    let mut enc = Mp3Encoder::new(EncoderConfig {
-        sample_rate: RATE,
-        channels: 1,
-        bitrate: Bitrate::Kbps64,
-    })
-    .map_err(|_| "message_encoder")?;
-    let mut out = Vec::with_capacity(pcm.len() / 4 + 4096);
-    enc.encode(pcm, &mut out).map_err(|_| "message_encoder")?;
-    enc.flush(&mut out).map_err(|_| "message_encoder")?;
-    Ok(out)
+/// LAME, when this burrow has it: what makes a voice the rabbit's MP3.
+pub struct Encoder {
+    lame: Option<PathBuf>,
+    /// One message at a time: the server's CPU is modest.
+    turn: tokio::sync::Semaphore,
+}
+
+/// A program run at the lowest CPU priority (`nice -n 19` where there is
+/// one), as the services' voice runs its own.
+fn low_priority(program: &FsPath) -> tokio::process::Command {
+    if cfg!(unix) && FsPath::new("/usr/bin/nice").is_file() {
+        let mut c = tokio::process::Command::new("/usr/bin/nice");
+        c.args(["-n", "19"]).arg(program);
+        c
+    } else {
+        tokio::process::Command::new(program)
+    }
+}
+
+/// Files of one encoding, removed whatever happens.
+struct Work(Vec<PathBuf>);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+impl Encoder {
+    /// LAME, if `lame --version` runs; else no voice (said in the log).
+    pub async fn detect(lame: Option<PathBuf>) -> Encoder {
+        let lame = match lame {
+            Some(lame) => {
+                let runs = tokio::process::Command::new(&lame)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .status();
+                match tokio::time::timeout(Duration::from_secs(5), runs).await {
+                    Ok(Ok(s)) if s.success() => Some(lame),
+                    _ => {
+                        tracing::warn!(
+                            "no voice messages: {} does not run (library sounds only)",
+                            lame.display()
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+        Encoder {
+            lame,
+            turn: tokio::sync::Semaphore::new(1),
+        }
+    }
+
+    /// A voice can be sent.
+    pub fn ready(&self) -> bool {
+        self.lame.is_some()
+    }
+
+    /// The MP3 of a WAV already checked (`pcm_of_wav`), made in `work`:
+    /// mono, 32 kHz, CBR 48 kbit/s, no tag.
+    async fn mp3(&self, wav: &[u8], work: &FsPath) -> Result<Vec<u8>, &'static str> {
+        let lame = self.lame.as_ref().ok_or("no_encoder")?;
+        let _turn = self.turn.acquire().await.map_err(|_| "message_encoder")?;
+        let id = Id::new();
+        let (input, output) = (
+            work.join(format!(".{id}.wav")),
+            work.join(format!(".{id}.out")),
+        );
+        let _work = Work(vec![input.clone(), output.clone()]);
+        tokio::fs::write(&input, wav)
+            .await
+            .map_err(|_| "message_keep_failed")?;
+        let status = tokio::time::timeout(
+            ENCODE_TIMEOUT,
+            low_priority(lame)
+                .args([
+                    "--quiet",
+                    "-t",
+                    "-m",
+                    "m",
+                    "--resample",
+                    "32",
+                    "--cbr",
+                    "-b",
+                    "48",
+                ])
+                .arg(&input)
+                .arg(&output)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .map_err(|_| "message_encoder")?
+        .map_err(|_| "message_encoder")?;
+        if !status.success() {
+            return Err("message_encoder");
+        }
+        let meta = tokio::fs::metadata(&output)
+            .await
+            .map_err(|_| "message_encoder")?;
+        if meta.len() as usize > MP3_MAX {
+            return Err("message_encoder");
+        }
+        let mp3 = tokio::fs::read(&output)
+            .await
+            .map_err(|_| "message_encoder")?;
+        if !crate::looks_like_mp3(&mp3) {
+            return Err("message_encoder");
+        }
+        Ok(mp3)
+    }
 }
 
 /// The person's rabbit `mac`, and its partner: whom a message goes to.
@@ -151,7 +266,7 @@ async fn deliver(
     let Some(overlay) = app.tree.overlay.clone() else {
         return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
     };
-    let dir = overlay.join("rabbits").join(partner).join("vl/msg");
+    let dir = inbox(&overlay, partner);
     let name = format!("{}.mp3", Id::new());
     let kept = async {
         tokio::fs::create_dir_all(&dir).await?;
@@ -176,6 +291,12 @@ async fn deliver(
     )
     .await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Where a rabbit's messages wait: its own folder, which only its
+/// fetches reach.
+fn inbox(overlay: &FsPath, mac: &str) -> PathBuf {
+    overlay.join("rabbits").join(mac).join("vl/msg")
 }
 
 /// The last [`KEPT`] messages stay, the rest go (the names are random:
@@ -206,12 +327,22 @@ async fn api_voice(
     Path(mac): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<StatusCode, ApiError> {
+    if !app.messages.ready() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_encoder"));
+    }
+    let Some(overlay) = app.tree.overlay.clone() else {
+        return Err(ApiError::new(StatusCode::CONFLICT, "no_overlay"));
+    };
     let partner = partner_through(&app, &me, &mac).await?;
-    let pcm = pcm_of_wav(&body).map_err(|c| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, c))?;
-    let mp3 = tokio::task::spawn_blocking(move || mp3_of_pcm(&pcm))
+    pcm_of_wav(&body).map_err(|c| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, c))?;
+    let work = inbox(&overlay, &partner);
+    tokio::fs::create_dir_all(&work)
         .await
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "message_encoder"))?
-        .map_err(|c| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, c))?;
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "message_keep_failed"))?;
+    let mp3 = app.messages.mp3(&body, &work).await.map_err(|c| match c {
+        "no_encoder" => ApiError::new(StatusCode::CONFLICT, c),
+        c => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, c),
+    })?;
     deliver(&app, &me, &mac, &partner, mp3).await
 }
 
@@ -313,24 +444,38 @@ mod tests {
         assert!(pcm_of_wav(&w).is_err());
     }
 
-    #[test]
-    fn the_mp3_is_mono_32_khz_cbr_64() {
-        let mp3 = mp3_of_pcm(&tone(2.0)).unwrap();
-        // every frame: MPEG-1 Layer III, 64 kbit/s, 32 kHz, mono
+    /// With LAME installed (`lame` on the path): every frame MPEG-1 Layer
+    /// III, 48 kbit/s, 32 kHz, mono. Without it, said and passed over.
+    #[tokio::test]
+    async fn lame_makes_it_mono_32_khz_cbr_48() {
+        let enc = Encoder::detect(Some("lame".into())).await;
+        if !enc.ready() {
+            eprintln!("no lame here: the encoding itself is not checked");
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let mp3 = enc
+            .mp3(&wav(&tone(2.0), RATE, 1), work.path())
+            .await
+            .unwrap();
         let mut at = 0;
         let mut frames = 0;
         while at + 4 <= mp3.len() {
             let h = &mp3[at..at + 4];
             assert_eq!((h[0], h[1] & 0xFE), (0xFF, 0xFA), "frame {frames} at {at}");
-            assert_eq!(h[2] >> 4, 0b0101, "64 kbit/s");
+            assert_eq!(h[2] >> 4, 0b0011, "48 kbit/s");
             assert_eq!((h[2] >> 2) & 3, 0b10, "32 kHz");
             assert_eq!(h[3] >> 6, 0b11, "mono");
             let padding = usize::from((h[2] >> 1) & 1);
-            at += 144 * 64_000 / 32_000 + padding;
+            at += 144 * 48_000 / 32_000 + padding;
             frames += 1;
         }
         assert_eq!(at, mp3.len(), "whole frames");
-        // two seconds: about 2 * 32000 / 1152 frames
-        assert!((55..=60).contains(&frames), "{frames} frames");
+        assert!((55..=62).contains(&frames), "{frames} frames");
+        assert_eq!(
+            std::fs::read_dir(work.path()).unwrap().count(),
+            0,
+            "nothing left behind"
+        );
     }
 }

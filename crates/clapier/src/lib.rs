@@ -90,6 +90,9 @@ pub struct Config {
     /// The lines rabbits open home (docs/line.md). Its pairing is
     /// set from `hosted`: first contact at home, claims only hosted.
     pub lines: clapier_line::Config,
+    /// LAME's command, which makes a voice message the rabbit's MP3
+    /// (`messages.rs`); `None`, or a LAME that does not run: no voice.
+    pub lame: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -110,6 +113,7 @@ impl Default for Config {
             ctl_port: 9998,
             mailer: None,
             lines: clapier_line::Config::default(),
+            lame: None,
         }
     }
 }
@@ -146,6 +150,8 @@ pub struct AppState {
     pub line: line::Lines,
     /// Pairs in motion: who was moved by its partner, the last moves.
     pub partners: partners::Partners,
+    /// What makes a voice message the rabbit's MP3, when there is LAME.
+    pub messages: messages::Encoder,
     started: Instant,
     journal: Journal,
 }
@@ -237,6 +243,7 @@ impl AppState {
                 config.state.as_deref(),
             ),
             partners: partners::Partners::default(),
+            messages: messages::Encoder::detect(config.lame).await,
             started: Instant::now(),
             journal: Journal::new(HISTORY),
         }))

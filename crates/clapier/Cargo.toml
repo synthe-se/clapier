@@ -10,7 +10,6 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-audio2mp3-core.workspace = true
 ring.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

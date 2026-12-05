@@ -114,6 +114,7 @@ it, the journal: what the rabbits asked the burrow for, newest first.
 | **Sound** | Every MP3 of the burrow, a volume in percent, and an MP3 dropped from the browser (4 MB at most). |
 | **Firmware** | Drop a `.sim`, have the rabbit check it, flash it. |
 | **Wake a rabbit** | At `/wake`: lapin into a new rabbit from a phone, then your Wi-Fi and this burrow's address, step by step; at the end it is yours. |
+| **Ear pairing** | Two rabbits paired: move one's ears by hand, the other's go to the same place (each counted from its own "up"), with a live hint on both tiles. Two of a household, or one each with a friendly household (`/friends`: a code used once, accept, decline, block). A voice recorded in the browser, or a sound of the library, sent to the partner (the voice needs LAME on the server). See [docs/partners.md](docs/partners.md). |
 | **Let it go** | An owner gives a rabbit up: its name and settings go, it keeps working, and whoever has it at hand can make it theirs. |
 
 **Ears that agree on "up".** No two ears have their encoder's zero at

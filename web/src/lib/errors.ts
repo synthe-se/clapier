@@ -89,7 +89,8 @@ const WORDS: Record<string, () => string> = {
 	message_length: m.error_message_length,
 	message_encoder: m.error_message_encoder,
 	message_keep_failed: m.error_message_keep_failed,
-	message_undecodable: m.error_message_undecodable
+	message_undecodable: m.error_message_undecodable,
+	no_encoder: m.message_no_voice
 };
 
 export function errorText(error: unknown): string {

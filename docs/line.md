@@ -59,7 +59,7 @@ offset  size
 | 2 HELLO | rabbit, first | `garenne <version>`; tagged on a keyed line |
 | 3 ORDER | server | a verb, exactly as the control port takes it (`color 7c5cff`, `play /vl/...`, `status`) |
 | 4 ANSWER | rabbit | the verb's reply, as the control port gives it |
-| 5 EVENT | rabbit | a line of text: `button click`, `button double`, `button long`, `ear 0`, `log <line>` |
+| 5 EVENT | rabbit | a line of text: `button click`, `button double`, `button long`, `ear 0` (a hand starts turning ear 0), `ears A B` (where a hand left the ears, found again: `docs/partners.md`), `log <line>` |
 | 6 PING | either | empty, or the rabbit's pulse line (`garenne 0.16.0 up=12s link=4 mac=... fw=... ip=...`) |
 | 7 PONG | either | empty; answers a PING |
 | 8 BYE | either | 2 bytes: seconds before calling again (0: the caller's own pause), then a reason |
@@ -71,7 +71,8 @@ does not verify ends the line. The version is in the upgrade token
 (`clapier/1`) and in the WELCOME; a new version is a new token.
 
 Every verb of the control port works over the line, through the same
-table (`ctl_exec` in `garenne/ctl.mtl`): `ping`, `color`, `led`, `ears`,
+table (`ctl_exec` in `garenne/ctl.mtl`): `ping`, `color`, `led`, `ears`
+(`ears A B`, either `-` to leave that ear),
 `play`, `stop`, `vol`, `dance`, `chor`, `fw`, `fwcheck`, `server`,
 `reboot`, `conf`, `lapin`, `heap`, plus `status` (the status page's
 lines), `line` (the line's own state) and `unpair`.

@@ -160,8 +160,17 @@ struct Home {
 /// Léa owns Garen and Noisette ("Chez Léa"), Tom owns Pompon ("Chez
 /// Tom"); every rabbit has called once (the fleet knows them).
 async fn home() -> Home {
+    home_with(None).await
+}
+
+/// The same, with a LAME (`None`: none at all).
+async fn home_with(lame: Option<std::path::PathBuf>) -> Home {
     let port = control_port();
-    let b = burrow(|c| c.ctl_port = port.port).await;
+    let b = burrow(|c| {
+        c.ctl_port = port.port;
+        c.lame = lame;
+    })
+    .await;
     tokio::spawn(clapier::line::follow(b.app.clone()));
     let lea = set_up(&b, "Léa").await;
     let tom = invited(&b, &lea, "Tom").await;
@@ -658,10 +667,49 @@ fn voice_wav(seconds: f32) -> Vec<u8> {
     w
 }
 
+/// A stand-in LAME: answers `--version`, keeps the arguments it was
+/// given, writes a few bytes that look like an MP3 frame. What is proven
+/// here is the burrow's side; `messages::tests` checks a real LAME's
+/// output where one is installed.
+fn stand_in_lame(dir: &std::path::Path) -> std::path::PathBuf {
+    let lame = dir.join("lame");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\necho \"$@\" > '{}'\n\
+         for out; do :; done\nprintf '\\377\\373\\060\\304 a frame' > \"$out\"\n",
+        dir.join("args").display()
+    );
+    std::fs::write(&lame, script).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&lame, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    lame
+}
+
+#[tokio::test]
+async fn without_lame_a_partner_gets_library_sounds_only() {
+    let h = home().await;
+    let (b, lea) = (&h.b, &h.lea);
+    let a = lea
+        .call(
+            b,
+            "POST",
+            &format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": NOISETTE }),
+        )
+        .await;
+    assert_eq!(a.status, 204);
+    assert_eq!(lea.get(b, "/api/partners").await.json()["voice"], false);
+    let a = lea
+        .put(b, &format!("/api/rabbits/{GAREN}/message"), &voice_wav(1.0))
+        .await;
+    assert_eq!((a.status, a.code().as_str()), (409, "no_encoder"));
+}
+
 #[tokio::test]
 async fn a_voice_or_a_sound_reaches_the_partner_and_no_one_else() {
-    let h = home().await;
+    let tools = tempfile::tempdir().unwrap();
+    let h = home_with(Some(stand_in_lame(tools.path()))).await;
     let (b, lea, tom) = (&h.b, &h.lea, &h.tom);
+    assert_eq!(lea.get(b, "/api/partners").await.json()["voice"], true);
     // not paired: nobody to send to
     let a = lea
         .put(b, &format!("/api/rabbits/{GAREN}/message"), &voice_wav(1.0))
@@ -686,6 +734,12 @@ async fn a_voice_or_a_sound_reaches_the_partner_and_no_one_else() {
     );
     assert_eq!(a.status, 204, "{}", a.text());
     let play = play.expect("an order");
+    // LAME was asked for the rabbit's MP3: mono, 32 kHz, CBR 48, no tag
+    let args = std::fs::read_to_string(tools.path().join("args")).unwrap();
+    assert!(
+        args.starts_with("--quiet -t -m m --resample 32 --cbr -b 48 "),
+        "{args}"
+    );
     let path = play
         .strip_prefix("play ")
         .expect("a play order")
@@ -694,11 +748,17 @@ async fn a_voice_or_a_sound_reaches_the_partner_and_no_one_else() {
         path.starts_with("/vl/msg/") && path.ends_with(".mp3"),
         "{path}"
     );
-    // Noisette fetches it (at home, her MAC suffices): an MP3, mono, 32 kHz
+    // Noisette fetches it (at home, her MAC suffices): what LAME made
     let got = common::send(b.addr, "GET", &format!("{path}?m={NOISETTE}"), &[], b"").await;
     assert_eq!(got.status, 200);
-    assert_eq!((got.body[0], got.body[1] & 0xFE), (0xFF, 0xFA));
-    assert_eq!(got.body[3] >> 6, 0b11, "mono");
+    assert_eq!(got.body, b"\xff\xfb\x30\xc4 a frame");
+    // LAME's files are gone, only the message stays
+    let inbox = b.overlay().join("rabbits").join(NOISETTE).join("vl/msg");
+    let names: Vec<String> = std::fs::read_dir(&inbox)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
     // Garen, and anyone else, do not find it
     let other = common::send(b.addr, "GET", &format!("{path}?m={GAREN}"), &[], b"").await;
     assert_eq!(other.status, 404);
