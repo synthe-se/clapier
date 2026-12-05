@@ -45,6 +45,7 @@ fun _t_server =
         t_eq "clapier ip untouched" CLAPIER_IP keep;
         t_eq "clapier host is the name" CLAPIER_HOST "r.nabaztag.com";
         t_eq "host header is the name" clapier_host_header "r.nabaztag.com";
+        t_eq "the line at /vl/line" CLAPIER_LINE_PATH "/vl/line";
         t_int "named port adopted" (link_apply_server (_t_conf_sector "Clapier.example.org:8080/vl" "\$40")) 1;
         t_int "clapier port" CLAPIER_PORT 8080;
         t_eq "host header names the port" clapier_host_header "Clapier.example.org:8080";
@@ -52,9 +53,13 @@ fun _t_server =
         t_eq "clapier ip is the sector's" CLAPIER_IP "\$0A\$00\$00\$07";
         t_eq "clapier host is the quad" CLAPIER_HOST "10.0.0.7";
         t_int "clapier port back to 80" CLAPIER_PORT 80;
+        t_int "a claim token adopted" (link_apply_server (_t_conf_sector "clapier.synthe.se/vl/c/abcdefgh234567" "\$40")) 1;
+        t_eq "the line carries the token" CLAPIER_LINE_PATH "/vl/c/abcdefgh234567/line";
+        t_eq "the host without it" CLAPIER_HOST "clapier.synthe.se";
         t_int "a broken quad is refused" (link_apply_server (_t_conf_sector "300.1.2.3/vl" "\$40")) 0;
         t_int "a stray character is refused" (link_apply_server (_t_conf_sector "clap!er/vl" "\$40")) 0;
         set CLAPIER_IP = keep;
+        set CLAPIER_LINE_PATH = "/vl/line";
         set CLAPIER_HOST = nil
     );
     0;;
@@ -92,6 +97,13 @@ fun _t_url =
     t_eq "url path" (url_path "192.168.1.10/vl") "/vl";
     t_eq "url path keeps its slash" (url_path "192.168.1.103:80/vl/") "/vl/";
     t_eq "url no path" (url_path "10.0.0.1") "";
+    t_eq "line path" (url_line_path "192.168.1.10/vl") "/vl/line";
+    t_eq "line path, a slash after" (url_line_path "192.168.1.10/vl/") "/vl/line";
+    t_eq "line path with a token" (url_line_path "clapier.synthe.se/vl/c/abcdefgh234567") "/vl/c/abcdefgh234567/line";
+    t_eq "line path, no path" (url_line_path "10.0.0.1") "/vl/line";
+    t_eq "line path, an empty token" (url_line_path "10.0.0.1/vl/c/") "/vl/line";
+    t_eq "line path, odd characters" (url_line_path "10.0.0.1/vl/c/AB%20x") "/vl/line";
+    t_eq "line path, a deeper path" (url_line_path "10.0.0.1/vl/c/abc/def") "/vl/line";
     let conf_server_field "192.168.1.10/vl" -> f in
     (
         t_int "server field length" (strlen f) CONF_SERVER_LEN;

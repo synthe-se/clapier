@@ -108,6 +108,33 @@ export interface Wake {
 	overlay: boolean;
 	/** A new rabbit gets garenne at its first call. */
 	adoption: boolean;
+	/**
+	 * What a rabbit on lapin 0.2 is given to trust this clapier (docs/line.md): the pin of the
+	 * line's TLS key (64 hex), the port of the line over TLS (null while it is off), and the
+	 * program key that signs its garenne and firmware images (130 hex, 04 ‖ x ‖ y).
+	 */
+	trust: { line_pin: string; line_tls_port: number | null; bytecode_key: string };
+	/**
+	 * A clapier on the internet: a rabbit is claimed by the token its server field carries, and
+	 * by nothing else (docs/accounts.md, "Proof of presence").
+	 */
+	hosted: boolean;
+}
+
+/** A claim token: the secret the rabbit's setup page is given, in its server field. */
+export interface ClaimToken {
+	token: string;
+	/** The server field to type into the rabbit's setup page; null when clapier cannot tell it, or the token does not fit. */
+	field: string | null;
+	expires_s: number;
+}
+
+/** Where a token's rabbit stands (crates/clapier/src/claim_token.rs). */
+export interface ClaimTokenState {
+	state: 'waiting' | 'booted' | 'press' | 'claimed' | 'keyed' | 'taken' | 'expired';
+	/** The rabbit that called with it. */
+	mac: string | null;
+	expires_s: number;
 }
 
 // ── what a rabbit does by itself (crates/clapier/src/services) ──
@@ -193,6 +220,8 @@ export interface Clapier {
 	setup_code: boolean;
 	/** The first account may be made from where this page is. */
 	setup_here: boolean;
+	/** What this clapier offers beyond every clapier's gestures (`sleep`, `weather`, `voice`, `pairing`); absent from an older one. */
+	features?: string[];
 }
 
 export interface PasskeyInfo {
@@ -273,7 +302,7 @@ export const wire = {
 	gone: (() => {}) as (code: string) => void
 };
 
-async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 	let res: Response;
 	const headers = new Headers(init.headers);
 	if (init.method && init.method !== 'GET' && wire.csrf) headers.set('x-clapier-csrf', wire.csrf);
@@ -292,7 +321,7 @@ async function call<T>(path: string, init: RequestInit = {}): Promise<T> {
 	return res.json();
 }
 
-const send = <T>(method: string, path: string, body: unknown = {}) =>
+export const send = <T>(method: string, path: string, body: unknown = {}) =>
 	call<T>(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 const post = <T>(path: string, body: unknown = {}) => send<T>('POST', path, body);
 const q = (household: string) => `household=${encodeURIComponent(household)}`;
@@ -385,5 +414,8 @@ export const api = {
 	// ── claiming ──
 	claim: (mac: string, proof: 'colours' | 'button', household?: string) => post<ClaimStart>('claim', { mac, proof, household }),
 	answer: (mac: string, colours: [number, number, number]) => post<{ round: number | null; claimed: boolean }>('claim/answer', { mac, colours }),
-	cancelClaim: (mac: string) => send<void>('DELETE', `claim/${mac}`)
+	cancelClaim: (mac: string) => send<void>('DELETE', `claim/${mac}`),
+	/** A claim token, for the rabbit the person sets up next (its setup page's server field carries it). */
+	claimToken: (household?: string) => post<ClaimToken>('claim/token', { household }),
+	claimTokenState: (token: string) => post<ClaimTokenState>('claim/token/state', { token })
 };

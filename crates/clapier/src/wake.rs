@@ -31,32 +31,49 @@ pub fn newest_lapin(overlay: &Path) -> Option<(Lapin, Vec<u8>)> {
 }
 
 /// The same, among the images of several folders (the tribe's, and the
-/// households' of the person asking).
+/// households' of the person asking). One image is read at a time and
+/// only the best so far kept: two in memory at most, however many the
+/// folders hold (a household keeps up to 50 MB of them).
 pub fn newest_lapin_in(dirs: &[PathBuf]) -> Option<(Lapin, Vec<u8>)> {
-    let mut found: Vec<(Lapin, Vec<u8>)> = dirs
+    let key = |l: &Lapin| l.version.as_deref().map(firmware::version_key);
+    let mut best: Option<(Lapin, Vec<u8>)> = None;
+    for entry in dirs
         .iter()
         .filter_map(|d| std::fs::read_dir(d).ok())
         .flatten()
         .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            firmware::listed_name(&name)?;
-            let bin = std::fs::read(entry.path()).ok()?;
-            (firmware::check(&bin).is_ok() && firmware::is_lapin(&bin)).then(|| {
-                let lapin = Lapin {
-                    version: firmware::lapin_version(&bin),
-                    bytes: bin.len(),
-                    name,
-                };
-                (lapin, bin)
-            })
-        })
-        .collect();
-    found.sort_by(|(a, _), (b, _)| {
-        let key = |l: &Lapin| l.version.as_deref().map(firmware::version_key);
-        key(b).cmp(&key(a)).then_with(|| a.name.cmp(&b.name))
-    });
-    found.into_iter().next()
+    {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if firmware::listed_name(&name).is_none()
+            || entry
+                .metadata()
+                .map_or(true, |m| m.len() > firmware::MAX as u64)
+        {
+            continue;
+        }
+        let Ok(bin) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        if firmware::check(&bin).is_err() || !firmware::is_lapin(&bin) {
+            continue;
+        }
+        let lapin = Lapin {
+            version: firmware::lapin_version(&bin),
+            bytes: bin.len(),
+            name,
+        };
+        // the newest version (an unnamed build last), then the first name
+        let wins = best.as_ref().is_none_or(|(b, _)| {
+            key(&lapin)
+                .cmp(&key(b))
+                .then_with(|| b.name.cmp(&lapin.name))
+                .is_gt()
+        });
+        if wins {
+            best = Some((lapin, bin));
+        }
+    }
+    best
 }
 
 /// Brings a lapin `.sim` (or raw image) given at start into the

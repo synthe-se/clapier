@@ -81,7 +81,11 @@ name from its geocoding API (GeoNames data, CC BY 4.0). Read on
   (about a kilometre): the rabbits of a town cost one request per 15
   minutes (the model's current conditions move every 15 minutes). A
   failure is retried after 5 minutes, the last good answer kept 3 hours,
-  the failure shown in the section; nothing stops the server.
+  the failure shown in the section; nothing stops the server. It keeps
+  4096 places at most (about 400 KiB), the one asked about longest ago
+  going first: more towns than a clapier's rabbits live in, and whoever
+  tries places by the thousand only costs a fetch again. Tested:
+  `the_cache_keeps_the_places_asked_about_last`.
 - `--weather-url off` turns the weather off; `--weather-url`,
   `--geocoding-url` point at a self-hosted Open-Meteo.
 

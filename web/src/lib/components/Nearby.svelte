@@ -10,8 +10,10 @@
 
 	interface Props {
 		rabbits: Nearby[];
+		/** Shown before the person's own rabbits (they have none yet): its gesture is the page's. */
+		first?: boolean;
 	}
-	let { rabbits }: Props = $props();
+	let { rabbits, first = false }: Props = $props();
 	let open = $state<string | null>(null);
 </script>
 
@@ -30,7 +32,7 @@
 						<span class="hint">{r.pulse_s !== null ? m.nearby_heard({ ago: ago(r.pulse_s) }) : r.boot_s !== null ? m.rabbit_booted({ ago: ago(r.boot_s) }) : m.rabbit_heard()}</span>
 					</div>
 					{#if open !== r.mac}
-						<button class="btn" onclick={() => (open = r.mac)} aria-expanded="false">{m.nearby_mine()}</button>
+						<button class="btn" class:primary={first} onclick={() => (open = r.mac)} aria-expanded="false">{m.nearby_mine()}</button>
 					{/if}
 				</div>
 				{#if open === r.mac}

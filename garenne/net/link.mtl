@@ -164,6 +164,7 @@ fun link_apply_server conf =
     (
         set CLAPIER_HOST = host;
         set CLAPIER_PORT = port;
+        set CLAPIER_LINE_PATH = url_line_path url;
         let url_ip url -> sip in
         if sip != nil then (set CLAPIER_IP = sip; 0) else 0;
         1

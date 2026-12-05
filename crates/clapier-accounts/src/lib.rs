@@ -332,3 +332,34 @@ pub fn vet_household_name(raw: &str) -> Result<String, Refusal> {
     }
     Ok(name.to_string())
 }
+
+/// A new household's name until its owner gives it one, in their language: « La maisonnée de
+/// Léa », "Léa’s household" (an invitation then reads "Léa invites you to join Léa’s
+/// household", not "… to join Léa"). A login too long for it is the name by itself.
+pub fn default_household_name(login: &str, locale: &str) -> String {
+    let login = login.trim();
+    let named = if locale.starts_with("fr") {
+        format!("La maisonnée de {login}")
+    } else {
+        format!("{login}’s household")
+    };
+    if named.chars().count() <= 48 {
+        named
+    } else {
+        login.chars().take(48).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_household_name;
+
+    #[test]
+    fn a_household_is_named_after_its_owner_in_their_language() {
+        assert_eq!(default_household_name("Léa", "fr"), "La maisonnée de Léa");
+        assert_eq!(default_household_name("Léa", "en"), "Léa’s household");
+        let long = "x".repeat(60);
+        assert_eq!(default_household_name(&long, "en").chars().count(), 48);
+        assert!(super::vet_household_name(&default_household_name(&long, "fr")).is_ok());
+    }
+}

@@ -334,13 +334,27 @@ async fn pragma(pool: &sqlx::SqlitePool, sql: &'static str) -> i64 {
 
 #[tokio::test]
 async fn from_an_empty_file_and_from_each_earlier_version() {
+    // every migration in the folder, built in, in order: their numbers
+    // are handed out ahead, across branches, so the list is read, not
+    // written here
     let versions: Vec<i64> = MIGRATOR.iter().map(|m| m.version).collect();
-    // 5 is another branch's (natives): numbers are given out, not taken in turn
-    assert_eq!(
-        versions,
-        [1, 2, 3, 4, 6],
-        "a new migration gets its test here"
+    let mut files: Vec<i64> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.ends_with(".sql")
+                .then(|| name.split('_').next()?.parse().ok())
+                .flatten()
+        })
+        .collect();
+    files.sort_unstable();
+    assert_eq!(versions, files, "every migration of the folder, built in");
+    assert!(
+        versions.windows(2).all(|w| w[0] < w[1]),
+        "in order, once each"
     );
+    assert_eq!(versions[..4], [1, 2, 3, 4], "the released steps stay");
+    let last = *versions.last().unwrap();
     // from nothing at all
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).await.unwrap();
@@ -351,7 +365,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.commit().await.unwrap();
     }
     let h = store.health().await.unwrap();
-    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (6, 2, 1));
+    assert_eq!((h.schema, h.auto_vacuum, h.secure_delete), (last, 2, 1));
     store.close().await;
     #[cfg(unix)]
     {
@@ -362,7 +376,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
     }
     // from each earlier step, as databases of before were made: without
     // incremental auto_vacuum, with a row to keep
-    for at in 1..=4 {
+    for &at in &versions[..versions.len() - 1] {
         let dir = tempfile::tempdir().unwrap();
         let pool = raw(&dir.path().join("clapier.db")).await;
         MIGRATOR.run_to(at, &pool).await.unwrap();
@@ -390,7 +404,7 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
         d.audit(&Entry::new("after")).await.unwrap();
         d.commit().await.unwrap();
         let h = store.health().await.unwrap();
-        assert_eq!((h.schema, h.auto_vacuum), (6, 2), "from step {at}");
+        assert_eq!((h.schema, h.auto_vacuum), (last, 2), "from step {at}");
         assert!(
             store.maintain().await.is_ok(),
             "the maintenance table is there"
@@ -401,6 +415,9 @@ async fn from_an_empty_file_and_from_each_earlier_version() {
             "the services' table is there"
         );
         drop(d);
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("k").await, Ok(1), "the signing tables are there");
+        d.commit().await.unwrap();
         store.close().await;
     }
 }
@@ -426,7 +443,53 @@ async fn the_vacuum_step_survives_an_interruption() {
     pool.close().await;
     let store = Store::open(dir.path()).await.unwrap();
     let h = store.health().await.unwrap();
-    assert_eq!((h.schema, h.auto_vacuum), (6, 2));
+    let last = MIGRATOR.iter().map(|m| m.version).max().unwrap();
+    assert_eq!((h.schema, h.auto_vacuum), (last, 2));
+}
+
+#[tokio::test]
+async fn the_signing_sequence_rises_and_the_set_is_replaced_whole() {
+    for (store, _dir) in both().await {
+        let mut d = store.write().await.unwrap();
+        assert_eq!(d.next_seq("key a").await, Ok(1));
+        assert_eq!(d.next_seq("key a").await, Ok(2));
+        assert_eq!(d.next_seq("key b").await, Ok(1), "one sequence per key");
+        assert_eq!(d.signature_of("key a", "LPRG", "body").await, Ok(None));
+        let set = vec![
+            ("LPRG".to_string(), "body".to_string(), vec![7; 64]),
+            ("LFWR".to_string(), "image".to_string(), vec![8; 64]),
+        ];
+        d.replace_signed("key a", 2, &set).await.unwrap();
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body").await,
+            Ok(Some((2, vec![7; 64])))
+        );
+        assert_eq!(
+            d.signature_of("key a", "LFWR", "body").await,
+            Ok(None),
+            "a program's is not an image's"
+        );
+        assert_eq!(
+            d.signed_set("key a").await.unwrap(),
+            [
+                ("LFWR".to_string(), "image".to_string()),
+                ("LPRG".to_string(), "body".to_string())
+            ]
+        );
+        // a new set, at a new seq: what left it is gone
+        d.replace_signed("key a", 3, &set[..1]).await.unwrap();
+        assert_eq!(d.signature_of("key a", "LFWR", "image").await, Ok(None));
+        assert_eq!(
+            d.signature_of("key a", "LPRG", "body")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            3
+        );
+        assert!(d.signed_set("key b").await.unwrap().is_empty());
+        d.commit().await.unwrap();
+    }
 }
 
 /// Many accounts, each with something to weigh, then all deleted.

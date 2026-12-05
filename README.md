@@ -115,6 +115,7 @@ it, the journal: what the rabbits asked the burrow for, newest first.
 | **Firmware** | Drop a `.sim`, have the rabbit check it, flash it. |
 | **Wake a rabbit** | At `/wake`: lapin into a new rabbit from a phone, then your Wi-Fi and this burrow's address, step by step; at the end it is yours. |
 | **What it does by itself** | It sleeps at night (each weekday its hours: lights off, ears down, silent), shows the weather on its belly (sun, clouds, fog, rain, snow, storm), says the hour, says what you type. Put to sleep or woken by hand, each service tried on the spot. |
+| **Ear pairing** | Two rabbits paired: move one's ears by hand, the other's go to the same place (each counted from its own "up"), with a live hint on both tiles. Two of a household, or one each with a friendly household (`/friends`: a code used once, accept, decline, block). A voice recorded in the browser, or a sound of the library, sent to the partner (the voice needs LAME on the server). See [docs/partners.md](docs/partners.md). |
 | **Let it go** | An owner gives a rabbit up: its name and settings go, it keeps working, and whoever has it at hand can make it theirs. |
 
 **Ears that agree on "up".** No two ears have their encoder's zero at
@@ -306,9 +307,11 @@ overlay/state/clapier.db      accounts, households, sessions, the audit trail (S
 
 A rabbit's own file wins over its household's, which wins over the
 tribe's, which wins over the base tree (`--root`, the original Violet tree if you serve one). The web
-app answers at `/`, `/wake`, `/account`, `/household` and the pages a link
-opens (`/join`, `/verify`, `/recover`), its JSON under `/api`, its files under
-`/assets`; `/health` answers `ok`.
+app answers at `/`, `/wake`, `/account`, `/household`, the door (`/signin`,
+`/register`) and the pages a link opens (`/join`, `/verify`, `/recover`), its
+JSON under `/api`, its files under `/assets`; `/health` answers `ok`. Signed
+out on a hosted clapier, `/` is the landing (what clapier is), also at
+`/about` for anyone: the only pages search engines are let to keep.
 
 ## Accounts, and a clapier for many households
 

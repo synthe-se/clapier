@@ -122,6 +122,10 @@ fun _ctl_bench =
             "ms hmac40x10=" :: (itoa (t2 - t1)) :: "ms heap=" :: (itoa gc) :: "%" :: nil
     );;
 
+// One ear of `ears A B`: "-" leaves it where it is (a paired rabbit's
+// report may not know one of its ears).
+fun _ctl_ear n a = if !strcmp a "-" then 0 else ears_goto n (atoi a);;
+
 // Every verb, whichever door it came through: the reply as text.
 fun ctl_exec cmd =
     if !strcmp cmd "ping" then
@@ -175,14 +179,14 @@ fun ctl_exec cmd =
     )
     else if ((strlen cmd) > 5) && (!vstrcmp cmd 0 "ears " 0 5) then
     (
-        // ears A B: both ears to absolute positions 0..16.
+        // ears A B: both ears to absolute positions 0..16 ("-": unmoved).
         let strsub cmd 5 ((strlen cmd) - 5) -> args in
         let strfind args 0 " " 0 nil -> sp in
         if (sp == nil) || (sp <= 0) then "err ears A B"
         else
         (
-            ears_goto 0 (atoi (strsub args 0 sp));
-            ears_goto 1 (atoi (strsub args (sp + 1) ((strlen args) - sp - 1)));
+            _ctl_ear 0 (strsub args 0 sp);
+            _ctl_ear 1 (strsub args (sp + 1) ((strlen args) - sp - 1));
             "ok ears moving"
         )
     )

@@ -9,6 +9,7 @@
 	import { live } from '#lib/live.svelte.ts';
 	import { route, type Page } from '#lib/route.svelte.ts';
 	import { who } from '#lib/session.svelte.ts';
+	import { landing, onLanding } from '#lib/landing.svelte.ts';
 	import { api } from '#lib/api.ts';
 	import Brand from './Brand.svelte';
 	import Icon from './Icon.svelte';
@@ -35,6 +36,9 @@
 	<div class="page bar">
 		<Brand />
 		<div class="grow"></div>
+		{#if onLanding() && !signedIn && !landing.heroInView}
+			<a class="btn signin" href="/signin" onclick={(e) => route.follow(e, 'signin')}>{m.door_signin_go()}</a>
+		{/if}
 		{#if signedIn && route.page !== 'wake'}
 			<a class="btn wake" href="/wake" aria-label={m.wake_title()} onclick={(e) => route.follow(e, 'wake')}>
 				<Icon name="rabbit" /><span class="wide" aria-hidden="true">{m.wake_title()}</span>
@@ -56,6 +60,7 @@
 						<h2 id="menu-title" class="settings-title">{who.account.login}</h2>
 						<nav class="menu-links" aria-label={m.menu_links()}>
 							<a class="btn ghost" href="/household" onclick={(e) => to(e, 'household')}><Icon name="users" />{m.household_title()}</a>
+							<a class="btn ghost" href="/friends" onclick={(e) => to(e, 'friends')}><Icon name="heart" />{m.friends_title()}</a>
 							<a class="btn ghost" href="/account" onclick={(e) => to(e, 'account')}><Icon name="user" />{m.account_title()}</a>
 							<button class="btn ghost" onclick={() => ((menu = false), who.signOut())}><Icon name="log-out" />{m.sign_out()}</button>
 						</nav>
@@ -96,7 +101,7 @@
 	.top { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--line); background: var(--ground); }
 	.bar { display: flex; align-items: center; gap: var(--s-3); min-height: var(--header-h); }
 	.grow { flex: 1; }
-	.wake { min-height: var(--control-h); }
+	.wake, .signin { min-height: var(--control-h); }
 	@media (max-width: 479px) { .wake .wide { display: none; } }
 	.pulse { display: inline-flex; align-items: center; gap: var(--s-2); font: var(--t-meta); color: var(--ink-muted); white-space: nowrap; }
 	.pulse.lost { color: var(--warn-text); }

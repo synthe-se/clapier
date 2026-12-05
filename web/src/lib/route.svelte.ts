@@ -1,14 +1,19 @@
 // The app's pages, each at its own address (served by clapier as the same shell, so any can be
-// linked to and reloaded): the burrow at /, "Wake a rabbit" at /wake, the person's account
-// and household, and the doors a link opens (an invitation, an address to confirm, a way
+// linked to and reloaded): the burrow at / (signed out on a hosted clapier, what clapier is:
+// the landing, also at /about), the door at /signin and /register, "Wake a rabbit" at /wake,
+// the person's account and household, and the doors a link opens (an invitation, an address to confirm, a way
 // back in). A link's secret rides in the address's fragment: the browser never sends it to
 // any server, nor in a Referer. Links stay real links; a plain click moves without reloading.
 
 export const PAGES = {
 	burrow: '/',
+	about: '/about',
+	signin: '/signin',
+	register: '/register',
 	wake: '/wake',
 	account: '/account',
 	household: '/household',
+	friends: '/friends',
 	join: '/join',
 	verify: '/verify',
 	recover: '/recover'
@@ -39,6 +44,13 @@ class Route {
 		scrollTo(0, 0);
 		// a new page: the reader starts at its top (WCAG 2.4.3)
 		queueMicrotask(() => document.getElementById('main')?.focus());
+	}
+
+	/** Somewhere else, in place of this address (the door, once the person is in). */
+	replace(page: Page) {
+		if (page === this.page) return;
+		history.replaceState(null, '', PAGES[page]);
+		this.page = page;
 	}
 
 	/** A link's click: moved here unless the person asked for a new tab or window. */

@@ -44,6 +44,27 @@ pub fn index() -> Asset {
     asset("index.html").expect("the build always embeds an index.html")
 }
 
+/// The shell as this clapier serves it. A link shared from it is shown
+/// with its picture and address, which Open Graph wants whole (scheme and
+/// host): with an `origin` (`--public-origin`) they are made absolute;
+/// without one they stay relative to wherever the page was opened.
+pub fn shell(origin: Option<&str>) -> Vec<u8> {
+    let page = String::from_utf8_lossy(index().bytes);
+    let Some(origin) = origin else {
+        return page.into_owned().into_bytes();
+    };
+    let origin = escape(origin.trim_end_matches('/'));
+    ["og:image", "og:url"]
+        .iter()
+        .fold(page.into_owned(), |page, tag| {
+            page.replace(
+                &format!("property=\"{tag}\" content=\"/"),
+                &format!("property=\"{tag}\" content=\"{origin}/"),
+            )
+        })
+        .into_bytes()
+}
+
 fn mime(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, ext)| ext) {
         Some("html") => "text/html; charset=utf-8",
@@ -104,6 +125,29 @@ mod tests {
         assert_eq!(index.mime, "text/html; charset=utf-8");
         assert!(!index.immutable);
         assert!(asset("../Cargo.toml").is_none());
+    }
+
+    #[test]
+    fn the_shell_names_its_picture_whole_where_it_knows_its_origin() {
+        let relative = String::from_utf8(shell(None)).expect("utf-8");
+        let whole = String::from_utf8(shell(Some("https://clapier.example/"))).expect("utf-8");
+        if relative.contains("property=\"og:image\" content=\"/") {
+            assert!(
+                whole.contains("property=\"og:image\" content=\"https://clapier.example/"),
+                "{whole}"
+            );
+            assert!(
+                whole.contains("property=\"og:url\" content=\"https://clapier.example/\""),
+                "{whole}"
+            );
+            assert!(!whole.contains("content=\"/"), "{whole}");
+        } else {
+            // a stand-in shell (no web build): nothing to rewrite
+            assert_eq!(relative, whole);
+        }
+        // an origin is text in an attribute, never markup
+        let odd = String::from_utf8(shell(Some("https://x\"><script>"))).expect("utf-8");
+        assert!(!odd.contains("x\"><script>"));
     }
 
     #[test]

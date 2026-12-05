@@ -1,0 +1,38 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT household, mac FROM offers WHERE relation = ?1 ORDER BY household",
+  "describe": {
+    "columns": [
+      {
+        "name": "household",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "offers",
+            "name": "household"
+          }
+        }
+      },
+      {
+        "name": "mac",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "offers",
+            "name": "mac"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 1
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "628d05ea88cf950b53b9cfd5645a766e1da3539822b05a9c3d8f91b825c4beee"
+}

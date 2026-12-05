@@ -1,0 +1,86 @@
+{
+  "db_name": "SQLite",
+  "query": "SELECT id AS \"id!\", proposer, accepter, created, expires, accepted FROM relations\n               WHERE (accepter IS NOT NULL AND (proposer = ?1 OR accepter = ?1))\n                  OR (accepter IS NULL AND proposer = ?1 AND expires > ?2)\n               ORDER BY created, id",
+  "describe": {
+    "columns": [
+      {
+        "name": "id!",
+        "ordinal": 0,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "relations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "name": "proposer",
+        "ordinal": 1,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "relations",
+            "name": "proposer"
+          }
+        }
+      },
+      {
+        "name": "accepter",
+        "ordinal": 2,
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "relations",
+            "name": "accepter"
+          }
+        }
+      },
+      {
+        "name": "created",
+        "ordinal": 3,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "relations",
+            "name": "created"
+          }
+        }
+      },
+      {
+        "name": "expires",
+        "ordinal": 4,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "relations",
+            "name": "expires"
+          }
+        }
+      },
+      {
+        "name": "accepted",
+        "ordinal": 5,
+        "type_info": "Integer",
+        "origin": {
+          "Table": {
+            "table": "relations",
+            "name": "accepted"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "0638df2567578042e6109920ef0b64bda3ca0dbfdf1240d6f93f68b460570a07"
+}

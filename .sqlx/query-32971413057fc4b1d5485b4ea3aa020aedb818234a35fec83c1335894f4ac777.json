@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM blocks WHERE household = ?1 AND blocked = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "32971413057fc4b1d5485b4ea3aa020aedb818234a35fec83c1335894f4ac777"
+}

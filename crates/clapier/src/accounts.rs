@@ -26,7 +26,10 @@ use axum::{
 use clapier_accounts::store::{Db, Fail};
 use clapier_accounts::{
     Id, PasskeyEntry, Purpose, RECOVERY_SESSION, Role, SESSION_MAX, SessionKind, Token,
-    audit::Entry, limits::Rule, secret, vet_email, vet_login, vet_password,
+    audit::Entry,
+    default_household_name,
+    limits::{Rule, by_address},
+    secret, vet_email, vet_login, vet_password,
 };
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::{PublicKeyCredential, RegisterPublicKeyCredential};
@@ -87,6 +90,9 @@ pub struct ClapierView {
     setup_code: bool,
     /// The first account may be made from where this page is.
     setup_here: bool,
+    /// What this clapier offers beyond the gestures every clapier has
+    /// (`AppState::features`): the landing says the others are coming.
+    features: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -167,6 +173,7 @@ fn clapier_view(app: &AppState, ip: IpAddr) -> ClapierView {
         email_required: app.email_required,
         setup_code: app.setup_code.is_some(),
         setup_here: app.setup_code.is_some() || access::is_local(ip),
+        features: app.features(),
     }
 }
 
@@ -419,12 +426,13 @@ async fn new_account(
         d.set_email(&id, Some(address)).await?;
     }
     let login = vet_login(n.login)?;
+    let own = default_household_name(&login, n.locale);
     match n.invitation {
         Some(token) => {
-            d.accept(token, &id, &login).await?;
+            d.accept(token, &id, &own).await?;
         }
         None => {
-            let household = d.create_household(&login, &id).await?;
+            let household = d.create_household(&own, &id).await?;
             for mac in n.first.unwrap_or_default() {
                 d.claim(mac, &household, None).await?;
             }
@@ -500,7 +508,7 @@ async fn may_register(
     email: Option<&str>,
 ) -> Result<Option<String>, ApiError> {
     app.limits
-        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+        .take(&by_address("register", visitor.ip), REGISTER_IP)
         .map_err(too_many)?;
     match invitation {
         Some(token) => {
@@ -620,7 +628,7 @@ async fn api_setup(
         return Err(ApiError::new(StatusCode::FORBIDDEN, "passwords_off"));
     }
     app.limits
-        .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+        .take(&by_address("register", visitor.ip), REGISTER_IP)
         .map_err(too_many)?;
     may_set_up(&app, visitor.ip, req.code.as_deref()).await?;
     let login = vet_login(&req.login)?;
@@ -724,7 +732,7 @@ async fn api_sign_in(
     }
     let by_login = format!("signin-login:{}", req.login.trim().to_lowercase());
     app.limits
-        .take(&format!("signin-ip:{}", visitor.ip), SIGNIN_IP)
+        .take(&by_address("signin-ip", visitor.ip), SIGNIN_IP)
         .map_err(too_many)?;
     app.limits
         .check(&by_login, SIGNIN_LOGIN)
@@ -775,35 +783,63 @@ async fn api_sign_in_code(
 ) -> Result<Response, ApiError> {
     let by_login = format!("signin-login:{}", req.login.trim().to_lowercase());
     app.limits
-        .take(&format!("signin-ip:{}", visitor.ip), SIGNIN_IP)
+        .take(&by_address("signin-ip", visitor.ip), SIGNIN_IP)
         .map_err(too_many)?;
     app.limits
         .check(&by_login, SIGNIN_LOGIN)
         .map_err(too_many)?;
-    let mut d = app.store.write().await?;
-    let id = d.by_login(&req.login).await?.map(|a| a.id);
-    let taken = match &id {
-        Some(id) => d.take_recovery_code(id, &req.code).await?,
-        None => false,
+    // a look first: a login nobody has, or a code that is not one, is
+    // refused without taking the write lock
+    let (id, right) = {
+        let mut d = app.store.read().await?;
+        match d.by_login(&req.login).await?.map(|a| a.id) {
+            Some(id) => {
+                let right = d.has_recovery_code(&id, &req.code).await?;
+                (Some(id), right)
+            }
+            None => (None, false),
+        }
     };
-    let opened = match (&id, taken) {
-        (Some(id), true) => Some(
-            d.open_session(
-                id,
-                SessionKind::Recovery,
-                Some(visitor.ip.to_string()),
-                visitor.agent.clone(),
-            )
-            .await?
-            .0,
-        ),
+    // then the code taken and the session opened in one change, the code
+    // taken there for good (of two tries of one code, one wins)
+    let opened = match (&id, right) {
+        (Some(id), true) => {
+            let mut d = app.store.write().await?;
+            let opened = if d.take_recovery_code(id, &req.code).await? {
+                Some(
+                    d.open_session(
+                        id,
+                        SessionKind::Recovery,
+                        Some(visitor.ip.to_string()),
+                        visitor.agent.clone(),
+                    )
+                    .await?
+                    .0,
+                )
+            } else {
+                None
+            };
+            d.commit().await?;
+            opened
+        }
         _ => None,
     };
-    d.commit().await?;
-    let (Some(id), Some(token)) = (id, opened) else {
+    let (Some(id), Some(token)) = (id.clone(), opened) else {
         app.limits.hit(&by_login);
-        app.audit(Entry::new("recovery.code_failed").ip(visitor.ip))
-            .await;
+        // a try on an account is kept, naming it, once answered (its time
+        // says nothing of the login); a login nobody has names no one, and
+        // is not worth a write
+        if let Some(id) = id {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.audit(
+                    Entry::new("recovery.code_failed")
+                        .account(&id)
+                        .ip(visitor.ip),
+                )
+                .await;
+            });
+        }
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "code_wrong"));
     };
     app.limits.clear(&by_login);
@@ -820,10 +856,12 @@ async fn api_sign_in_code(
 async fn api_sign_out(State(app): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(token) = access::session_token(&app, &headers) {
         let closed = async {
+            // a look first: a cookie that opens nothing takes no write lock
+            let Some(s) = app.store.read().await?.session(&token).await? else {
+                return Ok(());
+            };
             let mut d = app.store.write().await?;
-            if let Some(s) = d.session(&token).await? {
-                d.close_session(&s.id).await?;
-            }
+            d.close_session(&s.id).await?;
             d.commit().await
         }
         .await;
@@ -1034,8 +1072,12 @@ async fn api_verify(
     Json(req): Json<TokenRequest>,
 ) -> Result<StatusCode, ApiError> {
     app.limits
-        .take(&format!("verify:{}", visitor.ip), RECOVER_IP)
+        .take(&by_address("verify", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
+    // a link nobody was sent is refused without taking the write lock
+    if !app.store.read().await?.token_known(&req.token).await? {
+        return Err("link_unknown".into());
+    }
     let mut d = app.store.write().await?;
     let t = d.take_token(&req.token).await?;
     // the link is spent whatever comes next
@@ -1076,7 +1118,7 @@ async fn api_recover(
         return Err(ApiError::new(StatusCode::CONFLICT, "no_mail"));
     }
     app.limits
-        .take(&format!("recover-ip:{}", visitor.ip), RECOVER_IP)
+        .take(&by_address("recover-ip", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
     let address = req.address.trim().to_lowercase();
     if app
@@ -1087,35 +1129,40 @@ async fn api_recover(
         return Ok(StatusCode::ACCEPTED);
     }
     let origin = app.public_origin.clone().unwrap_or_default();
-    let found = async {
-        let mut d = app.store.write().await?;
-        let Some(a) = d.by_email(&address).await? else {
-            return Ok::<_, Fail>(None);
-        };
-        let token = d.issue_token(&a.id, Purpose::Recover).await?;
-        d.commit().await?;
-        Ok(Some((a, token)))
-    }
-    .await;
-    if let Ok(Some((a, token))) = found {
-        app.audit(
-            Entry::new("recovery.link_sent")
-                .account(&a.id)
-                .ip(visitor.ip),
-        )
+    // answered before the work: neither the answer nor the time it takes
+    // says whether an account has this address
+    tokio::spawn(async move {
+        let found = async {
+            // a look first: an address nobody gave takes no write lock
+            let Some(a) = app.store.read().await?.by_email(&address).await? else {
+                return Ok::<_, Fail>(None);
+            };
+            let mut d = app.store.write().await?;
+            let token = d.issue_token(&a.id, Purpose::Recover).await?;
+            d.commit().await?;
+            Ok(Some((a, token)))
+        }
         .await;
-        let to = a
-            .email
-            .as_ref()
-            .map(|e| e.address.clone())
-            .unwrap_or_default();
-        app.send_mail(mail::words::recover(
-            &a.locale,
-            &to,
-            &a.login,
-            &format!("{origin}/recover#{token}"),
-        ));
-    }
+        if let Ok(Some((a, token))) = found {
+            app.audit(
+                Entry::new("recovery.link_sent")
+                    .account(&a.id)
+                    .ip(visitor.ip),
+            )
+            .await;
+            let to = a
+                .email
+                .as_ref()
+                .map(|e| e.address.clone())
+                .unwrap_or_default();
+            app.send_mail(mail::words::recover(
+                &a.locale,
+                &to,
+                &a.login,
+                &format!("{origin}/recover#{token}"),
+            ));
+        }
+    });
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1125,8 +1172,12 @@ async fn api_recover_open(
     Json(req): Json<TokenRequest>,
 ) -> Result<Response, ApiError> {
     app.limits
-        .take(&format!("recover-ip:{}", visitor.ip), RECOVER_IP)
+        .take(&by_address("recover-ip", visitor.ip), RECOVER_IP)
         .map_err(too_many)?;
+    // a link nobody was sent is refused without taking the write lock
+    if !app.store.read().await?.token_known(&req.token).await? {
+        return Err("link_unknown".into());
+    }
     let mut d = app.store.write().await?;
     let t = d.take_token(&req.token).await?;
     let token = match &t {
@@ -1201,7 +1252,7 @@ async fn api_register_start(
     let why = match req.why.as_str() {
         "setup" => {
             app.limits
-                .take(&format!("register:{}", visitor.ip), REGISTER_IP)
+                .take(&by_address("register", visitor.ip), REGISTER_IP)
                 .map_err(too_many)?;
             may_set_up(&app, visitor.ip, req.code.as_deref()).await?;
             Why::Setup {
@@ -1426,7 +1477,7 @@ async fn api_sign_in_start(
 ) -> Result<Json<Ceremony<webauthn_rs::prelude::RequestChallengeResponse>>, ApiError> {
     let pk = passkeys(&app)?;
     app.limits
-        .take(&format!("signin-ip:{}", visitor.ip), SIGNIN_IP)
+        .take(&by_address("signin-ip", visitor.ip), SIGNIN_IP)
         .map_err(too_many)?;
     let (ceremony, options) = pk
         .start_sign_in()
@@ -1469,8 +1520,13 @@ async fn api_sign_in_finish(
         found.as_ref().map(|(_, e)| e.key.clone()),
     );
     let (Ok(Finished::SignedIn { result, .. }), Some((id, mut entry))) = (&finished, found) else {
-        app.audit(Entry::new("signin.failed").ip(visitor.ip)).await;
         let code = finished.err().unwrap_or("passkey_unknown");
+        // a ceremony was spent: a try worth a line; an answer to none is
+        // nobody's try, and not worth a write (ceremonies are begun within
+        // the sign-in limit, answers are not)
+        if code != "ceremony_unknown" {
+            app.audit(Entry::new("signin.failed").ip(visitor.ip)).await;
+        }
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, code));
     };
     // the counter and backup flags as the authenticator now says

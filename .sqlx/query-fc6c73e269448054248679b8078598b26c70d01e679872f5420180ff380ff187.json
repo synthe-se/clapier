@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "DELETE FROM offers WHERE relation = ?1 AND household = ?2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 2
+    },
+    "nullable": []
+  },
+  "hash": "fc6c73e269448054248679b8078598b26c70d01e679872f5420180ff380ff187"
+}

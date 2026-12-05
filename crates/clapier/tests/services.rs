@@ -536,3 +536,15 @@ fn mp3_frames(mp3: &[u8]) -> usize {
     }
     n
 }
+
+/// With its Piper, a voice and LAME, a clapier says so to the landing,
+/// which then shows the voice as there, not as coming.
+#[tokio::test]
+async fn a_clapier_with_a_voice_says_so() {
+    let h = home().await;
+    let s = common::send(h.b.addr, "GET", "/api/session", &[], b"").await;
+    assert_eq!(
+        s.json()["clapier"]["features"],
+        serde_json::json!(["sleep", "weather", "voice", "pairing"])
+    );
+}

@@ -3,8 +3,27 @@
 //! which only ever gives an attacker back what one window allowed.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// The key of a limit per address: `kind:` and the address, an IPv6 one
+/// cut to its /64. A /64 is one home's network, and the smallest an
+/// IPv6 host is given: it may use any of its 2^64 addresses, so counting
+/// each alone would give it as many budgets. A provider that delegates a
+/// /56 or a /48 still gives a home 256 or 65 536 of them; that is what
+/// the limits in all (registrations an hour, lines) are for. Grouping
+/// wider would put unrelated people in one budget where a provider puts
+/// its customers side by side.
+pub fn by_address(kind: &str, ip: IpAddr) -> String {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => format!("{kind}:{v4}"),
+        IpAddr::V6(v6) => {
+            let net = Ipv6Addr::from(v6.to_bits() & !(u128::MAX >> 64));
+            format!("{kind}:{net}/64")
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Limiter {
@@ -104,5 +123,30 @@ mod tests {
         assert!(limits.check_at("ip", rule, later).is_ok());
         limits.clear("ip");
         assert!(limits.check("ip", rule).is_ok());
+    }
+
+    #[test]
+    fn an_ipv6_network_is_one_address() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            by_address("signin", ip("2001:db8:1:2:aaaa::1")),
+            by_address("signin", ip("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+        );
+        assert_ne!(
+            by_address("signin", ip("2001:db8:1:2::1")),
+            by_address("signin", ip("2001:db8:1:3::1"))
+        );
+        assert_eq!(
+            by_address("signin", ip("203.0.113.9")),
+            "signin:203.0.113.9"
+        );
+        assert_eq!(
+            by_address("signin", ip("::ffff:203.0.113.9")),
+            "signin:203.0.113.9"
+        );
+        assert_ne!(
+            by_address("signin", ip("203.0.113.9")),
+            by_address("signin", ip("203.0.113.10"))
+        );
     }
 }

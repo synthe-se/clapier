@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <!-- The picture a link to clapier shows (Open Graph): the landing's hero, as one picture.
+       The rabbit at the door of its burrow, in the mark's units (the rabbit's 48, the stage's
+       72 × 44), 9 px a unit, standing on the bottom edge. Text in the app's own faces:
+       scripts/og.ts renders it to public/og.png with them. -->
+  <rect width="1200" height="630" fill="#4F37B0"/>
+  <g transform="translate(714 234) scale(9)">
+    <g fill="none" stroke="#F2F0EA" stroke-width=".11">
+      <path d="M-11 44V36a35 35 0 0 1 70 0v8" opacity=".08"/>
+      <path d="M-5 44V36a29 29 0 0 1 58 0v8" opacity=".12"/>
+      <path d="M1 44V36a23 23 0 0 1 46 0v8" opacity=".16"/>
+    </g>
+    <path d="M7 44V36a17 17 0 0 1 34 0v8Z" fill="#3B2789"/>
+    <g transform="rotate(0 21 19.5)">
+      <ellipse cx="21" cy="11.3" rx="3.3" ry="8.2" fill="#F2F0EA" stroke="#7C6AD6" stroke-width=".8"/>
+      <ellipse cx="21" cy="12.1" rx="1.4" ry="5.4" fill="#B3A4FF"/>
+    </g>
+    <g transform="rotate(42.35 27 19.5)">
+      <ellipse cx="27" cy="11.3" rx="3.3" ry="8.2" fill="#F2F0EA" stroke="#7C6AD6" stroke-width=".8"/>
+    </g>
+    <path d="M13 44C13 27 17 19.5 24 19.5S35 27 35 44Z" fill="#F2F0EA" stroke="#7C6AD6" stroke-width=".8"/>
+    <path d="M18.2 29a2.2 2.2 0 0 1 4.2 0M25.6 29a2.2 2.2 0 0 1 4.2 0" fill="none" stroke="#4F37B0" stroke-width="1.7" stroke-linecap="round"/>
+    <ellipse cx="16.9" cy="32.2" rx="1.9" ry="1.1" fill="#E6A49A" opacity=".85"/>
+    <ellipse cx="31.1" cy="32.2" rx="1.9" ry="1.1" fill="#E6A49A" opacity=".85"/>
+    <circle cx="19.5" cy="38" r="1.5" fill="#F0B43C"/>
+    <circle cx="24" cy="38.6" r="1.5" fill="#5FC08A"/>
+    <circle cx="28.5" cy="38" r="1.5" fill="#F08A7E"/>
+  </g>
+  <text x="80" y="118" fill="#F2F0EA" font-family="Borel Display" font-size="46">Clapier</text>
+  <g fill="#F2F0EA" font-family="Fraunces Variable" font-weight="500" font-size="76" letter-spacing="-1.5">
+    <text x="78" y="262">Ton lapin revit,</text>
+    <text x="78" y="344">sur ton Wi-Fi</text>
+    <text x="78" y="426">d’aujourd’hui.</text>
+  </g>
+  <text x="80" y="500" fill="#E4DEF6" font-family="Cal Sans" font-size="28">Libre et gratuit, pour le Nabaztag:tag de 2006</text>
+</svg>

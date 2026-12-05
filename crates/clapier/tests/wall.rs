@@ -102,6 +102,34 @@ fn attempts(w: &Wall) -> Vec<(&'static str, String, serde_json::Value, u16, &'st
         ),
         (
             "POST",
+            format!("/api/rabbits/{GAREN}/partner"),
+            json!({ "partner": POMPON }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "POST",
+            format!("/api/rabbits/{POMPON}/partner"),
+            json!({ "partner": GAREN }),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "DELETE",
+            format!("/api/rabbits/{GAREN}/partner"),
+            json!({}),
+            404,
+            "unknown_rabbit",
+        ),
+        (
+            "POST",
+            format!("/api/households/{h}/relations"),
+            json!({}),
+            404,
+            "unknown_household",
+        ),
+        (
+            "POST",
             format!("/api/rabbits/{GAREN}/release"),
             json!({}),
             404,
@@ -634,4 +662,87 @@ async fn an_owner_with_members_must_hand_over_first() {
         )
         .await;
     assert_eq!(a.code(), "household_has_members");
+}
+
+/// A member drives a rabbit, but only its owners may send it to another
+/// server or write it a firmware; who ordered either, or a restart, is in
+/// the audit trail.
+#[tokio::test]
+async fn only_owners_move_or_flash_a_rabbit_and_the_trail_says_who() {
+    let w = wall().await;
+    let inv = w
+        .lea
+        .call(
+            &w.b,
+            "POST",
+            &format!("/api/households/{}/invitations", w.chez_lea),
+            json!({}),
+        )
+        .await
+        .json();
+    let joined = w
+        .tom
+        .call(&w.b, "POST", "/api/join", json!({ "token": inv["token"] }))
+        .await;
+    assert_eq!(joined.status, 200, "{}", joined.text());
+    let ctl = |p: &Person, cmd: &str| {
+        let (p, cmd) = (p.clone(), cmd.to_string());
+        let b = &w.b;
+        async move {
+            p.call(b, "POST", "/api/ctl", json!({ "mac": GAREN, "cmd": cmd }))
+                .await
+        }
+    };
+    // Tom, a member: not to another server, no firmware, not even its check
+    for cmd in [
+        "server 203.0.113.5/vl",
+        "fw /vl/fw/x.bin 4096 0011aabb",
+        "fwcheck /vl/fw/x.bin 4096 0011aabb",
+    ] {
+        let a = ctl(&w.tom, cmd).await;
+        assert_eq!((a.status, a.code().as_str()), (403, "owners_only"), "{cmd}");
+    }
+    for flash in [true, false] {
+        let a = w
+            .tom
+            .call(
+                &w.b,
+                "POST",
+                "/api/firmware",
+                json!({ "mac": GAREN, "name": "lapin-0.1.bin", "flash": flash }),
+            )
+            .await;
+        assert_eq!((a.status, a.code().as_str()), (403, "owners_only"));
+    }
+    // a gesture and a restart he may
+    assert_eq!(ctl(&w.tom, "ping").await.status, 200);
+    assert_eq!(ctl(&w.tom, "reboot").await.status, 200);
+    // Léa, an owner, may move it
+    let a = ctl(&w.lea, "server 192.168.1.10/vl").await;
+    assert_eq!(a.status, 200, "{}", a.text());
+    let heard = w.heard.lock().unwrap().clone();
+    assert!(
+        heard.iter().all(|h| !h.contains("203.0.113.5")),
+        "{heard:?}"
+    );
+    assert!(heard.contains(&"server 192.168.1.10/vl".to_string()));
+    // the trail: who restarted it, who moved it; no gesture
+    let (lea, tom) = (
+        common::account(&w.b, "Léa").await.unwrap().id,
+        common::account(&w.b, "Tom").await.unwrap().id,
+    );
+    let kept: Vec<_> = common::audit(&w.b)
+        .await
+        .into_iter()
+        .filter(|e| e.action.starts_with("rabbit."))
+        .map(|e| (e.action, e.account, e.rabbit))
+        .collect();
+    let garen = Some(GAREN.to_string());
+    assert_eq!(
+        kept,
+        [
+            ("rabbit.rebooted".to_string(), Some(tom), garen.clone()),
+            ("rabbit.moved".to_string(), Some(lea), garen),
+        ]
+    );
 }
