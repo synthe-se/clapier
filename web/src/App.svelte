@@ -82,10 +82,11 @@
 	{:else}
 		<h1 class="sr-only">{m.rabbits_title()}</h1>
 		<!-- the door: each of the person's rabbits at a glance, awake or not, a link to its tile;
-		     how long the burrow has been open and its version for the one running it -->
-		<section class="door" aria-label={m.glance_label()}>
-			<div class="page door-inner">
-				{#if s}
+		     how long the burrow has been open and its version for the one running it. Nothing to
+		     say (no rabbit, none nearby, not the one running it): no band, the page says it -->
+		{#if s && (rabbits.length || nearbyFirst || admin)}
+			<section class="door" aria-label={m.glance_label()}>
+				<div class="page door-inner">
 					{#if rabbits.length}
 						<ul class="glance">
 							{#each rabbits as r (r.mac)}
@@ -99,8 +100,8 @@
 								</li>
 							{/each}
 						</ul>
-					{:else}
-						<p class="glance-none">{nearbyFirst ? m.glance_nearby() : m.rabbits_empty()}</p>
+					{:else if nearbyFirst}
+						<p class="glance-none">{m.glance_nearby()}</p>
 					{/if}
 					{#if admin}
 						<ul class="door-facts">
@@ -108,9 +109,9 @@
 							<li><span class="chip" title={s.serving ?? undefined}>clapier {s.version}</span></li>
 						</ul>
 					{/if}
-				{/if}
-			</div>
-		</section>
+				</div>
+			</section>
+		{/if}
 
 		<div class="page body">
 			{#if live.lost}
