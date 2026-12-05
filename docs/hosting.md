@@ -8,9 +8,21 @@ probes, the mailbox) is in the infrastructure repository
 (`mailing-infra`, branch `clapier`, its `docs/runbooks.md`, "Clapier");
 this page is the whole procedure, both repositories together.
 
-**Status (2026-12-05): prepared and verified locally, nothing applied.**
-Both branches are to be reviewed from outside first; this page is the
-guide for the day they are applied.
+**Status (2026-12-05): applied.** `clapier.synthe.se` runs as described
+here, by invitation, with two rabbits on it (one of them with its line
+inside TLS). This page is the procedure that put it there, and the one
+to follow for another.
+
+Day to day, from clapier's sources:
+
+    just publish-hosted      # build, send, restart, check (step 5)
+    just logs                # its journal, followed (`just logs yuki-apps -n 500` for the last lines)
+
+`just publish-hosted` also sends the tribe's own files, when there are
+any: what is under `garenne/overlay/common/vl/` here (choreographies in
+`config/chor/`, sounds in `sound/`; the folder is not in git) is added
+to the host's `overlay/common/vl/`, and nothing is removed there. Its
+fourth argument names another folder.
 
 ## Before applying
 

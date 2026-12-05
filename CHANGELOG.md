@@ -28,6 +28,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did. Ten seconds at most, sent over its keyed line as it is recorded;
   the rabbit says by a cue and a light whether it went. A rabbit with no
   partner keeps the hold as its reboot.
+- **Talk to your rabbit at home** (docs/local.md): the orders a rabbit
+  takes on its own network, its state and what it says, with examples in
+  shell, Python and JavaScript, for a program of one's own (tomorrow's
+  electricity tariff on its ears). The web app links to it.
+- **An uploaded MP3 is made the rabbit's kind** (mono, 32 kHz, 48 kbit/s)
+  where the server has LAME: a far rabbit takes about 10 KB a second, and
+  a song at 128 kbit/s played in pieces.
+- **A line in plain is said**: where a clapier takes the rabbits' lines
+  inside TLS, the tile of a rabbit that calls in plain says so and where
+  to give it the key; "A rabbit set up by hand" gives the clapier's two
+  keys to paste with the server field. `/api/status` says `line_tls`, a
+  line its `tls`.
+- `just logs` follows a hosted clapier's journal; `just publish-hosted`
+  sends the tribe's choreographies and sounds.
 - **The landing**: what clapier is, for a visitor not signed in to a hosted
   clapier (at `/`, and at `/about` for anyone): the promise, how a rabbit
   wakes, what it does, whose it is, what lapin puts under it, the credits.
@@ -191,6 +205,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A rabbit whose line is up is awake: it no longer turns "silent" between
+  two keepalives of a quiet line.
+- A pair folds like the tile's other sections. Facts nobody knows (Wi-Fi,
+  ears, sound, dance on a far rabbit) are not shown. The journal column is
+  gone from the web app (`/api/status` and the export keep it).
+- The door (sign in, register) in two panes; the landing's three steps
+  redrawn, WPA2 and WPA3 and the emulator among what lapin brings.
+- "Wake a rabbit": the step that gives the Wi-Fi says what the rabbit's
+  page will show and what to do next.
 - A rabbit's own `bc.jsp` is served only when pinned
   (`rabbits/<mac>/garenne.pin`); the copies older clapiers left at
   adoption are passed over, and adoption no longer copies one.
